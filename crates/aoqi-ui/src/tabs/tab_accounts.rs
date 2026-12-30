@@ -52,7 +52,7 @@ pub fn draw(
         } else {
             view.settings.performance.resolution.label_zh().to_owned()
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("渲染分辨率").size(11.5).strong().color(palette.text_primary));
             ui.label(RichText::new(format!("· {res_hint}")).size(10.5).color(palette.text_muted));
         });
@@ -87,7 +87,7 @@ pub fn draw(
         } else {
             view.settings.performance.fps_target.label_zh().to_owned()
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("帧率上限").size(11.5).strong().color(palette.text_primary));
             ui.label(RichText::new(format!("· {fps_hint}")).size(10.5).color(palette.text_muted));
         });
@@ -113,7 +113,7 @@ pub fn draw(
         });
 
         ui.add_space(5.0);
-        let combo_w = (ui.available_width() - 78.0).clamp(110.0, 200.0);
+        let combo_w = (ui.available_width() - 96.0).clamp(110.0, 220.0);
         Grid::new("aoqi_settings_gpu_grid")
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
@@ -225,6 +225,7 @@ pub fn draw(
         });
 
         ui.add_space(4.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(90.0, 180.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("超级变速倍率").size(11.0).color(palette.text_secondary));
             if ui
@@ -251,7 +252,7 @@ pub fn draw(
             &mut g.full_battle_effects,
         );
 
-        let sel_w = (ui.available_width() - 88.0).clamp(110.0, 200.0);
+        let sel_w = (ui.available_width() - 106.0).clamp(110.0, 220.0);
         Grid::new("aoqi_settings_cosmetics_grid")
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
@@ -379,6 +380,7 @@ pub fn draw(
         });
 
         ui.add_space(5.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 170.0).clamp(80.0, 170.0);
         Grid::new("aoqi_settings_scale_grid")
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
@@ -452,15 +454,16 @@ pub fn draw(
                 view.settings.performance.background_sleep,
             ));
         }
-        ui.horizontal(|ui| {
-            toggle_row(ui, palette, "桌宠", None, &mut view.settings.display.pet_enabled);
-            if view.settings.display.pet_enabled {
+        toggle_row(ui, palette, "桌宠", None, &mut view.settings.display.pet_enabled);
+        if view.settings.display.pet_enabled {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("桌宠缩放").size(11.0).color(palette.text_secondary));
                 ui.add(
                     Slider::new(&mut view.settings.display.pet_scale_percent, 50..=200)
                         .suffix("%"),
                 );
-            }
-        });
+            });
+        }
     });
 
     ui.add_space(6.0);
@@ -608,7 +611,7 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.mypura_import_path)
-                    .desired_width((ui.available_width() - 62.0).max(110.0))
+                    .desired_width((ui.available_width() - 72.0).max(110.0))
                     .hint_text("MyPura settings.json 路径"),
             );
             if secondary_button(ui, palette, "导入").clicked() {
@@ -621,7 +624,7 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.legacy_ini_import_path)
-                    .desired_width((ui.available_width() - 62.0).max(110.0))
+                    .desired_width((ui.available_width() - 72.0).max(110.0))
                     .hint_text("旧版 config.ini 路径"),
             );
             if secondary_button(ui, palette, "导入").clicked() {

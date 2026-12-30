@@ -12,8 +12,8 @@ use egui::{Button, ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichT
 use crate::state::{DailySubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    card, card_with_header_actions, danger_button, mini_action_button, primary_button,
-    progress_bar_rounded, secondary_button, status_pill, tag_badge, toggle_row,
+    card, card_with_header_actions, danger_button, primary_button, progress_bar_rounded,
+    secondary_button, status_pill, tag_badge, toggle_row,
 };
 
 pub fn draw(
@@ -200,66 +200,72 @@ fn draw_daily_active(
     ui.add_space(6.0);
 
     // 2. All 19 Authentic MyPura 2.0.1 Daily & Alliance Items + 预选 / 全选 / 全不选 / 设为预选
-    card_with_header_actions(
-        ui,
-        palette,
-        Some("日常项目"),
-        None,
-        |ui| {
-            let save_pre = mini_action_button(ui, palette, "设为预选").clicked();
-            let clear = mini_action_button(ui, palette, "全不选").clicked();
-            let all = mini_action_button(ui, palette, "全选").clicked();
-            let load_pre = mini_action_button(ui, palette, "预选").clicked();
-            (load_pre, all, clear, save_pre)
-        },
-        |ui, (load_pre, select_all, clear_all, save_pre)| {
-            if clear_all {
-                view.settings.daily_preset.items.clear();
-            } else if select_all {
-                view.settings.daily_preset.items = DailyItemId::ALL.to_vec();
-            } else if load_pre {
+    card(ui, palette, Some("日常项目"), None, |ui| {
+        ui.columns(4, |cols| {
+            let mk = |col: &mut Ui, label: &str| {
+                col.add_sized(
+                    Vec2::new(col.available_width(), 22.0),
+                    Button::new(RichText::new(label).size(11.0).color(palette.text_primary))
+                        .fill(if palette.is_dark {
+                            egui::Color32::from_rgb(0x1C, 0x40, 0x76)
+                        } else {
+                            palette.card_elevated_bg
+                        })
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(4)),
+                )
+            };
+            if mk(&mut cols[0], "预选").clicked() {
                 actions.push(UiAction::ApplySavedDailyPreset);
-            } else if save_pre {
+            }
+            if mk(&mut cols[1], "全选").clicked() {
+                view.settings.daily_preset.items = DailyItemId::ALL.to_vec();
+            }
+            if mk(&mut cols[2], "全不选").clicked() {
+                view.settings.daily_preset.items.clear();
+            }
+            if mk(&mut cols[3], "设为预选").clicked() {
                 actions.push(UiAction::SaveDailyPreset);
             }
+        });
+        ui.add_space(5.0);
 
-            ui.label(
-                RichText::new("日常资源与福利")
-                    .size(11.0)
-                    .strong()
-                    .color(palette.secondary_accent),
-            );
-            for pair in DailyItemId::GENERAL_ITEMS.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (col_idx, &item) in pair.iter().enumerate() {
-                        draw_compact_daily_item(&mut cols[col_idx], palette, view, daily, item);
-                    }
-                });
-            }
+        ui.label(
+            RichText::new("日常资源与福利")
+                .size(11.0)
+                .strong()
+                .color(palette.secondary_accent),
+        );
+        for pair in DailyItemId::GENERAL_ITEMS.chunks(2) {
+            ui.columns(2, |cols| {
+                for (col_idx, &item) in pair.iter().enumerate() {
+                    draw_compact_daily_item(&mut cols[col_idx], palette, view, daily, item);
+                }
+            });
+        }
 
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new("联盟日常")
-                    .size(11.0)
-                    .strong()
-                    .color(palette.secondary_accent),
-            );
-            for pair in DailyItemId::ALLIANCE_ITEMS.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (col_idx, &item) in pair.iter().enumerate() {
-                        draw_compact_daily_item(&mut cols[col_idx], palette, view, daily, item);
-                    }
-                });
-            }
-        },
-    );
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("联盟日常")
+                .size(11.0)
+                .strong()
+                .color(palette.secondary_accent),
+        );
+        for pair in DailyItemId::ALLIANCE_ITEMS.chunks(2) {
+            ui.columns(2, |cols| {
+                for (col_idx, &item) in pair.iter().enumerate() {
+                    draw_compact_daily_item(&mut cols[col_idx], palette, view, daily, item);
+                }
+            });
+        }
+    });
 
     ui.add_space(6.0);
 
     // 3. Exact MyPura 2.0.1 Daily Preset Parameters
     card(ui, palette, Some("下列项目执行次数与参数"), None, |ui| {
         let cfg = &mut view.settings.daily_preset;
-        let combo_w = (ui.available_width() - 88.0).clamp(110.0, 200.0);
+        let combo_w = (ui.available_width() - 106.0).clamp(110.0, 220.0);
 
         Grid::new("aoqi_daily_selectors_grid")
             .num_columns(2)
@@ -303,31 +309,36 @@ fn draw_daily_active(
             });
 
         ui.add_space(4.0);
-        Grid::new("aoqi_daily_params_grid")
-            .num_columns(4)
-            .spacing(Vec2::new(6.0, 4.0))
-            .show(ui, |ui| {
+        ui.columns(2, |cols| {
+            cols[0].horizontal(|ui| {
                 ui.label(RichText::new("执行次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.count).range(1..=99));
+            });
+            cols[1].horizontal(|ui| {
                 ui.label(RichText::new("灵骑破封").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.ride).range(0..=500));
-                ui.end_row();
-
+            });
+        });
+        ui.columns(2, |cols| {
+            cols[0].horizontal(|ui| {
                 ui.label(RichText::new("竞技场次").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.arena).range(0..=99));
+            });
+            cols[1].horizontal(|ui| {
                 ui.label(RichText::new("经典次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.classic).range(0..=99));
-                ui.end_row();
-
+            });
+        });
+        ui.columns(2, |cols| {
+            cols[0].horizontal(|ui| {
                 ui.label(RichText::new("传奇次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.legend).range(0..=99));
-                ui.checkbox(
-                    &mut cfg.mine,
-                    RichText::new("传说宝矿").size(11.0).color(palette.text_primary),
-                );
-                ui.label("");
-                ui.end_row();
             });
+            cols[1].checkbox(
+                &mut cfg.mine,
+                RichText::new("传说宝矿").size(11.0).color(palette.text_primary),
+            );
+        });
 
         ui.add_space(4.0);
         let ratio_sum: u32 = cfg.ratio.iter().sum();
@@ -437,7 +448,7 @@ fn draw_legend_furnace(
 ) {
     card(ui, palette, Some("传说石熔炉炼化"), None, |ui| {
         let cfg = &mut view.settings.daily_preset;
-        let combo_w = (ui.available_width() - 86.0).clamp(110.0, 200.0);
+        let combo_w = (ui.available_width() - 96.0).clamp(110.0, 220.0);
 
         Grid::new("aoqi_furnace_grid")
             .num_columns(2)

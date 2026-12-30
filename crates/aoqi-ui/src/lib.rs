@@ -1,4 +1,4 @@
-﻿//! World-class, ultra-lightweight, zero-tofu `egui 0.38.1` UI for the pure-Rust
+//! World-class, ultra-lightweight, zero-tofu `egui 0.38.1` UI for the pure-Rust
 //! Aoqi Legend suite (`aoqi-client` & `aoqi-launcher`).
 //!
 //! Architecture:
@@ -60,14 +60,24 @@ impl AoqiUiApp {
     pub fn draw(&mut self, ctx: &Context, ui: &mut Ui, view: &mut UiViewData<'_>) -> UiFrameOutput {
         draw_aoqi_ui(ctx, ui, &mut self.state, view)
     }
+
+    /// Render a single frame of the detached standalone Automation Control Window.
+    pub fn draw_control_window(
+        &mut self,
+        ctx: &Context,
+        ui: &mut Ui,
+        view: &mut UiViewData<'_>,
+    ) -> Vec<UiAction> {
+        draw_aoqi_control_window(ctx, ui, &mut self.state, view)
+    }
 }
 
 /// Top-level immediate-mode draw entry point called inside `ctx.run_ui(...)`.
 ///
 /// Automatically synchronizes the active [`aoqi_protocol::ThemeKind`] onto
-/// `ctx`, draws the slim topbar, collapsible right sidebar, and central game
-/// stage (always added last per `egui` panel rules), and returns collected
-/// [`UiAction`]s alongside exact stage viewport bounds.
+/// `ctx`, draws the slim topbar, optional embedded right sidebar (skipped when
+/// `state.detached_control_window` is `true`), and edge-to-edge borderless game
+/// stage (always added last per `egui` panel rules).
 pub fn draw_aoqi_ui(
     ctx: &Context,
     ui: &mut Ui,
@@ -84,10 +94,12 @@ pub fn draw_aoqi_ui(
 
     let mut output = UiFrameOutput::default();
 
-    // Panel order matters in egui: Top -> Right -> Central (always last!).
+    // Panel order matters in egui: Top -> Right (when attached) -> Central (always last!).
     if !state.fullscreen_cinema {
         topbar::draw_topbar(ui, &palette, state, view, &mut output.actions);
-        sidebar::draw_sidebar(ui, &palette, state, view, &mut output.actions);
+        if !state.detached_control_window {
+            sidebar::draw_sidebar(ui, &palette, state, view, &mut output.actions);
+        }
     }
     stage::draw_stage(ui, &palette, state, view, &mut output);
 
@@ -98,6 +110,24 @@ pub fn draw_aoqi_ui(
     }
 
     output
+}
+
+/// Top-level immediate-mode draw entry point for the detached standalone
+/// Automation Control Window (`奥奇传说 · 辅助控制台`).
+pub fn draw_aoqi_control_window(
+    ctx: &Context,
+    ui: &mut Ui,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+) -> Vec<UiAction> {
+    let desired_theme = view.settings.display.theme;
+    let palette = apply_theme(ctx, desired_theme);
+    let mut actions = Vec::new();
+    sidebar::draw_control_window_contents(ui, &palette, state, view, &mut actions);
+    if view.settings.display.theme != desired_theme {
+        let _ = apply_theme(ctx, view.settings.display.theme);
+    }
+    actions
 }
 
 #[cfg(test)]
@@ -1087,6 +1117,130 @@ mod tests {
                     let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
                     assert!(out.stage_rect.is_some());
                     assert!(app.state.sidebar_width <= 381.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detached_game_window_is_borderless_edge_to_edge_and_all_eight_tabs_never_deform() {
+        use crate::state::{
+            ActivitySubTab, DailySubTab, GrindSubTab, LineupSubTab, ResourceSubTab, StoryFilter,
+        };
+
+        // 1. Detached main game window: 1152x710 (exact 960:560 + 38px topbar) must render
+        // edge-to-edge with ZERO side/bottom padding and ZERO embedded sidebar!
+        let game_ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        app.state.detached_control_window = true;
+        let mut fx = TestFixture::rich();
+        fx.stage_texture = Some(TextureId::Managed(9));
+        fx.settings.display.sidebar_collapsed = false;
+
+        let out = fx.run_frame(&game_ctx, &mut app, default_input(1152.0, 710.0));
+        let stage = out.stage_rect.expect("stage_rect must be present");
+        assert!(
+            stage.min.x <= 0.5 && (stage.max.x - 1152.0).abs() <= 1.0,
+            "detached game stage must fill left-to-right edge-to-edge: {stage:?}"
+        );
+        assert!(
+            (stage.min.y - TOPBAR_HEIGHT).abs() <= 1.0 && (stage.max.y - 710.0).abs() <= 1.0,
+            "detached game stage must fill directly beneath topbar to bottom edge: {stage:?}"
+        );
+
+        // 2. Detached standalone Automation Control Window: at BOTH default (424x710) and
+        // minimum (396x620) sizes across ALL 8 tabs and EVERY sub-tab must NEVER overflow
+        // horizontally (0.0 px width deformation!).
+        for (tool_w, tool_h) in [(424.0_f32, 710.0_f32), (396.0_f32, 620.0_f32)] {
+            let tool_ctx = Context::default();
+            let run_tool = |fx: &mut TestFixture, app: &mut AoqiUiApp| -> f32 {
+                let pending = fx.pending_login_url.as_deref();
+                let toast = fx.toast_message.as_deref();
+                let login_status = fx.login_status_text.as_str();
+                let mut full_output = tool_ctx.run_ui(default_input(tool_w, tool_h), |ui| {
+                    let mut view = UiViewData {
+                        settings: &mut fx.settings,
+                        hardware: &fx.hardware,
+                        telemetry: &fx.telemetry,
+                        ram_series: &fx.ram_series,
+                        fps_series: &fx.fps_series,
+                        automation: &fx.automation,
+                        world: &fx.world,
+                        recent_logs: &fx.recent_logs,
+                        recent_ei_calls: &fx.recent_ei_calls,
+                        recent_packets: &fx.recent_packets,
+                        stage_texture: None,
+                        pending_login_url: pending,
+                        login_status_text: login_status,
+                        saved_replays: &fx.saved_replays,
+                        formations: &fx.formations,
+                        toast_message: toast,
+                    };
+                    let _ = app.draw_control_window(&tool_ctx, ui, &mut view);
+                });
+                let _ = tool_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                full_output.textures_delta.clear();
+                tool_ctx.globally_used_rect().width()
+            };
+
+            let mut baseline_w: Option<f32> = None;
+            for tab in PanelTab::CONSUMER_EIGHT {
+                fx.settings.display.panel_tab = tab;
+                let mut check = |label: &str, fx: &mut TestFixture, app: &mut AoqiUiApp| {
+                    // Warm up 2 frames so egui layout settles
+                    let _ = run_tool(fx, app);
+                    let used_w = run_tool(fx, app);
+                    assert!(
+                        used_w <= tool_w + 1.0,
+                        "detached control window ({tool_w}x{tool_h}) tab {label} overflowed width ({used_w:.1} > {tool_w:.1})"
+                    );
+                    if let Some(base) = baseline_w {
+                        assert!(
+                            (used_w - base).abs() <= 1.0,
+                            "detached control window ({tool_w}x{tool_h}) tab {label} shifted width ({used_w:.1} vs baseline {base:.1})"
+                        );
+                    } else {
+                        baseline_w = Some(used_w);
+                    }
+                };
+                match tab {
+                    PanelTab::Resources => {
+                        for sub in ResourceSubTab::ALL {
+                            app.state.resource_sub_tab = sub;
+                            check(&format!("Resources/{sub:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    PanelTab::Daily => {
+                        for sub in DailySubTab::ALL {
+                            app.state.daily_sub_tab = sub;
+                            check(&format!("Daily/{sub:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    PanelTab::Queue => {
+                        for sub in GrindSubTab::ALL {
+                            app.state.grind_sub_tab = sub;
+                            check(&format!("Queue/{sub:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    PanelTab::Activity => {
+                        for sub in ActivitySubTab::ALL {
+                            app.state.activity_sub_tab = sub;
+                            check(&format!("Activity/{sub:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    PanelTab::Battle => {
+                        for sub in LineupSubTab::ALL {
+                            app.state.lineup_sub_tab = sub;
+                            check(&format!("Battle/{sub:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    PanelTab::Story => {
+                        for f in StoryFilter::ALL {
+                            app.state.story_filter = f;
+                            check(&format!("Story/{f:?}"), &mut fx, &mut app);
+                        }
+                    }
+                    _ => check(&format!("{tab:?}"), &mut fx, &mut app),
                 }
             }
         }

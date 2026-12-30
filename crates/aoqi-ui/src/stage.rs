@@ -109,19 +109,24 @@ pub fn draw_stage(
     view: &mut UiViewData<'_>,
     output: &mut UiFrameOutput,
 ) {
+    let is_headless = view.telemetry.headless_render_paused
+        || view.settings.performance.headless_grind_0fps;
+    // Pure seamless black backdrop during live gameplay so the game feels like a native
+    // full-bleed desktop game with zero colored UI borders or margins around the stage.
+    let stage_fill = if !is_headless && view.stage_texture.is_some() {
+        Color32::BLACK
+    } else {
+        palette.stage_bg
+    };
     let frame = Frame::new()
-        .fill(palette.stage_bg)
+        .fill(stage_fill)
+        .stroke(Stroke::NONE)
         .inner_margin(Margin::same(0));
 
     CentralPanel::default().frame(frame).show(ui, |ui| {
         let full_rect = ui.available_rect_before_wrap();
-        let is_headless = view.telemetry.headless_render_paused
-            || view.settings.performance.headless_grind_0fps;
-        let padding = if state.fullscreen_cinema && !is_headless {
-            0.0
-        } else {
-            4.0
-        };
+        // Zero outer padding/borders around the game viewport — pure edge-to-edge immersion.
+        let padding = 0.0;
         let raw_stage_rect =
             compute_stage_rect_with_padding(full_rect, state.stage_fill_mode, padding);
         let stage_rect =
@@ -131,16 +136,8 @@ pub fn draw_stage(
         if is_headless {
             draw_zen_headless_dashboard(ui, full_rect, palette, view, &mut output.actions);
         } else if let Some(tex_id) = view.stage_texture {
-            // Paint crisp letterbox frame & live 1:1 pixel-aligned embedded wgpu Flash texture
+            // Paint live 1:1 pixel-aligned embedded wgpu Flash texture with ZERO UI stroke/outline.
             let painter = ui.painter();
-            if !state.fullscreen_cinema {
-                painter.rect_stroke(
-                    stage_rect.expand(1.0),
-                    CornerRadius::same(2),
-                    Stroke::new(1.0, palette.border),
-                    StrokeKind::Outside,
-                );
-            }
             painter.image(
                 tex_id,
                 stage_rect,

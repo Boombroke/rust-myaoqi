@@ -101,8 +101,8 @@ pub fn draw(
         },
         |ui, ()| {
             // Primary execution controls
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                 match q_snap.state {
                     QueueRunState::Running => {
                         if secondary_button(ui, palette, "暂停").clicked() {
@@ -235,8 +235,8 @@ pub fn draw(
             let rec_normal = matches!(state.record_mode, PacketRecordMode::NormalChallenge(_));
             let rec_reset = matches!(state.record_mode, PacketRecordMode::ResetAction(_));
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                 if (if rec_normal {
                     danger_button(ui, palette, "停止录制")
                 } else {
@@ -299,8 +299,8 @@ pub fn draw(
 
             // MyPura Exact 2-Row Smart Grind Checkboxes
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 3.0);
                 ui.checkbox(
                     &mut view.settings.queue.headless,
                     RichText::new("挂机（无窗口）").size(11.5).color(palette.text_primary),
@@ -315,8 +315,8 @@ pub fn draw(
                     RichText::new("语音提示").size(11.5).color(palette.text_primary),
                 );
             });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
                 ui.checkbox(
                     &mut view.settings.queue.auto_ride_charge,
                     RichText::new("自动补充灵骑").size(11.5).color(palette.text_primary),
@@ -394,7 +394,7 @@ pub fn draw(
                                 ui.end_row();
 
                                 ui.label(RichText::new("参数").size(11.5).color(palette.text_secondary));
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         DragValue::new(&mut state.new_stage_repeat)
                                             .range(1..=999)
@@ -595,7 +595,7 @@ pub fn draw(
                                 ui.end_row();
 
                                 ui.label(RichText::new("间隔").size(11.0).color(palette.text_secondary));
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     ui.add(
                                         DragValue::new(&mut stage.repeat)

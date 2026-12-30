@@ -393,6 +393,9 @@ pub struct UiState {
     pub compact_mode: bool,
     pub stage_fill_mode: bool,
     pub fullscreen_cinema: bool,
+    /// When `true`, automation & settings render in a separate detached OS window,
+    /// leaving the main game window purely immersive (slim top bar + borderless stage).
+    pub detached_control_window: bool,
     pub sidebar_width: f32,
 
     // Sub-tab states
@@ -509,6 +512,7 @@ impl UiState {
             compact_mode: false,
             stage_fill_mode: false,
             fullscreen_cinema: false,
+            detached_control_window: false,
             sidebar_width: 344.0,
 
             resource_sub_tab: ResourceSubTab::Panel,

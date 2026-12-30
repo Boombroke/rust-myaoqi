@@ -49,10 +49,18 @@ use super::{
     parse_tab, parse_theme, ClientLaunchArgs, SmokeConfig, SmokeSidebarToggle,
 };
 
-const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
-const DEFAULT_WINDOW_HEIGHT: f64 = 760.0;
+// Immersive game-first main window: 1152x672 (exact 960:560 game aspect) + 38px slim topbar.
+// With the automation console detached into its own OS window, the game renders edge-to-edge
+// on left, right, and bottom with ZERO borders, ZERO padding, and ZERO letterbox bars.
+const DEFAULT_WINDOW_WIDTH: f64 = 1152.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 710.0;
 const MIN_WINDOW_WIDTH: f64 = 960.0;
-const MIN_WINDOW_HEIGHT: f64 = 580.0;
+const MIN_WINDOW_HEIGHT: f64 = 598.0;
+const TOOL_WINDOW_WIDTH: f64 = 424.0;
+const TOOL_WINDOW_HEIGHT: f64 = 710.0;
+const TOOL_WINDOW_MIN_WIDTH: f64 = 396.0;
+const TOOL_WINDOW_MIN_HEIGHT: f64 = 520.0;
+const TOOL_WINDOW_IDLE_REFRESH: Duration = Duration::from_millis(250);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
@@ -418,13 +426,21 @@ impl ApplicationHandler for ClientApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         let Some(rt) = self.runtime.as_mut() else {
             return;
         };
-        rt.handle_window_event(event_loop, event);
+        if window_id == rt.window.id() {
+            rt.handle_window_event(event_loop, event);
+        } else if rt
+            .tool_window
+            .as_ref()
+            .is_some_and(|tw| tw.window.id() == window_id)
+        {
+            rt.handle_tool_window_event(event);
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -444,14 +460,39 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Independent detached native OS window hosting the 8-tab MyPura Automation
+/// Control Center (`奥奇传说 · 辅助控制台`), sharing the exact same wgpu GPU
+/// device/queue with zero extra process or IPC overhead.
+pub struct ToolWindowRuntime {
+    // IMPORTANT (Windows DX12/Vulkan drop order — top-to-bottom):
+    // 1. egui GPU renderer (textures & buffers)
+    // 2. wgpu Surface (swapchain bound to HWND — MUST drop BEFORE descriptors & window!)
+    // 3. egui_winit State
+    // 4. winit Window (HWND destroyed LAST!)
+    pub egui_renderer: egui_wgpu::Renderer,
+    pub surface: wgpu::Surface<'static>,
+    pub egui_winit: egui_winit::State,
+    pub window: Arc<Window>,
+    pub hwnd: Option<isize>,
+    pub surface_format: wgpu::TextureFormat,
+    pub size: PhysicalSize<u32>,
+    pub visible: bool,
+    pub dirty: bool,
+    pub urgent_redraw: bool,
+    pub last_draw: Instant,
+    pub user_moved: bool,
+}
+
 pub struct ClientRuntime {
     // IMPORTANT (Windows DX12 drop order — Rust drops fields top-to-bottom):
+    // 0. Detached Automation Control Window (secondary Surface — MUST drop BEFORE descriptors!)
     // 1. Flash engine (holds WgpuRenderBackend + StageTextureTarget)
     // 2. egui GPU renderer (holds native textures & buffers)
     // 3. wgpu Surface (IDXGISwapChain bound to HWND — MUST drop BEFORE descriptors & window!)
     // 4. Shared wgpu Descriptors (Device/Queue/Adapter/Instance)
     // 5. egui_winit State
     // 6. winit Window (HWND destroyed LAST!)
+    pub tool_window: Option<ToolWindowRuntime>,
     pub engine: Option<AoqiFlashEngine>,
     pub egui_renderer: egui_wgpu::Renderer,
     pub surface: wgpu::Surface<'static>,
@@ -463,6 +504,8 @@ pub struct ClientRuntime {
     pub size: PhysicalSize<u32>,
     pub gpu_adapter_name: String,
     pub gpu_backend_name: String,
+    pub font_db: Arc<fontdb::Database>,
+    pub tool_window_focus_requested: bool,
 
     // egui UI state
     pub ui_app: AoqiUiApp,
@@ -603,8 +646,9 @@ impl ClientRuntime {
         if let Some(h) = hwnd {
             let _ = aoqi_win32::set_dark_titlebar(h, palette.is_dark);
             let _ = aoqi_win32::set_window_corners(h, !boot.initial_fullscreen);
-            let (br, bg, bb) = theme_border_rgb(boot.settings.display.theme);
-            let _ = aoqi_win32::set_window_border_color(h, br, bg, bb);
+            // Suppress Windows 11 1px colored DWM outer border on the main game window
+            // so the sides & bottom stay purely immersive with zero UI outline.
+            let _ = aoqi_win32::set_window_border_none(h);
             let _ = aoqi_win32::set_window_topmost(h, boot.settings.game.topmost);
         }
         // Prevent Windows 11 EcoQoS from throttling active 60 FPS gameplay on hybrid CPUs.
@@ -773,6 +817,9 @@ impl ClientRuntime {
 
         let mut ui_app = AoqiUiApp::new();
         ui_app.state.applied_theme = Some(boot.settings.display.theme);
+        // Host automation controls in a dedicated detached OS window so the main game window
+        // stays purely immersive (slim topbar + borderless edge-to-edge game stage).
+        ui_app.state.detached_control_window = true;
         if boot.initial_fullscreen {
             ui_app.state.fullscreen_cinema = true;
             if boot.smoke_cfg.is_none() {
@@ -790,6 +837,7 @@ impl ClientRuntime {
         let cached_world_snap = boot.hub.world_snapshot();
 
         let mut rt = Self {
+            tool_window: None,
             window,
             hwnd,
             descriptors,
@@ -798,6 +846,8 @@ impl ClientRuntime {
             size,
             gpu_adapter_name,
             gpu_backend_name,
+            font_db,
+            tool_window_focus_requested: false,
 
             egui_winit,
             egui_renderer,
@@ -937,6 +987,12 @@ impl ClientRuntime {
             rt.render_frame(None);
         }
         rt.window.set_visible(true);
+
+        // If the automation window was left open (or requested via --smoke-tab), reveal it
+        // cleanly docked beside the main game window without stealing initial game focus.
+        if !rt.settings.display.sidebar_collapsed && !rt.ui_app.state.fullscreen_cinema {
+            rt.sync_tool_window_visibility(event_loop);
+        }
 
         Ok(rt)
     }
@@ -1078,8 +1134,14 @@ impl ClientRuntime {
     pub fn apply_dwm_theme(&self, is_dark: bool) {
         if let Some(h) = self.hwnd {
             let _ = aoqi_win32::set_dark_titlebar(h, is_dark);
-            let (br, bg, bb) = theme_border_rgb(self.settings.display.theme);
-            let _ = aoqi_win32::set_window_border_color(h, br, bg, bb);
+            let _ = aoqi_win32::set_window_border_none(h);
+        }
+        if let Some(tw) = self.tool_window.as_ref() {
+            if let Some(th) = tw.hwnd {
+                let _ = aoqi_win32::set_dark_titlebar(th, is_dark);
+                let (br, bg, bb) = theme_border_rgb(self.settings.display.theme);
+                let _ = aoqi_win32::set_window_border_color(th, br, bg, bb);
+            }
         }
     }
 
@@ -1087,11 +1149,567 @@ impl ClientRuntime {
         if let Some(h) = self.hwnd {
             let _ = aoqi_win32::set_window_topmost(h, topmost);
         }
-        self.window.set_window_level(if topmost {
+        let level = if topmost {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        self.window.set_window_level(level);
+        if let Some(tw) = self.tool_window.as_ref() {
+            if let Some(th) = tw.hwnd {
+                let _ = aoqi_win32::set_window_topmost(th, topmost);
+            }
+            tw.window.set_window_level(level);
+        }
+    }
+
+    pub fn copy_text_to_clipboard(&mut self, text: String) {
+        if let Some(tw) = self.tool_window.as_mut().filter(|tw| tw.visible) {
+            tw.egui_winit.egui_ctx().copy_text(text.clone());
+            tw.dirty = true;
+            tw.urgent_redraw = true;
+        }
+        self.egui_winit.egui_ctx().copy_text(text);
+        self.ui_dirty = true;
+    }
+
+    pub fn mark_tool_window_dirty(&mut self) {
+        if let Some(tw) = self.tool_window.as_mut() {
+            tw.dirty = true;
+            tw.urgent_redraw = true;
+        }
+    }
+
+    /// Creates (lazily) or shows/hides the detached standalone Automation Control Window
+    /// (`奥奇传说 · 辅助控制台`) to match `!settings.display.sidebar_collapsed && !fullscreen_cinema`.
+    pub fn sync_tool_window_visibility(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shutdown_requested || self.cleaned_up {
+            return;
+        }
+        let want_visible =
+            !self.settings.display.sidebar_collapsed && !self.ui_app.state.fullscreen_cinema;
+        if !want_visible {
+            self.tool_window_focus_requested = false;
+            if let Some(tw) = self.tool_window.as_mut() {
+                if tw.visible {
+                    tw.visible = false;
+                    tw.window.set_visible(false);
+                }
+            }
+            return;
+        }
+
+        if self.tool_window.is_none() {
+            match self.create_tool_window(event_loop) {
+                Ok(tw) => {
+                    self.tool_window = Some(tw);
+                    // Pre-paint initial themed frame before revealing so there is zero white flash.
+                    self.render_tool_window(None);
+                }
+                Err(err) => {
+                    self.logger.log_src(
+                        LogLevel::Error,
+                        "ui",
+                        format!("创建独立辅助控制窗口失败: {err:#}"),
+                    );
+                    self.settings.display.sidebar_collapsed = true;
+                    return;
+                }
+            }
+        }
+
+        let need_reposition = self
+            .tool_window
+            .as_ref()
+            .is_some_and(|tw| !tw.visible && !tw.user_moved);
+        if need_reposition {
+            self.position_tool_window_beside_game();
+        }
+
+        let want_focus = std::mem::take(&mut self.tool_window_focus_requested);
+        if let Some(tw) = self.tool_window.as_mut() {
+            if !tw.visible {
+                tw.visible = true;
+                tw.dirty = true;
+                tw.urgent_redraw = true;
+                tw.window.set_visible(true);
+                tw.window.request_redraw();
+            }
+            if want_focus && self.smoke_cfg.is_none() {
+                tw.window.focus_window();
+            }
+        }
+    }
+
+    fn create_tool_window(&self, event_loop: &ActiveEventLoop) -> anyhow::Result<ToolWindowRuntime> {
+        let mut attrs = WindowAttributes::default()
+            .with_title("奥奇传说 · 辅助控制台")
+            .with_inner_size(LogicalSize::new(TOOL_WINDOW_WIDTH, TOOL_WINDOW_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(
+                TOOL_WINDOW_MIN_WIDTH,
+                TOOL_WINDOW_MIN_HEIGHT,
+            ))
+            .with_visible(false);
+        if let Some(icon) = load_embedded_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+
+        let tool_win = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .context("failed to create detached automation window")?,
+        );
+        let hwnd = extract_hwnd(&tool_win);
+        let palette = ThemePalette::for_theme(self.settings.display.theme);
+        if let Some(h) = hwnd {
+            let _ = aoqi_win32::set_dark_titlebar(h, palette.is_dark);
+            let _ = aoqi_win32::set_window_corners(h, true);
+            let (br, bg, bb) = theme_border_rgb(self.settings.display.theme);
+            let _ = aoqi_win32::set_window_border_color(h, br, bg, bb);
+            let _ = aoqi_win32::set_window_topmost(h, self.settings.game.topmost);
+        }
+        tool_win.set_window_level(if self.settings.game.topmost {
             WindowLevel::AlwaysOnTop
         } else {
             WindowLevel::Normal
         });
+
+        let surface = self
+            .descriptors
+            .wgpu_instance
+            .create_surface(Arc::clone(&tool_win))
+            .context("failed to create wgpu surface for detached automation window")?;
+        let caps = surface.get_capabilities(&self.descriptors.adapter);
+        let surface_format = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ]
+        .into_iter()
+        .find(|fmt| caps.formats.contains(fmt))
+        .or_else(|| caps.formats.first().copied())
+        .unwrap_or(self.surface_format);
+
+        let raw_size = tool_win.inner_size();
+        let size = PhysicalSize::new(raw_size.width.max(1), raw_size.height.max(1));
+        configure_surface(
+            &surface,
+            &self.descriptors.adapter,
+            &self.descriptors.device,
+            surface_format,
+            size,
+            30, // Low-power tear-free Fifo for the auxiliary control window
+            self.hardware.display.refresh_hz,
+        );
+
+        let egui_ctx = egui::Context::default();
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let _ = install_cjk_fonts(&egui_ctx, &self.font_db);
+        let _ = apply_theme(&egui_ctx, self.settings.display.theme);
+
+        let mut egui_winit = egui_winit::State::new(
+            egui_ctx,
+            egui::ViewportId::ROOT,
+            tool_win.as_ref(),
+            Some(tool_win.scale_factor() as f32),
+            None,
+            None,
+        );
+        egui_winit.set_max_texture_side(self.descriptors.limits.max_texture_dimension_2d as usize);
+
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &self.descriptors.device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: false,
+                predictable_texture_filtering: false,
+            },
+        );
+
+        self.logger.log_src(
+            LogLevel::Info,
+            "ui",
+            format!(
+                "独立辅助控制窗口已就绪 ({}x{}, format={:?})",
+                size.width, size.height, surface_format
+            ),
+        );
+
+        let now = Instant::now();
+        Ok(ToolWindowRuntime {
+            egui_renderer,
+            surface,
+            egui_winit,
+            window: tool_win,
+            hwnd,
+            surface_format,
+            size,
+            visible: false,
+            dirty: true,
+            urgent_redraw: true,
+            last_draw: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            user_moved: false,
+        })
+    }
+
+    /// Snaps the detached Automation Control Window cleanly beside the right edge
+    /// of the main game window, clamped inside the current monitor bounds.
+    fn position_tool_window_beside_game(&self) {
+        let Some(tw) = self.tool_window.as_ref() else {
+            return;
+        };
+        let Ok(game_pos) = self.window.outer_position() else {
+            return;
+        };
+        let game_outer = self.window.outer_size();
+        let tool_outer = tw.window.outer_size();
+        let gap = 8i32;
+
+        let mut x = game_pos.x + game_outer.width as i32 + gap;
+        let mut y = game_pos.y;
+
+        if let Some(mon) = self
+            .window
+            .current_monitor()
+            .or_else(|| self.window.primary_monitor())
+        {
+            let mpos = mon.position();
+            let msize = mon.size();
+            let m_right = mpos.x + msize.width as i32;
+            let m_bottom = mpos.y + msize.height as i32;
+            let tw_w = tool_outer.width.max(400) as i32;
+            let tw_h = tool_outer.height.max(520) as i32;
+
+            if x + tw_w > m_right {
+                // Try docking on the left edge of the game window if right edge lacks room;
+                // otherwise clamp cleanly flush inside the right edge of the monitor.
+                let left_x = game_pos.x - tw_w - gap;
+                x = if left_x >= mpos.x {
+                    left_x
+                } else {
+                    (m_right - tw_w - 8).max(mpos.x)
+                };
+            }
+            if y + tw_h > m_bottom {
+                y = (m_bottom - tw_h - 40).max(mpos.y);
+            }
+            if y < mpos.y {
+                y = mpos.y;
+            }
+        }
+        tw.window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+
+    fn handle_tool_window_event(&mut self, event: WindowEvent) {
+        match &event {
+            WindowEvent::CloseRequested => {
+                // Closing the detached Automation Control Window ONLY hides it; the game keeps running!
+                self.settings.display.sidebar_collapsed = true;
+                if let Some(tw) = self.tool_window.as_mut() {
+                    tw.visible = false;
+                    tw.window.set_visible(false);
+                }
+                self.ui_dirty = true;
+                self.ui_urgent_redraw = true;
+                return;
+            }
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0 && new_size.height > 0 {
+                    if let Some(tw) = self.tool_window.as_mut() {
+                        tw.size = *new_size;
+                        configure_surface(
+                            &tw.surface,
+                            &self.descriptors.adapter,
+                            &self.descriptors.device,
+                            tw.surface_format,
+                            tw.size,
+                            30,
+                            self.hardware.display.refresh_hz,
+                        );
+                        tw.dirty = true;
+                        tw.urgent_redraw = true;
+                    }
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(tw) = self.tool_window.as_mut() {
+                    if tw.visible {
+                        tw.user_moved = true;
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    winit::event::KeyEvent {
+                        logical_key: Key::Named(NamedKey::F2),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                self.settings.display.sidebar_collapsed = true;
+                if let Some(tw) = self.tool_window.as_mut() {
+                    tw.visible = false;
+                    tw.window.set_visible(false);
+                }
+                self.ui_dirty = true;
+                self.ui_urgent_redraw = true;
+                return;
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(tw) = self.tool_window.as_mut() {
+                    let inner = tw.window.inner_size();
+                    if inner.width > 0 && inner.height > 0 && inner != tw.size {
+                        tw.size = inner;
+                        configure_surface(
+                            &tw.surface,
+                            &self.descriptors.adapter,
+                            &self.descriptors.device,
+                            tw.surface_format,
+                            tw.size,
+                            30,
+                            self.hardware.display.refresh_hz,
+                        );
+                    }
+                    tw.dirty = true;
+                    tw.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_tool_window(None);
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(tw) = self.tool_window.as_mut() {
+            let resp = tw.egui_winit.on_window_event(&tw.window, &event);
+            if resp.repaint {
+                tw.dirty = true;
+                if !matches!(&event, WindowEvent::CursorMoved { .. }) {
+                    tw.urgent_redraw = true;
+                }
+            }
+        }
+    }
+
+    pub fn render_tool_window(&mut self, smoke_capture_path: Option<&Path>) {
+        if self.tool_window.is_none() {
+            return;
+        }
+        let (size, surface_format) = {
+            let tw = self.tool_window.as_ref().unwrap();
+            if tw.size.width == 0 || tw.size.height == 0 {
+                if smoke_capture_path.is_none() {
+                    return;
+                }
+                (
+                    PhysicalSize::new(TOOL_WINDOW_WIDTH as u32, TOOL_WINDOW_HEIGHT as u32),
+                    tw.surface_format,
+                )
+            } else {
+                (tw.size, tw.surface_format)
+            }
+        };
+
+        let surface_texture = if smoke_capture_path.is_none() {
+            let tw = self.tool_window.as_ref().unwrap();
+            match tw.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(tex)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    configure_surface(
+                        &tw.surface,
+                        &self.descriptors.adapter,
+                        &self.descriptors.device,
+                        surface_format,
+                        size,
+                        30,
+                        self.hardware.display.refresh_hz,
+                    );
+                    return;
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => return,
+            }
+        } else {
+            None
+        };
+
+        self.refresh_ui_snapshots_if_needed();
+
+        let (raw_input, scale_factor, tool_ctx) = {
+            let tw = self.tool_window.as_mut().unwrap();
+            let mut raw = tw.egui_winit.take_egui_input(&tw.window);
+            let sf = tw.window.scale_factor() as f32;
+            if smoke_capture_path.is_some() && raw.screen_rect.is_none() {
+                raw.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(
+                        size.width as f32 / sf.max(0.5),
+                        size.height as f32 / sf.max(0.5),
+                    ),
+                ));
+            }
+            (raw, sf, tw.egui_winit.egui_ctx().clone())
+        };
+
+        let pending_login = self.pending_login_url.as_deref();
+        let login_status = self.login_status_text.as_str();
+        let toast_msg = self.toast.as_ref().map(|(m, _)| m.as_str());
+        let mut actions = Vec::new();
+        let mut full_output = tool_ctx.run_ui(raw_input, |ui| {
+            let mut view = UiViewData {
+                settings: &mut self.settings,
+                hardware: &self.hardware,
+                telemetry: &self.latest_telemetry,
+                ram_series: &self.cached_ram_series,
+                fps_series: &self.cached_fps_series,
+                automation: &self.cached_automation_snap,
+                world: &self.cached_world_snap,
+                recent_logs: &self.cached_recent_logs,
+                recent_ei_calls: &self.cached_recent_ei,
+                recent_packets: &self.cached_recent_packets,
+                stage_texture: None,
+                pending_login_url: pending_login,
+                login_status_text: login_status,
+                saved_replays: &self.saved_replays,
+                formations: &self.formations,
+                toast_message: toast_msg,
+            };
+            actions = self.ui_app.draw_control_window(&tool_ctx, ui, &mut view);
+        });
+        let used_rect_w = tool_ctx.globally_used_rect().width();
+
+        let effective_ppp = if full_output.pixels_per_point.is_finite()
+            && full_output.pixels_per_point > 0.1
+        {
+            full_output.pixels_per_point
+        } else {
+            scale_factor.max(0.5)
+        };
+        let clipped_primitives = tool_ctx.tessellate(full_output.shapes, effective_ppp);
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [size.width, size.height],
+            pixels_per_point: effective_ppp,
+        };
+
+        if let Some(tw) = self.tool_window.as_mut() {
+            tw.egui_winit
+                .handle_platform_output(&tw.window, full_output.platform_output);
+            for (id, image_deltas) in full_output.textures_delta.set.drain() {
+                for image_delta in &image_deltas {
+                    tw.egui_renderer.update_texture(
+                        &self.descriptors.device,
+                        &self.descriptors.queue,
+                        id,
+                        image_delta,
+                    );
+                }
+            }
+
+            if let Some(out_path) = smoke_capture_path {
+                match capture_composite_png(
+                    &self.descriptors.device,
+                    &self.descriptors.queue,
+                    &mut tw.egui_renderer,
+                    surface_format,
+                    size.width,
+                    size.height,
+                    &clipped_primitives,
+                    &screen_descriptor,
+                    out_path,
+                ) {
+                    Ok((w, h, bytes)) => {
+                        self.logger.log_src(
+                            LogLevel::Info,
+                            "smoke",
+                            format!(
+                                "TOOL_SNAP tab={:?} size={w}x{h} ppp={effective_ppp:.2} logical_w={:.1} used_w={used_rect_w:.1} bytes={bytes} path={}",
+                                self.settings.display.panel_tab,
+                                size.width as f32 / effective_ppp,
+                                out_path.display()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.logger.log_src(
+                            LogLevel::Error,
+                            "smoke",
+                            format!("独立辅助窗口 QA 截图失败: {err:#}"),
+                        );
+                        self.smoke_error = Some(err);
+                    }
+                }
+            } else if let Some(surface_texture) = surface_texture {
+                let mut encoder = self.descriptors.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("aoqi tool window egui encoder"),
+                    },
+                );
+                let mut command_buffers = tw.egui_renderer.update_buffers(
+                    &self.descriptors.device,
+                    &self.descriptors.queue,
+                    &mut encoder,
+                    &clipped_primitives,
+                    &screen_descriptor,
+                );
+                {
+                    let surface_view = surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let mut render_pass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("aoqi tool window pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &surface_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 0.04,
+                                        g: 0.07,
+                                        b: 0.12,
+                                        a: 1.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            ..Default::default()
+                        })
+                        .forget_lifetime();
+                    tw.egui_renderer.render(
+                        &mut render_pass,
+                        &clipped_primitives,
+                        &screen_descriptor,
+                    );
+                }
+                command_buffers.push(encoder.finish());
+                self.descriptors.queue.submit(command_buffers);
+                tw.window.pre_present_notify();
+                self.descriptors.queue.present(surface_texture);
+            }
+
+            for id in full_output.textures_delta.free.drain() {
+                tw.egui_renderer.free_texture(&id);
+            }
+            tw.last_draw = Instant::now();
+            tw.dirty = false;
+            tw.urgent_redraw = false;
+        }
+
+        self.sync_direct_settings();
+        if !actions.is_empty() {
+            self.handle_ui_actions(actions);
+            self.ui_snapshots_dirty = true;
+            self.ui_dirty = true;
+            self.mark_tool_window_dirty();
+        }
     }
 
     /// Toggles 1080P Cinema / Borderless Fullscreen mode (`F11` / Topbar「1080P」).
@@ -1245,6 +1863,8 @@ impl ClientRuntime {
             } if !self.ui_app.state.fullscreen_cinema => {
                 self.settings.display.sidebar_collapsed =
                     !self.settings.display.sidebar_collapsed;
+                self.tool_window_focus_requested = !self.settings.display.sidebar_collapsed;
+                self.sync_tool_window_visibility(event_loop);
                 self.ui_dirty = true;
                 self.ui_urgent_redraw = true;
                 return;
@@ -1691,6 +2311,9 @@ impl ClientRuntime {
             }
         }
 
+        // Reconcile detached Automation Control Window visibility (lazy creation / show / hide).
+        self.sync_tool_window_visibility(event_loop);
+
         // Request UI redraws cleanly without VSync-stalling on 1000Hz mouse moves:
         // - Urgent discrete UI interactions (clicks/typing/scroll) present within <= 6 ms.
         // - Hover/dirty updates & Flash renders coalesce cleanly onto the active 30/60/90/120 FPS cadence.
@@ -1708,6 +2331,21 @@ impl ClientRuntime {
             let want_dirty = self.ui_dirty && since_ui >= dirty_gate;
             if engine_rendered || want_urgent || want_dirty || since_ui >= ui_interval {
                 self.window.request_redraw();
+            }
+        }
+
+        // Detached Automation Control Window redraws ONLY on input or relaxed 4 Hz telemetry tick
+        // (zero GPU overhead when hidden, zero impact on main game 60/90/120 FPS pacing!).
+        if let Some(tw) = self.tool_window.as_ref() {
+            let tw_minimized =
+                tw.window.is_minimized().unwrap_or(false) || tw.size.width == 0 || tw.size.height == 0;
+            if tw.visible && !tw_minimized {
+                let since_tool = now.duration_since(tw.last_draw);
+                let want_tool_urgent = tw.urgent_redraw && since_tool >= Duration::from_millis(6);
+                let want_tool_dirty = tw.dirty && since_tool >= Duration::from_millis(16);
+                if want_tool_urgent || want_tool_dirty || since_tool >= TOOL_WINDOW_IDLE_REFRESH {
+                    tw.window.request_redraw();
+                }
             }
         }
 
@@ -1907,41 +2545,57 @@ impl ClientRuntime {
                         "tab_daily" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Daily;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_queue" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Queue;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_battle" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Battle;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_accounts" | "tab_settings" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Accounts;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_resources" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Resources;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_activity" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Activity;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_story" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Story;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         "tab_other" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Other;
                             self.settings.display.sidebar_collapsed = false;
+                            self.sync_tool_window_visibility(event_loop);
+                            self.mark_tool_window_dirty();
                             self.ui_dirty = true;
                         }
                         _ => {}
@@ -2022,7 +2676,15 @@ impl ClientRuntime {
                         self.settings.display.sidebar_collapsed,
                     ),
                 );
-                self.render_frame(Some(&snap_path));
+                if name.to_ascii_lowercase().contains("tool") {
+                    self.settings.display.sidebar_collapsed = false;
+                    self.sync_tool_window_visibility(event_loop);
+                    // Run 1 warm-up pass so egui layout settles before screenshot capture.
+                    self.render_tool_window(None);
+                    self.render_tool_window(Some(&snap_path));
+                } else {
+                    self.render_frame(Some(&snap_path));
+                }
             }
         }
 
@@ -2031,6 +2693,7 @@ impl ClientRuntime {
             if !self.smoke_captured && smoke_elapsed >= Duration::from_secs(smoke.duration_secs) {
                 self.perform_smoke_capture(&smoke.screenshot_path);
                 self.smoke_captured = true;
+                self.shutdown_requested = true;
                 self.shutdown_cleanup();
                 event_loop.exit();
                 return;
@@ -2837,7 +3500,8 @@ impl ClientRuntime {
             server.shutdown();
         }
 
-        // 5. Drop Flash engine before releasing shared GPU descriptors & restore OS timer/EcoQoS.
+        // 5. Drop detached Automation Control Window & Flash engine before releasing shared GPU descriptors.
+        self.tool_window = None;
         self.engine = None;
         self.high_res_timer = None;
         let _ = aoqi_win32::set_process_eco_qos(false);

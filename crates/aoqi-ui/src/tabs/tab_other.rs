@@ -37,7 +37,7 @@ pub fn draw(
         );
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if mini_action_button(
                 ui,
                 palette,
@@ -59,7 +59,7 @@ pub fn draw(
         });
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("原型").size(11.0).color(palette.text_secondary));
             ui.add(DragValue::new(&mut state.new_model_src_id).range(0..=999_999));
             ui.label(RichText::new("-> 目标").size(11.0).color(palette.text_secondary));
@@ -92,7 +92,7 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.model_code_input)
-                    .desired_width((ui.available_width() - 88.0).max(110.0))
+                    .desired_width((ui.available_width() - 110.0).max(110.0))
                     .hint_text("粘贴 MYMODEL 或 原型>目标 改模码"),
             );
             if secondary_button(ui, palette, "导入改模码").clicked()
@@ -160,7 +160,7 @@ pub fn draw(
                 .size(10.0)
                 .color(palette.text_muted),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if secondary_button(ui, palette, "充能 1 次").clicked() {
                 actions.push(UiAction::ChargeRide {
                     ride_id: state.ride_selected_id,
@@ -292,7 +292,7 @@ pub fn draw(
             }
             ui.add(
                 egui::TextEdit::singleline(&mut state.alliance_member_search)
-                    .desired_width(ui.available_width())
+                    .desired_width((ui.available_width() - 8.0).max(120.0))
                     .hint_text("搜索成员名称（按灵初总战斗力由高到低排序）"),
             );
             ui.add_space(4.0);
@@ -318,6 +318,7 @@ pub fn draw(
                 Grid::new("aoqi_alliance_power_grid")
                     .num_columns(3)
                     .striped(true)
+                    .max_col_width((ui.available_width() * 0.48).max(96.0))
                     .spacing(Vec2::new(8.0, 3.0))
                     .show(ui, |ui| {
                         ui.label(RichText::new("排名").size(10.5).strong().color(palette.text_secondary));
@@ -326,7 +327,7 @@ pub fn draw(
                         ui.end_row();
                         for m in filtered.into_iter().take(25) {
                             ui.label(RichText::new(format!("#{}", m.rank)).size(11.0).color(palette.accent));
-                            ui.label(RichText::new(&m.name).size(11.0).color(palette.text_primary));
+                            ui.add(egui::Label::new(RichText::new(&m.name).size(11.0).color(palette.text_primary)).truncate());
                             ui.label(RichText::new(format!("{}", m.total_power)).size(11.0).strong().color(palette.secondary_accent));
                             ui.end_row();
                         }
@@ -342,7 +343,7 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.lucky_did_input)
-                    .desired_width((ui.available_width() - 62.0).max(110.0))
+                    .desired_width((ui.available_width() - 80.0).max(110.0))
                     .hint_text("请输入其它多多号"),
             );
             if primary_button(ui, palette, "查询").clicked() {

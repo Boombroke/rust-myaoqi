@@ -34,8 +34,8 @@ pub use system::{
 };
 pub use window::{
     find_main_window_for_pid, process_responsiveness, set_dark_titlebar, set_process_dpi_aware,
-    set_window_border_color, set_window_corners, set_window_rounded_corners, set_window_topmost,
-    show_error, show_info, Responsiveness,
+    set_window_border_color, set_window_border_none, set_window_corners, set_window_rounded_corners,
+    set_window_topmost, show_error, show_info, Responsiveness,
 };
 
 #[cfg(test)]

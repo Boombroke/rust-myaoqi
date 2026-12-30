@@ -172,6 +172,7 @@ fn draw_resource_panel(
                         Grid::new("aoqi_resource_table")
                             .num_columns(3)
                             .striped(true)
+                            .max_col_width((ui.available_width() * 0.50).max(96.0))
                             .spacing(Vec2::new(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("资源名称").size(11.0).strong().color(palette.text_secondary));
@@ -179,7 +180,7 @@ fn draw_resource_panel(
                                 ui.label(RichText::new("持有").size(11.0).strong().color(palette.text_secondary));
                                 ui.end_row();
                                 for (name, qty, cat) in rows.into_iter().take(60) {
-                                    ui.label(RichText::new(name).size(11.5).color(palette.text_primary));
+                                    ui.add(egui::Label::new(RichText::new(name).size(11.5).color(palette.text_primary)).truncate());
                                     tag_badge(ui, palette.secondary_accent, cat.label_zh());
                                     ui.label(RichText::new(format!("{qty}")).size(11.5).strong().color(palette.accent));
                                     ui.end_row();
@@ -243,6 +244,7 @@ fn draw_resource_logs(
                         Grid::new("aoqi_resource_changes_grid")
                             .num_columns(3)
                             .striped(true)
+                            .max_col_width((ui.available_width() * 0.48).max(96.0))
                             .spacing(Vec2::new(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("时间").size(10.5).strong().color(palette.text_secondary));
@@ -251,7 +253,7 @@ fn draw_resource_logs(
                                 ui.end_row();
                                 for entry in view.world.material_changes.iter().rev().take(50) {
                                     ui.label(RichText::new(&entry.time_label).size(10.5).color(palette.text_muted));
-                                    ui.label(RichText::new(&entry.item_name).size(11.0).color(palette.text_primary));
+                                    ui.add(egui::Label::new(RichText::new(&entry.item_name).size(11.0).color(palette.text_primary)).truncate());
                                     let col = if entry.delta >= 0 {
                                         palette.success
                                     } else {
@@ -283,7 +285,7 @@ fn draw_cultivation_and_exchange(
     card(ui, palette, Some("养成详情检查"), None, |ui| {
         const SCOPES: [&str; 4] = ["全部", "仅背包", "仅普通仓库", "仅精英仓库"];
         let scope_idx = (state.cultivation_scope as usize).min(SCOPES.len() - 1);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("检查范围").size(11.5).color(palette.text_secondary));
             ComboBox::from_id_salt("aoqi_cult_scope")
                 .width(120.0)

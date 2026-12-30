@@ -223,10 +223,11 @@ fn draw_special_activities(
                 .color(palette.text_secondary),
         );
         ui.add_space(3.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let input_w = (ui.available_width() - 104.0).clamp(110.0, 220.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.gift_share_url_input)
-                    .desired_width((ui.available_width() - 88.0).max(110.0))
+                    .desired_width(input_w)
                     .hint_text("在这里粘贴官网活动的分享链接"),
             );
             if primary_button(ui, palette, "核验并领取").clicked() {

@@ -85,7 +85,7 @@ fn draw_formation_parser(
         ui.add(
             egui::TextEdit::multiline(&mut state.formation_code_input)
                 .desired_rows(2)
-                .desired_width(ui.available_width())
+                .desired_width((ui.available_width() - 8.0).max(120.0))
                 .hint_text("粘贴官方阵型码、My 阵型码 (AOQI-F1|...) 或 站位:精灵ID"),
         );
         ui.add_space(4.0);
@@ -125,23 +125,21 @@ fn draw_formation_parser(
                 }
             });
             ui.add_space(4.0);
-            // Visual 3x3 九宫格 preview (slots 1..=9)
+            // Visual 3x3 九宫格 preview (slots 1..=9) — exact equal 3 columns, zero horizontal overflow
             Frame::new()
                 .fill(palette.canvas_bg)
                 .stroke(Stroke::new(1.0, palette.border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(5))
                 .show(ui, |ui| {
-                    let cell_w = ((ui.available_width() - 12.0) / 3.0).clamp(64.0, 96.0);
-                    Grid::new("aoqi_formation_3x3_grid")
-                        .num_columns(3)
-                        .spacing(Vec2::new(4.0, 4.0))
-                        .show(ui, |ui| {
-                            for slot_num in 1u8..=9 {
-                                let found = spec
-                                    .slots
-                                    .iter()
-                                    .find(|s| s.slot_index == slot_num || (slot_num == 1 && s.slot_index == 0));
+                    ui.set_width(ui.available_width());
+                    for row in 0u8..3 {
+                        ui.columns(3, |cols| {
+                            for col in 0u8..3 {
+                                let slot_num = row * 3 + col + 1;
+                                let found = spec.slots.iter().find(|s| {
+                                    s.slot_index == slot_num || (slot_num == 1 && s.slot_index == 0)
+                                });
                                 Frame::new()
                                     .fill(if found.is_some() {
                                         palette.tint_bg(palette.accent)
@@ -158,8 +156,9 @@ fn draw_formation_parser(
                                     ))
                                     .corner_radius(CornerRadius::same(4))
                                     .inner_margin(Margin::same(4))
-                                    .show(ui, |ui| {
-                                        ui.set_min_size(Vec2::new(cell_w, 34.0));
+                                    .show(&mut cols[col as usize], |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(34.0);
                                         ui.vertical(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{slot_num}号位"))
@@ -167,11 +166,14 @@ fn draw_formation_parser(
                                                     .color(palette.text_muted),
                                             );
                                             if let Some(s) = found {
-                                                ui.label(
-                                                    RichText::new(&s.pet_name)
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(palette.text_primary),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&s.pet_name)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(palette.text_primary),
+                                                    )
+                                                    .truncate(),
                                                 );
                                             } else {
                                                 ui.label(
@@ -182,11 +184,12 @@ fn draw_formation_parser(
                                             }
                                         });
                                     });
-                                if slot_num % 3 == 0 {
-                                    ui.end_row();
-                                }
                             }
                         });
+                        if row < 2 {
+                            ui.add_space(4.0);
+                        }
+                    }
                 });
 
             ui.add_space(5.0);
@@ -221,10 +224,11 @@ fn draw_bag_codes_card(
     actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("背包码管理"), None, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let input_w = (ui.available_width() - 156.0).clamp(110.0, 220.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.bag_preset_name_input)
-                    .desired_width((ui.available_width() - 150.0).max(90.0))
+                    .desired_width(input_w)
                     .hint_text("请输入背包名称"),
             );
             if primary_button(ui, palette, "保存背包").clicked() {
@@ -281,10 +285,11 @@ fn draw_strategy_seal_card(
     _actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("攻略筛选与封印精灵管理"), None, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let input_w = (ui.available_width() - 108.0).clamp(110.0, 220.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.strategy_stage_search)
-                    .desired_width((ui.available_width() - 90.0).max(110.0))
+                    .desired_width(input_w)
                     .hint_text("搜索关卡或大组名"),
             );
             ui.checkbox(
@@ -303,10 +308,11 @@ fn draw_strategy_seal_card(
 
         ui.add_space(5.0);
         section_label(ui, palette, "已封印精灵（攻略查询中自动排除）");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let input_w = (ui.available_width() - 122.0).clamp(100.0, 220.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_exclusion_input)
-                    .desired_width((ui.available_width() - 108.0).max(100.0))
+                    .desired_width(input_w)
                     .hint_text("输入要封印的精灵名或ID"),
             );
             if primary_button(ui, palette, "封印").clicked() {
@@ -380,7 +386,7 @@ pub(crate) fn draw_replay_inspector(
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.replay_path_input)
-                        .desired_width((ui.available_width() - 94.0).max(110.0))
+                        .desired_width((ui.available_width() - 104.0).max(110.0))
                         .hint_text(r"输入战报 JSON 路径 (如 222.json)"),
                 );
                 if secondary_button(ui, palette, "加载文件").clicked() {

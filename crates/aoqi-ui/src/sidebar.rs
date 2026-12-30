@@ -1,10 +1,22 @@
-//! Collapsible right-side Aoqi Control Center aligned 1:1 with MyPura 2.0.1's
-//! 8 primary tabs: 「设置 | 资源 | 日常 | 刷关 | 活动 | 阵容 | 剧情 | 其它」.
+//! Aoqi Control Center aligned 1:1 with MyPura 2.0.1's 8 primary tabs:
+//! 「设置 | 资源 | 日常 | 刷关 | 活动 | 阵容 | 剧情 | 其它」.
+//!
+//! Supports BOTH:
+//! - [`draw_control_window_contents`]: Dedicated detached native OS window (`奥奇传说 · 辅助控制台`)
+//! - [`draw_sidebar`]: Fixed-width embedded right panel fallback (used in tests & launcher)
+//!
+//! Layout invariance guarantee:
+//! - Scrollbar track is permanently reserved via `ScrollStyle::solid()` +
+//!   `ScrollBarVisibility::AlwaysVisible` so switching between short and tall tabs
+//!   never shifts `available_width` by even 1 pixel.
+//! - The 4×2 tab bar fills 100% of the exact inner width symmetrically with no
+//!   arbitrary upper clamp, and embedded mode uses a locked `exact_size` so wide
+//!   content can never resize or deform the panel.
 
 use aoqi_protocol::{PanelTab, QueueRunState};
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Grid, Layout, Margin, Panel, Pos2, RichText,
-    ScrollArea, Stroke, Ui, Vec2,
+    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Grid, Layout, Margin, Panel, Pos2,
+    RichText, ScrollArea, Stroke, Ui, Vec2,
 };
 
 use crate::state::{UiAction, UiState, UiViewData};
@@ -12,6 +24,27 @@ use crate::tabs;
 use crate::theme::ThemePalette;
 use crate::widgets::{primary_button, secondary_button, status_pill};
 
+/// Renders the full 8-tab MyPura Control Center filling the entire detached
+/// standalone OS window (`奥奇传说 · 辅助控制台`).
+pub fn draw_control_window_contents(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let frame = Frame::new()
+        .fill(palette.sidebar_bg)
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin::symmetric(10, 8));
+
+    CentralPanel::default().frame(frame).show(ui, |ui| {
+        draw_control_panel_body(ui, palette, state, view, actions);
+    });
+}
+
+/// Renders the fixed-width embedded right sidebar (used when
+/// `state.detached_control_window == false`).
 pub fn draw_sidebar(
     ui: &mut Ui,
     palette: &ThemePalette,
@@ -23,122 +56,129 @@ pub fn draw_sidebar(
         return;
     }
 
+    let locked_w = state.sidebar_width.clamp(340.0, 420.0);
     let frame = Frame::new()
         .fill(palette.sidebar_bg)
         .stroke(Stroke::new(1.0, palette.border))
         .inner_margin(Margin::symmetric(8, 8));
 
-    let resp = Panel::right("aoqi_sidebar")
-        .resizable(true)
-        .default_size(state.sidebar_width)
-        .size_range(312.0..=380.0)
+    Panel::right("aoqi_sidebar")
+        .resizable(false)
+        .exact_size(locked_w)
         .show_separator_line(false)
         .frame(frame)
         .show(ui, |ui| {
-            ui.set_max_width(ui.available_width());
+            draw_control_panel_body(ui, palette, state, view, actions);
+        });
+}
 
-            // In consumer mode, show the exact 8-tab MyPura navigation bar:
-            // Row 1: 设置 | 资源 | 日常 | 刷关
-            // Row 2: 活动 | 阵容 | 剧情 | 其它
-            if !state.dev_mode {
-                if matches!(
-                    view.settings.display.panel_tab,
-                    PanelTab::Dashboard | PanelTab::Diagnostics
-                ) {
-                    view.settings.display.panel_tab = PanelTab::Daily;
+fn draw_control_panel_body(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    // Lock exact width and reserve a constant-width solid scrollbar gutter so
+    // switching between ANY pair of tabs yields 0.0 px horizontal jitter/deformation.
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+    let panel_w = ui.available_width().max(260.0);
+    ui.set_min_width(panel_w);
+    ui.set_max_width(panel_w);
+
+    // 1. Pinned 4×2 8-Tab MyPura Navigation Bar (Row 1: 设置|资源|日常|刷关 · Row 2: 活动|阵容|剧情|其它)
+    if !state.dev_mode {
+        if matches!(
+            view.settings.display.panel_tab,
+            PanelTab::Dashboard | PanelTab::Diagnostics
+        ) {
+            view.settings.display.panel_tab = PanelTab::Daily;
+        }
+        draw_mypura_eight_tab_grid(ui, palette, state, view, panel_w);
+    } else {
+        draw_dev_tab_strip(ui, palette, state, view, panel_w);
+    }
+    ui.add_space(6.0);
+
+    // Reserve exact space for the sticky footer bar at the bottom
+    let footer_h = 38.0;
+    let body_h = (ui.available_height() - footer_h).max(100.0);
+
+    // 2. Scrollable Tab Body with Always-Visible Scrollbar Track (zero width jump!)
+    ScrollArea::vertical()
+        .id_salt(("aoqi_sidebar_scroll", view.settings.display.panel_tab))
+        .max_height(body_h)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            let body_w = (ui.available_width() - 2.0).max(200.0);
+            ui.set_min_width(body_w);
+            ui.set_max_width(body_w);
+            match view.settings.display.panel_tab {
+                PanelTab::Accounts => {
+                    tabs::tab_accounts::draw(ui, palette, state, view, actions);
                 }
-                draw_mypura_eight_tab_grid(ui, palette, state, view);
-            } else {
-                draw_dev_tab_strip(ui, palette, state, view);
+                PanelTab::Resources => {
+                    tabs::tab_resources::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Daily => {
+                    tabs::tab_daily::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Queue => {
+                    tabs::tab_queue::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Activity => {
+                    tabs::tab_activity::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Battle => {
+                    tabs::tab_battle::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Story => {
+                    tabs::tab_story::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Other => {
+                    tabs::tab_other::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Dashboard if state.dev_mode => {
+                    tabs::tab_dashboard::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Diagnostics if state.dev_mode => {
+                    tabs::tab_diagnostics::draw(ui, palette, state, view, actions);
+                }
+                PanelTab::Dashboard | PanelTab::Diagnostics => {
+                    tabs::tab_daily::draw(ui, palette, state, view, actions);
+                }
             }
-            ui.add_space(6.0);
-
-            // Reserve space for sticky footer bar at bottom
-            let footer_h = 36.0;
-            let body_h = (ui.available_height() - footer_h).max(100.0);
-
-            // 2. Scrollable Tab Body
-            ScrollArea::vertical()
-                .id_salt(("aoqi_sidebar_scroll", view.settings.display.panel_tab))
-                .max_height(body_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let body_w = ui.available_width();
-                    ui.set_width(body_w);
-                    ui.set_max_width(body_w);
-                    match view.settings.display.panel_tab {
-                        PanelTab::Accounts => {
-                            tabs::tab_accounts::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Resources => {
-                            tabs::tab_resources::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Daily => {
-                            tabs::tab_daily::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Queue => {
-                            tabs::tab_queue::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Activity => {
-                            tabs::tab_activity::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Battle => {
-                            tabs::tab_battle::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Story => {
-                            tabs::tab_story::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Other => {
-                            tabs::tab_other::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Dashboard if state.dev_mode => {
-                            tabs::tab_dashboard::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Diagnostics if state.dev_mode => {
-                            tabs::tab_diagnostics::draw(ui, palette, state, view, actions);
-                        }
-                        PanelTab::Dashboard | PanelTab::Diagnostics => {
-                            tabs::tab_daily::draw(ui, palette, state, view, actions);
-                        }
-                    }
-                    ui.add_space(8.0);
-                });
-
-            // 3. Sticky Footer Bar
-            ui.separator();
-            ui.horizontal(|ui| {
-                let (player_badge, badge_color) = if view.world.player.logged_in {
-                    let name = view
-                        .world
-                        .player
-                        .nickname
-                        .as_deref()
-                        .or(view.world.player.duoduo_id.as_deref())
-                        .unwrap_or("已登录");
-                    (format!("角色：{name}"), palette.success)
-                } else {
-                    ("未登录".to_owned(), palette.text_muted)
-                };
-                status_pill(ui, badge_color, &player_badge);
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, palette, "保存配置").clicked() {
-                        actions.push(UiAction::SaveSettings);
-                    }
-                    if state.dev_mode
-                        && secondary_button(ui, palette, "退出诊断").clicked()
-                    {
-                        state.dev_mode = false;
-                        actions.push(UiAction::ToggleDevMode);
-                    }
-                });
-            });
+            ui.add_space(8.0);
         });
 
-    let measured = resp.response.rect.width();
-    if measured.is_finite() && measured >= 300.0 {
-        state.sidebar_width = measured.clamp(312.0, 380.0);
-    }
+    // 3. Sticky Footer Bar (pinned identically across all 8 tabs)
+    ui.separator();
+    ui.horizontal(|ui| {
+        let (player_badge, badge_color) = if view.world.player.logged_in {
+            let name = view
+                .world
+                .player
+                .nickname
+                .as_deref()
+                .or(view.world.player.duoduo_id.as_deref())
+                .unwrap_or("已登录");
+            (format!("角色：{name}"), palette.success)
+        } else {
+            ("未登录".to_owned(), palette.text_muted)
+        };
+        status_pill(ui, badge_color, &player_badge);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if primary_button(ui, palette, "保存配置").clicked() {
+                actions.push(UiAction::SaveSettings);
+            }
+            if state.dev_mode && secondary_button(ui, palette, "退出诊断").clicked() {
+                state.dev_mode = false;
+                actions.push(UiAction::ToggleDevMode);
+            }
+        });
+    });
 }
 
 fn tab_live_indicator(
@@ -170,9 +210,11 @@ fn draw_mypura_eight_tab_grid(
     palette: &ThemePalette,
     state: &UiState,
     view: &mut UiViewData<'_>,
+    panel_w: f32,
 ) {
     let active_tab = view.settings.display.panel_tab;
-    let cell_w = ((ui.available_width() - 20.0) / 4.0).clamp(58.0, 88.0);
+    // Exact symmetric 4-column width: outer frame margin (3*2) + stroke (2) + 3 gaps (3*3) = 17px
+    let cell_w = ((panel_w - 17.0) / 4.0).max(58.0);
 
     Frame::new()
         .fill(palette.canvas_bg)
@@ -180,6 +222,7 @@ fn draw_mypura_eight_tab_grid(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
+            ui.set_width((panel_w - 8.0).max(240.0));
             Grid::new("aoqi_mypura_8tab_grid")
                 .num_columns(4)
                 .spacing(Vec2::new(3.0, 3.0))
@@ -233,11 +276,12 @@ fn draw_dev_tab_strip(
     palette: &ThemePalette,
     state: &UiState,
     view: &mut UiViewData<'_>,
+    panel_w: f32,
 ) {
-    draw_mypura_eight_tab_grid(ui, palette, state, view);
+    draw_mypura_eight_tab_grid(ui, palette, state, view, panel_w);
     ui.add_space(4.0);
     let active_tab = view.settings.display.panel_tab;
-    let half_w = ((ui.available_width() - 6.0) / 2.0).max(110.0);
+    let half_w = ((panel_w - 6.0) / 2.0).max(110.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (tab, label) in [

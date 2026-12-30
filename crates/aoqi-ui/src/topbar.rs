@@ -10,8 +10,8 @@ use crate::state::{UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{preset_chip_compact, status_pill};
 
-/// Fixed logical height of the top capsule toolbar.
-pub const TOPBAR_HEIGHT: f32 = 46.0;
+/// Fixed logical height of the slim immersive top toolbar.
+pub const TOPBAR_HEIGHT: f32 = 38.0;
 
 pub fn draw_topbar(
     ui: &mut Ui,
@@ -20,12 +20,13 @@ pub fn draw_topbar(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    // Borderless sides & top — only a clean subtle hairline separating the top bar from the game.
     let frame = Frame::new()
         .fill(palette.topbar_bg)
-        .stroke(Stroke::new(1.0, palette.border))
-        .inner_margin(Margin::symmetric(12, 6));
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin::symmetric(10, 4));
 
-    Panel::top("aoqi_topbar")
+    let resp = Panel::top("aoqi_topbar")
         .exact_size(TOPBAR_HEIGHT)
         .show_separator_line(false)
         .frame(frame)
@@ -104,21 +105,36 @@ pub fn draw_topbar(
                         actions.push(UiAction::ToggleFullscreen1080p);
                     }
 
-                    // Sidebar collapse/expand toggle (F2)
-                    let sidebar_text = if view.settings.display.sidebar_collapsed {
-                        if is_medium { "« 辅助面板" } else { "« 面板" }
-                    } else {
-                        "收起 »"
-                    };
+                    // Detached automation window / sidebar toggle (F2)
+                    let (sidebar_text, sidebar_active, sidebar_tip) =
+                        if state.detached_control_window {
+                            if view.settings.display.sidebar_collapsed {
+                                ("辅助工具", false, "打开独立分离的辅助控制窗口 (快捷键 F2)")
+                            } else {
+                                ("辅助已开", true, "隐藏或切换独立辅助控制窗口 (快捷键 F2)")
+                            }
+                        } else if view.settings.display.sidebar_collapsed {
+                            (
+                                if is_medium { "« 辅助面板" } else { "« 面板" },
+                                true,
+                                "展开或收起右侧辅助面板 (快捷键 F2)",
+                            )
+                        } else {
+                            ("收起 »", false, "展开或收起右侧辅助面板 (快捷键 F2)")
+                        };
                     if toolbar_chip_button(
                         ui,
                         palette,
                         sidebar_text,
-                        view.settings.display.sidebar_collapsed,
+                        sidebar_active,
                         palette.accent,
-                        chip_min_w,
+                        if state.detached_control_window {
+                            58.0
+                        } else {
+                            chip_min_w
+                        },
                     )
-                    .on_hover_text("展开或收起右侧辅助面板 (快捷键 F2)")
+                    .on_hover_text(sidebar_tip)
                     .clicked()
                     {
                         view.settings.display.sidebar_collapsed =
@@ -258,6 +274,21 @@ pub fn draw_topbar(
                 });
             });
         });
+
+    // Subtle 1px bottom hairline only (no left/right/top outer UI stroke)
+    let r = resp.response.rect;
+    ui.painter().line_segment(
+        [Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)],
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(
+                palette.border.r(),
+                palette.border.g(),
+                palette.border.b(),
+                120,
+            ),
+        ),
+    );
 }
 
 fn draw_brand_emblem(ui: &mut Ui, palette: &ThemePalette) {
@@ -512,8 +543,8 @@ fn toolbar_chip_button(
         Button::new(RichText::new(label).size(11.5).color(text_color))
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(min_width, 25.0)),
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(min_width, 23.0)),
     )
 }
 

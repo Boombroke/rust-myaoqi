@@ -280,6 +280,37 @@ pub fn set_window_border_color(hwnd: isize, r: u8, g: u8, b: u8) -> bool {
     }
 }
 
+/// Suppresses the Windows 11 1px outer DWM window border (`DWMWA_COLOR_NONE = 0xFFFFFFFE`)
+/// so the game viewport sits edge-to-edge without any colored side/bottom halo.
+pub fn set_window_border_none(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+
+        use crate::ffi::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, HWND};
+
+        if hwnd == 0 {
+            return false;
+        }
+        const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_BORDER_COLOR,
+                (&DWMWA_COLOR_NONE as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        };
+        hr >= 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 #[cfg(windows)]
 struct FindMainWindowCtx {
     pid: u32,

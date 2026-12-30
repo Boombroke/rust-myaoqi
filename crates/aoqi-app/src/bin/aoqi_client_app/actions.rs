@@ -281,6 +281,11 @@ impl ClientRuntime {
             UiAction::SetTheme(theme) => {
                 self.settings.display.theme = theme;
                 let palette = apply_theme(self.egui_winit.egui_ctx(), theme);
+                if let Some(tw) = self.tool_window.as_mut() {
+                    let _ = apply_theme(tw.egui_winit.egui_ctx(), theme);
+                    tw.dirty = true;
+                    tw.urgent_redraw = true;
+                }
                 self.ui_app.state.applied_theme = Some(theme);
                 self.apply_dwm_theme(palette.is_dark);
                 self.ui_dirty = true;
@@ -954,7 +959,7 @@ impl ClientRuntime {
             },
             UiAction::CopyFormationCode(spec) => {
                 let code = encode_formation_code(&spec);
-                self.egui_winit.egui_ctx().copy_text(code);
+                self.copy_text_to_clipboard(code);
                 self.show_toast("阵型码已为您复制到剪切板咯，快去分享吧~".to_owned());
             }
             UiAction::ApplyFormationChain(name) => {
@@ -1246,7 +1251,7 @@ impl ClientRuntime {
                 } else {
                     let code = encode_model_rules_code(rules);
                     self.ui_app.state.model_code_input = code.clone();
-                    self.egui_winit.egui_ctx().copy_text(code.clone());
+                    self.copy_text_to_clipboard(code.clone());
                     self.show_toast(format!("改模码已复制到剪贴板：{code}"));
                 }
             }
@@ -1320,13 +1325,18 @@ impl ClientRuntime {
             }
             UiAction::ToggleSidebar => {
                 // `aoqi-ui` already toggled `settings.display.sidebar_collapsed`.
+                // `on_about_to_wait` reconciles the detached Automation Control Window visibility.
+                self.tool_window_focus_requested = !self.settings.display.sidebar_collapsed;
+                self.mark_tool_window_dirty();
                 self.ui_dirty = true;
             }
             UiAction::ToggleCompactMode => {
                 // `aoqi-ui` already toggled `ui_app.state.compact_mode`.
+                self.mark_tool_window_dirty();
                 self.ui_dirty = true;
             }
             UiAction::ToggleDevMode => {
+                self.mark_tool_window_dirty();
                 self.ui_dirty = true;
             }
         }
