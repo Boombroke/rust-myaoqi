@@ -14,10 +14,10 @@ use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
-use gc_arena::lock::{OnceLock, RefLock};
+use gc_arena::lock::{Lock, OnceLock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
-use std::cell::{Ref, RefMut};
+use std::cell::{Cell, Ref, RefMut};
 use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
@@ -104,10 +104,6 @@ pub struct Method<'gc>(Gc<'gc, MethodData<'gc>>);
 struct MethodData<'gc> {
     /// The translation unit this function was defined in.
     txunit: TranslationUnit<'gc>,
-
-    /// The underlying ABC file of the above translation unit.
-    #[collect(require_static)]
-    abc: Rc<AbcFile>,
 
     /// The ABC method this function uses.
     abc_method: u32,
@@ -221,7 +217,9 @@ impl<'gc> Method<'gc> {
             }
         } else {
             MethodKind::Bytecode {
-                verified_info: OnceLock::new(),
+                verified_info: Lock::new(None),
+                call_count: Cell::new(0),
+                is_tier1: Cell::new(false),
             }
         };
 
@@ -229,7 +227,6 @@ impl<'gc> Method<'gc> {
             activation.gc(),
             MethodData {
                 txunit,
-                abc: txunit.abc(),
                 abc_method: abc_method.0,
                 abc_method_body,
                 method_kind,
@@ -259,8 +256,9 @@ impl<'gc> Method<'gc> {
     }
 
     /// Get a reference to the ABC method entry this refers to.
+    #[inline]
     pub fn method(&self) -> &AbcMethod {
-        &self.0.abc.methods[self.0.abc_method as usize]
+        &self.0.txunit.abc_ref().methods[self.0.abc_method as usize]
     }
 
     /// Get a reference to the SwfMovie this method came from.
@@ -271,9 +269,14 @@ impl<'gc> Method<'gc> {
     /// Get a reference to the ABC method body entry this refers to.
     ///
     /// Some methods do not have bodies; this returns `None` in that case.
+    #[inline]
     pub fn body(&self) -> Option<&AbcMethodBody> {
         if let Some(abc_method_body) = self.0.abc_method_body {
-            self.0.abc.method_bodies.get(abc_method_body as usize)
+            self.0
+                .txunit
+                .abc_ref()
+                .method_bodies
+                .get(abc_method_body as usize)
         } else {
             None
         }
@@ -281,21 +284,51 @@ impl<'gc> Method<'gc> {
 
     #[inline]
     pub fn verify(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
-        // TODO: avmplus seems to eagerly verify some methods
-
+        // 2-Tier AVM2 compiler:
+        // - Already Tier-1 compiled: single byte load fast-path (99.9% of steady-state calls).
+        // - 1st call: fast Tier-0 verify (skips early-binding Pass 2 / DSE / DCE on non-loop
+        //   one-shot methods like cinit/iinit/script_init), or immediate Tier-1 if the method
+        //   contains a backward loop branch.
+        // - 4th call on hot non-interpreted methods: promotes to full Tier-1 optimizing compiler,
+        //   atomically swapping `verified_info` via GC write barrier so recursive callers safely
+        //   finish on their Tier-0 `Gc<VerifiedMethodInfo>` and GC reclaims the old Tier-0 copy.
         match &self.0.method_kind {
-            MethodKind::Bytecode { verified_info } if verified_info.get().is_none() => {
-                let info = crate::avm2::verify::verify_method(activation, self)?;
-
-                Gc::write(activation.gc(), self.0);
-
-                // SAFETY: We just triggered a write barrier on the Gc.
-                let verified_info = unsafe { Write::assume(verified_info) };
-                let _ = verified_info.unlock().set(Box::new(info));
-
-                Ok(())
+            MethodKind::Bytecode {
+                verified_info,
+                call_count,
+                is_tier1,
+            } => {
+                if is_tier1.get() {
+                    return Ok(());
+                }
+                if verified_info.get().is_none() {
+                    let (info, compiled_tier1) =
+                        crate::avm2::verify::verify_method_tiered(activation, self, false)?;
+                    let info_gc = Gc::new(activation.gc(), info);
+                    Gc::write(activation.gc(), self.0);
+                    // SAFETY: We just triggered a write barrier on `self.0`.
+                    let verified_info = unsafe { Write::assume(verified_info) };
+                    verified_info.unlock().set(Some(info_gc));
+                    is_tier1.set(compiled_tier1 || self.is_interpreted());
+                    call_count.set(1);
+                    Ok(())
+                } else {
+                    let calls = call_count.get().saturating_add(1);
+                    call_count.set(calls);
+                    if calls == 4 {
+                        let (info, _) =
+                            crate::avm2::verify::verify_method_tiered(activation, self, true)?;
+                        let info_gc = Gc::new(activation.gc(), info);
+                        Gc::write(activation.gc(), self.0);
+                        // SAFETY: We just triggered a write barrier on `self.0`.
+                        let verified_info = unsafe { Write::assume(verified_info) };
+                        verified_info.unlock().set(Some(info_gc));
+                        is_tier1.set(true);
+                    }
+                    Ok(())
+                }
             }
-            MethodKind::Bytecode { .. } | MethodKind::Native { .. } => Ok(()),
+            MethodKind::Native { .. } => Ok(()),
         }
     }
 
@@ -312,9 +345,10 @@ impl<'gc> Method<'gc> {
         self.0.resolved_info.get().unwrap().return_type
     }
 
-    pub fn get_verified_info(&self) -> &VerifiedMethodInfo<'gc> {
+    #[inline]
+    pub fn get_verified_info(&self) -> Gc<'gc, VerifiedMethodInfo<'gc>> {
         match &self.0.method_kind {
-            MethodKind::Bytecode { verified_info } => verified_info.get().unwrap().as_ref(),
+            MethodKind::Bytecode { verified_info, .. } => verified_info.get().unwrap(),
             _ => panic!("get_verified_info should be called on a bytecode method"),
         }
     }
@@ -353,7 +387,8 @@ impl<'gc> Method<'gc> {
 
         Some(
             self.0
-                .abc
+                .txunit
+                .abc_ref()
                 .constant_pool
                 .strings
                 .get(name_index - 1)
@@ -486,7 +521,7 @@ impl<'gc> Method<'gc> {
 
     pub(crate) fn verified_ops_len(&self) -> usize {
         match &self.0.method_kind {
-            MethodKind::Bytecode { verified_info } => {
+            MethodKind::Bytecode { verified_info, .. } => {
                 verified_info.get().map_or(0, |v| v.parsed_code.len())
             }
             MethodKind::Native { .. } => 0,
@@ -513,7 +548,11 @@ impl<'gc> Method<'gc> {
 #[collect(no_drop)]
 pub enum MethodKind<'gc> {
     Bytecode {
-        verified_info: OnceLock<Box<VerifiedMethodInfo<'gc>>>,
+        verified_info: Lock<Option<Gc<'gc, VerifiedMethodInfo<'gc>>>>,
+        #[collect(require_static)]
+        call_count: Cell<u8>,
+        #[collect(require_static)]
+        is_tier1: Cell<bool>,
     },
     Native {
         #[collect(require_static)]

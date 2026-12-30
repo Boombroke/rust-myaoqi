@@ -61,6 +61,7 @@ pub fn execute_commands_streaming<'a, 'global: 'a>(
     );
     commands.execute(&mut handler);
     handler.flush_current();
+    handler.chunk_buffer_builder.recycle_into(handler.chunk_buffers);
 }
 
 struct WgpuCommandHandler<'a, 'global: 'a> {
@@ -142,7 +143,7 @@ impl<'a, 'global: 'a> WgpuCommandHandler<'a, 'global> {
         let needs_stencil = self.needs_stencil;
         let chunk_buffer_builder = mem::replace(
             &mut self.chunk_buffer_builder,
-            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+            ChunkBufferBuilder::empty(&self.descriptors.limits),
         );
         self.needs_stencil = self.mask_state.count > 0;
         self.inflight_pool_textures = 0;
@@ -163,6 +164,8 @@ impl<'a, 'global: 'a> WgpuCommandHandler<'a, 'global> {
                 chunk_buffer_builder,
             },
         );
+        self.chunk_buffer_builder =
+            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits);
     }
 
     fn child_layer(&self) -> LayerRef<'a> {
@@ -237,8 +240,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     ) {
         let blend_type = BlendType::from(blend_mode.clone());
 
-        // Inside an already-active hardware inline blend (Add/Screen), nested Normal, Layer, or
-        // same-mode child blends execute directly in the same render pass with zero offscreen allocation.
+        // Inside an already-active hardware inline blend (Add/Screen), nested Normal, Layer,
+        // same-mode, or compatible additive/screen child blends execute directly in the same
+        // render pass with zero offscreen render target allocation.
         if self.active_blend != TrivialBlend::Normal {
             if matches!(
                 blend_mode,
@@ -253,6 +257,29 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 crate::INLINE_BLENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 commands.execute(self);
                 return;
+            }
+            if matches!(self.active_blend, TrivialBlend::Add | TrivialBlend::Screen) {
+                let child_inline = match &blend_mode {
+                    RenderBlendMode::Builtin(BlendMode::Add)
+                        if is_inline_blend_tree(&commands, BlendMode::Add) =>
+                    {
+                        Some(TrivialBlend::Add)
+                    }
+                    RenderBlendMode::Builtin(
+                        BlendMode::Screen | BlendMode::HardLight | BlendMode::Overlay,
+                    ) if is_inline_blend_tree(&commands, BlendMode::Screen) => {
+                        Some(TrivialBlend::Screen)
+                    }
+                    _ => None,
+                };
+                if let Some(child_blend) = child_inline {
+                    crate::INLINE_BLENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let prev = self.active_blend;
+                    self.active_blend = child_blend;
+                    commands.execute(self);
+                    self.active_blend = prev;
+                    return;
+                }
             }
         }
 
@@ -323,18 +350,27 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
         // Offscreen blend layers (Add/Multiply/Screen/Layer/Overlay/HardLight) do not need 4x MSAA
         // resolve buffers at 1080p+; 1x sample cuts blend VRAM by 5x and fillrate by 4x.
-        let blend_quality = if self.width.saturating_mul(self.height) > 960 * 560 {
-            StageQuality::Low
+        let surface = if self.width.saturating_mul(self.height) > 960 * 560
+            || self.quality == StageQuality::Low
+        {
+            Surface::with_pipelines(
+                StageQuality::Low,
+                1,
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                self.descriptors
+                    .pipelines(1, wgpu::TextureFormat::Rgba8Unorm),
+            )
         } else {
-            self.quality
+            Surface::new(
+                self.descriptors,
+                self.quality,
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
         };
-        let surface = Surface::new(
-            self.descriptors,
-            blend_quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
@@ -446,6 +482,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                             draw_offsets,
                             blend_mode,
                             render_stage3d: false,
+                            batched_color: None,
                         },
                     );
                 } else {
@@ -465,6 +502,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                             draw_offsets,
                             blend_mode,
                             render_stage3d: false,
+                            batched_color: None,
                         },
                     );
                 }
@@ -527,17 +565,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         );
 
         let blend_mode = self.active_blend;
-        let command_builder = |draw_offsets| DrawCommand::RenderTexture {
-            _texture: Some(PoolOrArcTexture::Manual((
-                texture.texture.clone(),
-                texture.view.clone(),
-            ))),
-            binds: binds.bind_group.clone(),
-            draw_offsets,
-            blend_mode,
-            render_stage3d: false,
-        };
-
         let texture_width = texture.orig_width.max(1);
         let texture_height = texture.orig_height.max(1);
 
@@ -546,13 +573,20 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             && region.width() == texture_width
             && region.height() == texture_height
         {
-            // Special case "full texture" so that we can merge subsequent draw calls
-            self.add_to_current(
-                &transform,
-                &mut None,
-                DrawVertices::PosUvQuad,
-                command_builder,
-            );
+            // Special case "full texture" so that we can merge subsequent draw calls via instancing
+            self.add_to_current(&transform, &mut None, DrawVertices::PosUvQuad, |draw_offsets| {
+                DrawCommand::RenderTexture {
+                    _texture: Some(PoolOrArcTexture::Manual((
+                        texture.texture.clone(),
+                        texture.view.clone(),
+                    ))),
+                    binds: binds.bind_group.clone(),
+                    draw_offsets,
+                    blend_mode,
+                    render_stage3d: false,
+                    batched_color: None,
+                }
+            });
         } else {
             let (u0, u1, v0, v1) = (
                 region.x_min as f32 / texture_width as f32,
@@ -560,18 +594,91 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 region.y_min as f32 / texture_height as f32,
                 region.y_max as f32 / texture_height as f32,
             );
-            let vertices = &[
-                PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
-                PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
-                PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
-                PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
-            ];
-            self.add_to_current(
-                &transform,
-                &mut None,
-                DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
-                command_builder,
-            );
+            if transform.tz == 0.0 && transform.perspective_projection.is_none() {
+                // Multi-quad CPU-pretransformed batching: collapses hundreds of consecutive
+                // `FontAtlas` text glyphs & spritesheet sub-rects sharing the same texture,
+                // blend mode, and color transform into ONE single `draw_indexed` call!
+                let m = &transform.matrix;
+                let tx = m.tx.to_pixels() as f32;
+                let ty = m.ty.to_pixels() as f32;
+                let vertices = [
+                    PosUvVertex::new(tx, ty, u0, v0, 1.0),
+                    PosUvVertex::new(m.a + tx, m.b + ty, u1, v0, 1.0),
+                    PosUvVertex::new(m.a + m.c + tx, m.b + m.d + ty, u1, v1, 1.0),
+                    PosUvVertex::new(m.c + tx, m.d + ty, u0, v1, 1.0),
+                ];
+                let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
+                let color_key = (
+                    transform.color_transform.mult_rgba_normalized(),
+                    transform.color_transform.add_rgba_normalized(),
+                );
+                let max_indices = crate::descriptors::MAX_BATCHED_QUADS * 6;
+                if let Some(DrawCommand::RenderTexture {
+                    binds: prev_binds,
+                    blend_mode: prev_blend,
+                    render_stage3d: false,
+                    batched_color: Some(prev_color),
+                    draw_offsets,
+                    ..
+                }) = self.current.last_mut()
+                    && *prev_binds == binds.bind_group
+                    && *prev_blend == blend_mode
+                    && *prev_color == color_key
+                    && draw_offsets.vertex_buffer.is_none()
+                    && draw_offsets.indices.end + 6 <= max_indices
+                    && draw_offsets.vertices.end == self.chunk_buffer_builder.vertices_len()
+                    && let Ok(range) = self.chunk_buffer_builder.append_vertices(vertex_bytes)
+                {
+                    draw_offsets.vertices.end = range.end;
+                    draw_offsets.indices.end += 6;
+                    return;
+                }
+                let batch_transform = Transform {
+                    matrix: Matrix::IDENTITY,
+                    tz: 0.0,
+                    color_transform: transform.color_transform,
+                    perspective_projection: None,
+                };
+                self.add_to_current(
+                    &batch_transform,
+                    &mut None,
+                    DrawVertices::CustomPosUvQuad(vertex_bytes),
+                    |draw_offsets| DrawCommand::RenderTexture {
+                        _texture: Some(PoolOrArcTexture::Manual((
+                            texture.texture.clone(),
+                            texture.view.clone(),
+                        ))),
+                        binds: binds.bind_group.clone(),
+                        draw_offsets,
+                        blend_mode,
+                        render_stage3d: false,
+                        batched_color: Some(color_key),
+                    },
+                );
+            } else {
+                let vertices = &[
+                    PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
+                    PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
+                    PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
+                    PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
+                ];
+                self.add_to_current(
+                    &transform,
+                    &mut None,
+                    DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
+                    |draw_offsets| DrawCommand::RenderTexture {
+                        _texture: Some(PoolOrArcTexture::Manual((
+                            texture.texture.clone(),
+                            texture.view.clone(),
+                        ))),
+                        binds: binds.bind_group.clone(),
+                        draw_offsets,
+                        blend_mode,
+                        render_stage3d: false,
+                        batched_color: None,
+                    },
+                );
+            }
         };
     }
 
@@ -605,6 +712,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 draw_offsets,
                 blend_mode: TrivialBlend::Normal,
                 render_stage3d: true,
+                batched_color: None,
                 binds: binds.bind_group.clone(),
             },
         );
@@ -627,8 +735,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             }
 
             let vertices = DrawVertices::CustomBuffers {
-                vertex_buffer: mesh.vertex_buffer.clone(),
+                vertex_buffer: draw.vertex_buffer.clone(),
                 vertex_range: draw.vertices.clone(),
+                base_vertex: draw.base_vertex,
                 index_buffer: mesh.index_buffer.clone(),
                 indices,
             };
@@ -658,6 +767,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                             binds: binds.bind_group.clone(),
                             blend_mode: active_blend,
                             render_stage3d: false,
+                            batched_color: None,
                             draw_offsets,
                         }
                     });
@@ -757,18 +867,27 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         if self.inflight_pool_textures > 0 {
             self.flush_current();
         }
-        let mask_quality = if self.width.saturating_mul(self.height) > 960 * 560 {
-            StageQuality::Low
+        let surface = if self.width.saturating_mul(self.height) > 960 * 560
+            || self.quality == StageQuality::Low
+        {
+            Surface::with_pipelines(
+                StageQuality::Low,
+                1,
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                self.descriptors
+                    .pipelines(1, wgpu::TextureFormat::Rgba8Unorm),
+            )
         } else {
-            self.quality
+            Surface::new(
+                self.descriptors,
+                self.quality,
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
         };
-        let surface = Surface::new(
-            self.descriptors,
-            mask_quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
 
         let maskee = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
@@ -982,10 +1101,23 @@ fn is_inline_blend_tree(commands: &CommandList, target_mode: BlendMode) -> bool 
             if *m == BlendMode::Normal
                 || *m == BlendMode::Layer
                 || *m == target_mode
-                || (target_mode == BlendMode::Screen
-                    && matches!(*m, BlendMode::HardLight | BlendMode::Overlay)) =>
+                || matches!(
+                    (target_mode, *m),
+                    (
+                        BlendMode::Add | BlendMode::Screen,
+                        BlendMode::Add
+                            | BlendMode::Screen
+                            | BlendMode::HardLight
+                            | BlendMode::Overlay
+                    )
+                ) =>
         {
-            is_inline_blend_tree(sub, target_mode)
+            let next_mode = match *m {
+                BlendMode::Add => BlendMode::Add,
+                BlendMode::Screen | BlendMode::HardLight | BlendMode::Overlay => BlendMode::Screen,
+                _ => target_mode,
+            };
+            is_inline_blend_tree(sub, next_mode)
         }
         _ => false,
     })

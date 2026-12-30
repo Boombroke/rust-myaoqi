@@ -2402,11 +2402,18 @@ impl ClientRuntime {
                 let (b_in, b_off, b_am) = ruffle_render_wgpu::take_blend_stats();
                 let (cab_h, cab_m) = ruffle_render_wgpu::take_cab_pool_stats();
                 let b_modes = ruffle_render_wgpu::take_offscreen_blend_breakdown();
+                let (sub_cab_us, sub_draw_us, sub_fin_us, sub_q_us, sub_poll_us, sub_f, sub_ch, sub_dr) =
+                    ruffle_render_wgpu::take_submit_timing_stats();
+                let (dr_tex, dr_col, dr_grd) = ruffle_render_wgpu::take_draw_kind_stats();
+                let sf = sub_f.max(1) as f64;
+                let sub_pure_q_us = sub_q_us
+                    .saturating_sub(sub_fin_us)
+                    .saturating_sub(sub_poll_us);
                 self.logger.log_src(
                     LogLevel::Info,
                     "perf_xray",
                     format!(
-                        "t={}s ticks={} rf={} pre={:.2}ms/f avm2={:.2}ms/f avm1={:.2}ms/f mouse={}({:.2}ms tot,{:.2}ms/c) gc={}({:.2}ms tot,max={:.2}ms) sock={:.1}ms tim={:.1}ms wrk={:.1}ms str={:.1}ms pool={:.1}ms | ren={} bc={:.2}ms/f vp={:.2}ms/f sub={:.2}ms/f max={:.2}ms cab={}/{}(h{}/m{}) blend=in{}/off{}/am{}[{}] | post={}({:.2}ms/f) egui={}({:.2}ms ui,{:.2}ms pres)",
+                        "t={}s ticks={} rf={} pre={:.2}ms/f avm2={:.2}ms/f avm1={:.2}ms/f mouse={}({:.2}ms tot,{:.2}ms/c) gc={}({:.2}ms tot,max={:.2}ms) sock={:.1}ms tim={:.1}ms wrk={:.1}ms str={:.1}ms pool={:.1}ms | ren={} bc={:.2}ms/f vp={:.2}ms/f sub={:.2}ms/f(cab={:.2}/drw={:.2}/fin={:.2}/q={:.2}/pl={:.2} ch={:.1} d={:.0}[t{:.0}/c{:.0}/g{:.0}]) max={:.2}ms cab={}/{}(h{}/m{}) blend=in{}/off{}/am{}[{}] | post={}({:.2}ms/f) egui={}({:.2}ms ui,{:.2}ms pres)",
                         uptime_s,
                         p.tick_calls,
                         p.run_frame_calls,
@@ -2428,6 +2435,16 @@ impl ClientRuntime {
                         p.render_broadcast_us as f64 / 1000.0 / rc,
                         p.render_viewport_us as f64 / 1000.0 / rc,
                         p.render_submit_us as f64 / 1000.0 / rc,
+                        sub_cab_us as f64 / 1000.0 / sf,
+                        sub_draw_us as f64 / 1000.0 / sf,
+                        sub_fin_us as f64 / 1000.0 / sf,
+                        sub_pure_q_us as f64 / 1000.0 / sf,
+                        sub_poll_us as f64 / 1000.0 / sf,
+                        sub_ch as f64 / sf,
+                        sub_dr as f64 / sf,
+                        dr_tex as f64 / sf,
+                        dr_col as f64 / sf,
+                        dr_grd as f64 / sf,
                         p.render_max_us as f64 / 1000.0,
                         p.cab_draws,
                         p.cab_filtered,

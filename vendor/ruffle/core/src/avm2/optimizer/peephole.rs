@@ -1,4 +1,5 @@
 use crate::avm2::op::Op;
+use crate::avm2::verify::Exception;
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -172,5 +173,137 @@ pub fn postprocess_peephole<'gc>(ops: &[Cell<Op<'gc>>], jump_targets: &HashSet<u
         if !current_op.get().is_nop() {
             last_op = Some(current_op);
         }
+    }
+}
+
+/// Final post-DCE superinstruction fusion pass (runs immediately before `remove_nops`).
+///
+/// Fuses the hottest AS3 2-op pairs (local+slot, compare+branch, local+branch,
+/// const+local, local+local, int+addi, local+return) into single 16-byte superinstructions
+/// without ever crossing jump targets or exception handler boundaries.
+pub fn superinstruction_peephole<'gc>(
+    ops: &[Cell<Op<'gc>>],
+    jump_targets: &HashSet<usize>,
+    exceptions: &[Exception<'gc>],
+) {
+    let mut exc_boundaries: HashSet<usize> = HashSet::new();
+    for exc in exceptions {
+        exc_boundaries.insert(exc.from_offset);
+        exc_boundaries.insert(exc.to_offset);
+        exc_boundaries.insert(exc.target_offset);
+    }
+
+    let mut last_idx: Option<usize> = None;
+
+    for (i, current_op) in ops.iter().enumerate() {
+        if jump_targets.contains(&i) || exc_boundaries.contains(&i) {
+            last_idx = None;
+        }
+
+        let cur = current_op.get();
+        if cur.is_nop() {
+            continue;
+        }
+
+        if let Some(prev_i) = last_idx {
+            let prev_cell = &ops[prev_i];
+            let prev = prev_cell.get();
+            let fused = match (prev, cur) {
+                (Op::GetLocal { index: local }, Op::GetSlot { index: slot })
+                    if slot <= u32::MAX as usize =>
+                {
+                    Some(Op::GetLocalGetSlot {
+                        local,
+                        slot: slot as u32,
+                    })
+                }
+                (Op::GetLocal { index: val_local }, Op::SetSlotNoCoerce { index: slot })
+                    if slot <= u32::MAX as usize =>
+                {
+                    Some(Op::GetLocalSetSlotNoCoerce {
+                        val_local,
+                        slot: slot as u32,
+                    })
+                }
+                (Op::PushInt { value }, Op::SetLocal { index }) => {
+                    Some(Op::PushIntSetLocal { value, index })
+                }
+                (Op::GetLocal { index: src }, Op::SetLocal { index: dst }) => {
+                    Some(Op::GetLocalSetLocal { src, dst })
+                }
+                (Op::GetLocal { index }, Op::IfFalse { offset })
+                    if offset <= u32::MAX as usize =>
+                {
+                    Some(Op::GetLocalIfFalse {
+                        index,
+                        offset: offset as u32,
+                    })
+                }
+                (Op::GetLocal { index }, Op::IfTrue { offset })
+                    if offset <= u32::MAX as usize =>
+                {
+                    Some(Op::GetLocalIfTrue {
+                        index,
+                        offset: offset as u32,
+                    })
+                }
+                (Op::LessThan, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::LessThanIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::LessEquals, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::LessEqualsIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::GreaterThan, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::GreaterThanIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::GreaterEquals, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::GreaterEqualsIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::StrictEquals, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::StrictEqualsIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::StrictEquals, Op::IfTrue { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::StrictEqualsIfTrue {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::Equals, Op::IfFalse { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::EqualsIfFalse {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::Equals, Op::IfTrue { offset }) if offset <= u32::MAX as usize => {
+                    Some(Op::EqualsIfTrue {
+                        offset: offset as u32,
+                    })
+                }
+                (Op::PushInt { value }, Op::AddI) => Some(Op::AddImmI { value }),
+                (Op::GetLocal { index }, Op::ReturnValue { return_type: None }) => {
+                    Some(Op::ReturnLocal { index })
+                }
+                _ => None,
+            };
+
+            if let Some(new_op) = fused {
+                // Place the fused op at `prev_i` so any jump/exception targeting `prev_i`
+                // stays valid, and clear `current_op` to `Nop` for `remove_nops`.
+                prev_cell.set(new_op);
+                current_op.set(Op::Nop);
+                last_idx = None;
+                continue;
+            }
+        }
+
+        last_idx = Some(i);
     }
 }

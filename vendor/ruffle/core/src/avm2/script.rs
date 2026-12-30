@@ -147,6 +147,12 @@ impl<'gc> TranslationUnit<'gc> {
         self.0.abc.clone()
     }
 
+    /// Borrow the underlying `AbcFile` without incrementing its `Rc` refcount.
+    #[inline]
+    pub fn abc_ref(&self) -> &AbcFile {
+        &self.0.abc
+    }
+
     pub(crate) fn abc_ptr(self) -> usize {
         Rc::as_ptr(&self.0.abc) as usize
     }

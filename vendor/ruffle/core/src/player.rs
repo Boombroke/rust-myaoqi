@@ -458,6 +458,10 @@ pub struct Player {
     debug_ui: Rc<RefCell<crate::debug_ui::DebugUi>>,
 
     perf_stats: PlayerPerfStats,
+
+    /// Frame counter used to throttle passive background mouse hit-testing when the
+    /// cursor is completely stationary (never delays real mouse movement or clicks).
+    idle_mouse_pick_tick: u8,
 }
 
 impl Player {
@@ -1561,12 +1565,57 @@ impl Player {
 
         // Determine the display object the mouse is hovering over.
         // Search through levels from top-to-bottom, returning the first display object that is under the mouse.
+        let idle_tick = self.idle_mouse_pick_tick;
+        if is_mouse_moved || !changed_mouse_buttons.is_empty() {
+            self.idle_mouse_pick_tick = 0;
+        } else {
+            self.idle_mouse_pick_tick = self.idle_mouse_pick_tick.wrapping_add(1);
+        }
         let needs_render = self.mutate_with_update_context(|context| {
             // Objects may be hovered using Tab,
             // skip mouse hover when it's not necessary.
             let mut skip_mouse_hover = !is_mouse_moved
                 && changed_mouse_buttons.is_empty()
                 && context.mouse_data.hovered.is_some();
+
+            // Fast-path: check if existing hovered object is still valid & visible BEFORE
+            // paying 0.4ms+ for a full 25,000-node display-tree `run_mouse_pick`!
+            let mut hovered_is_valid_as3 = false;
+            if let Some(hovered) = context.mouse_data.hovered {
+                let dobj = hovered.as_displayobject();
+                if dobj.movie().is_action_script_3() {
+                    if !dobj.visible() || !dobj.is_on_stage(context) {
+                        skip_mouse_hover = false;
+                    } else {
+                        hovered_is_valid_as3 = true;
+                    }
+                } else if !dobj.visible() || dobj.avm1_removed() {
+                    skip_mouse_hover = false;
+                }
+            }
+
+            // When the cursor is completely stationary and no buttons changed:
+            // - If we already have a valid visible hovered object (`skip_mouse_hover == true`),
+            //   `new_over_object` is never needed — skip full-stage hit-test completely!
+            // - If nothing is hovered and the cursor is stationary, throttle background
+            //   hover re-checks to every 4th tick (~6 Hz) so moving clips under a parked
+            //   cursor are still caught with 75% less CPU!
+            let can_skip_pick = !is_mouse_moved
+                && changed_mouse_buttons.is_empty()
+                && (skip_mouse_hover
+                    || (context.mouse_data.hovered.is_none()
+                        && context.mouse_data.pressed.is_none()
+                        && (idle_tick & 3) != 0));
+            if can_skip_pick && hovered_is_valid_as3 {
+                return false;
+            }
+            if can_skip_pick && context.mouse_data.hovered.is_none() {
+                if new_cursor != MouseCursor::Arrow && mouse_cursor_needs_check {
+                    mouse_cursor_needs_check = false;
+                    new_cursor = MouseCursor::Arrow;
+                }
+                return false;
+            }
 
             let new_over_object = if mouse_in_stage {
                 run_mouse_pick(context, true)
@@ -2504,27 +2553,40 @@ impl Player {
         self.perf_stats.update_mouse_calls += 1;
         self.perf_stats.update_mouse_us += t_mouse.elapsed().as_micros() as u64;
 
-        // GC: hard-cap per-tick debt payment so burst SWF loads (Plaza, Pet Bag, Pet switch)
-        // never cause 200ms+ GC freezes while keeping heap tightly swept without backlog bloat.
+        // GC: wall-clock time-sliced incremental micro-steps so even during 400+ SWF bursts
+        // (Plaza / Pet Bag / Formation) GC stays strictly under ~2-4ms/tick (zero 45-63ms freezes!)
+        // while continuously draining debt with zero phantom-debt injection on `Sleeping`.
         let t_gc = Instant::now();
         {
             let mut arena = self.gc_arena.borrow_mut();
-            let debt = arena.metrics().allocation_debt();
-            // Adaptive cap: 28K (~4ms) normally, scaling up to 60K (~8ms) under extreme bursts
-            // so GC never lags behind loading hundreds of SWFs.
-            let max_tick_debt = if debt > 160_000.0 { 60_000.0 } else { 28_000.0 };
-            if debt > max_tick_debt {
-                let deferred = debt - max_tick_debt;
-                arena.metrics().adjust_debt(-deferred);
-                arena.collect_debt();
-                // Only restore deferred debt if we are STILL mid-cycle; if collect_debt() finished
-                // a cycle into `Sleeping`, `finish_cycle()` already cleared `artificial_debt`, so
-                // adding `deferred` back would inject phantom debt out of thin air!
-                if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
-                    arena.metrics().adjust_debt(deferred);
+            let mut remaining_debt = arena.metrics().allocation_debt();
+            if remaining_debt > 0.0 {
+                let wall_budget = if remaining_debt > 250_000.0 {
+                    Duration::from_micros(3_500)
+                } else {
+                    Duration::from_micros(1_800)
+                };
+                const SLICE_DEBT: f64 = 1_600.0;
+                while remaining_debt > 0.0 {
+                    let pay = remaining_debt.min(SLICE_DEBT);
+                    let deferred = remaining_debt - pay;
+                    if deferred > 0.0 {
+                        arena.metrics().adjust_debt(-deferred);
+                    }
+                    arena.collect_debt();
+                    // If `collect_debt()` finished the cycle into `Sleeping`, `finish_cycle()`
+                    // already reset `artificial_debt`; never re-add `deferred` as phantom debt!
+                    if arena.collection_phase() == gc_arena::arena::CollectionPhase::Sleeping {
+                        break;
+                    }
+                    if deferred > 0.0 {
+                        arena.metrics().adjust_debt(deferred);
+                    }
+                    remaining_debt = arena.metrics().allocation_debt();
+                    if t_gc.elapsed() >= wall_budget {
+                        break;
+                    }
                 }
-            } else {
-                arena.collect_debt();
             }
         }
         let gc_us = t_gc.elapsed().as_micros() as u64;
@@ -3861,6 +3923,7 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 perf_stats: PlayerPerfStats::default(),
+                idle_mouse_pick_tick: 0,
 
                 // GC data (tight incremental pacing so dead BitmapData/DisplayObject GPU textures
                 // are continuously swept instead of piling up across 2M+ live AVM2 objects).

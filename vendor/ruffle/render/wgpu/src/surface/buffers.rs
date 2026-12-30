@@ -1,34 +1,57 @@
 use crate::buffer_builder::{BufferBuilder, BufferFull};
 use crate::descriptors::{Descriptors, Quad};
-use crate::{PosColorVertex, PosUvVertex, PosVertex, Transforms};
+use crate::Transforms;
 use ruffle_render::transform::Transform;
 use std::ops::Range;
 use wgpu::util::StagingBelt;
 
-// [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
-// but for now this feels reasonable
-const MAX_TRANSFORMS_PER_CHUNK: u64 = 512;
+const MAX_UNIFORM_TRANSFORMS_PER_CHUNK: u64 = 1024;
+const MAX_STORAGE_TRANSFORMS_PER_CHUNK: u64 = 8192;
 
 pub struct ChunkBuffers {
     pub transforms: wgpu::Buffer,
     pub vertex_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    pub(crate) scratch_transforms: Vec<u8>,
+    pub(crate) scratch_vertices: Vec<u8>,
+}
+
+/// Returns true on Vulkan/DX12/Metal desktop GPUs where `transforms` can bind as a
+/// read-only storage buffer (allowing 8,192 transforms = 768 KB per single chunk instead
+/// of splitting dense Flash scenes into multiple RenderPasses every 682 uniform transforms).
+#[inline]
+pub fn use_storage_transforms(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= 1
+        && limits.max_storage_buffer_binding_size >= 4096 * size_of::<Transforms>() as u64
 }
 
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
-    let maximum = limits
-        .max_uniform_buffer_binding_size
-        .min(limits.max_buffer_size)
-        / size_of::<Transforms>() as u64;
-    maximum.min(MAX_TRANSFORMS_PER_CHUNK)
+    if use_storage_transforms(limits) {
+        let maximum = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / size_of::<Transforms>() as u64;
+        maximum.min(MAX_STORAGE_TRANSFORMS_PER_CHUNK)
+    } else {
+        let maximum = limits
+            .max_uniform_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / size_of::<Transforms>() as u64;
+        maximum.min(MAX_UNIFORM_TRANSFORMS_PER_CHUNK)
+    }
 }
 
 impl ChunkBuffers {
     pub fn new(descriptors: &Descriptors) -> Self {
+        let transform_usage = if use_storage_transforms(&descriptors.limits) {
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+        } else {
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+        };
         let transforms = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
             label: create_debug_label!("Chunk transform buffer").as_deref(),
             size: transforms_per_draw(&descriptors.limits) * size_of::<Transforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: transform_usage,
             mapped_at_creation: false,
         });
         let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
@@ -51,6 +74,8 @@ impl ChunkBuffers {
             transforms,
             bind_group,
             vertex_buffer,
+            scratch_transforms: Vec::with_capacity(64 * 1024),
+            scratch_vertices: Vec::with_capacity(16 * 1024),
         }
     }
 
@@ -77,6 +102,7 @@ pub enum DrawVertices<'a> {
     CustomBuffers {
         vertex_buffer: wgpu::Buffer,
         vertex_range: Range<wgpu::BufferAddress>,
+        base_vertex: i32,
         index_buffer: wgpu::Buffer,
         indices: Range<u32>,
     },
@@ -87,6 +113,7 @@ pub struct DrawOffsets {
     pub vertex_buffer: Option<wgpu::Buffer>,
     pub index_buffer: wgpu::Buffer,
     pub vertices: Range<wgpu::BufferAddress>,
+    pub base_vertex: i32,
     pub indices: Range<u32>,
     pub instances: Range<u32>,
 }
@@ -96,6 +123,7 @@ impl DrawOffsets {
         if self.vertex_buffer == other.vertex_buffer
             && self.index_buffer == other.index_buffer
             && self.vertices == other.vertices
+            && self.base_vertex == other.base_vertex
             && self.indices == other.indices
             && self.instances.end == other.instances.start
         {
@@ -112,82 +140,39 @@ impl DrawOffsets {
 pub struct ChunkBufferBuilder {
     transforms: BufferBuilder,
     vertices: BufferBuilder,
-    quad_pos_vertices: Range<wgpu::BufferAddress>,
-    quad_pos_color_vertices: Range<wgpu::BufferAddress>,
-    quad_pos_uv_vertices: Range<wgpu::BufferAddress>,
 }
 
 impl ChunkBufferBuilder {
-    pub fn new(chunk_buffers: &ChunkBuffers, limits: &wgpu::Limits) -> Self {
-        let mut transforms = BufferBuilder::new(limits, 0);
+    pub fn empty(limits: &wgpu::Limits) -> Self {
+        Self {
+            transforms: BufferBuilder::new(limits, 0),
+            vertices: BufferBuilder::new(limits, 0),
+        }
+    }
+
+    pub fn new(chunk_buffers: &mut ChunkBuffers, limits: &wgpu::Limits) -> Self {
+        let scratch_t = std::mem::take(&mut chunk_buffers.scratch_transforms);
+        let scratch_v = std::mem::take(&mut chunk_buffers.scratch_vertices);
+        let mut transforms = BufferBuilder::from_vec(scratch_t, limits, 0);
         transforms.set_buffer_limit(chunk_buffers.transforms.size());
-        let mut vertices = BufferBuilder::new(limits, 0);
-
-        // It's extremely likely that every chunk will have a quad, so let's prime those eagerly and save some complexity later
-        let quad_pos_uv_vertices = vertices
-            .add(&[
-                PosUvVertex {
-                    position: [0.0, 0.0],
-                    uv: [0.0, 0.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [1.0, 0.0],
-                    uv: [1.0, 0.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [1.0, 1.0],
-                    uv: [1.0, 1.0, 1.0],
-                },
-                PosUvVertex {
-                    position: [0.0, 1.0],
-                    uv: [0.0, 1.0, 1.0],
-                },
-            ])
-            .expect("Buffer was just created, quad vertices should fit");
-        let quad_pos_vertices = vertices
-            .add(&[
-                PosVertex {
-                    position: [0.0, 0.0],
-                },
-                PosVertex {
-                    position: [1.0, 0.0],
-                },
-                PosVertex {
-                    position: [1.0, 1.0],
-                },
-                PosVertex {
-                    position: [0.0, 1.0],
-                },
-            ])
-            .expect("Buffer was just created, quad vertices should fit");
-        let quad_pos_color_vertices = vertices
-            .add(&[
-                PosColorVertex {
-                    position: [0.0, 0.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [1.0, 0.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [1.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-                PosColorVertex {
-                    position: [0.0, 1.0],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                },
-            ])
-            .expect("Buffer was just created, quad vertices should fit");
-
+        let vertices = BufferBuilder::from_vec(scratch_v, limits, 0);
         Self {
             transforms,
             vertices,
-            quad_pos_vertices,
-            quad_pos_color_vertices,
-            quad_pos_uv_vertices,
         }
+    }
+
+    #[inline]
+    pub fn vertices_len(&self) -> u64 {
+        self.vertices.len() as u64
+    }
+
+    #[inline]
+    pub fn append_vertices(
+        &mut self,
+        vertex_bytes: &[u8],
+    ) -> Result<Range<wgpu::BufferAddress>, BufferFull> {
+        self.vertices.add(vertex_bytes)
     }
 
     pub fn add_transform(&mut self, transform: &Transform) -> Result<u32, BufferFull> {
@@ -225,57 +210,76 @@ impl ChunkBufferBuilder {
                     .vertices
                     .add(vertex_bytes)
                     .map_err(|_| (BufferFull, vertices))?,
+                base_vertex: 0,
                 indices: quad.indices_quad.clone(),
                 instances,
             },
             DrawVertices::PosQuad => DrawOffsets {
-                vertex_buffer: None,
+                vertex_buffer: Some(quad.vertex_buffer.clone()),
                 index_buffer: quad.index_buffer.clone(),
-                vertices: self.quad_pos_vertices.clone(),
+                vertices: quad.vertices_pos.clone(),
+                base_vertex: 0,
                 indices: quad.indices_quad.clone(),
                 instances,
             },
             DrawVertices::PosColorQuad => DrawOffsets {
-                vertex_buffer: None,
+                vertex_buffer: Some(quad.vertex_buffer.clone()),
                 index_buffer: quad.index_buffer.clone(),
-                vertices: self.quad_pos_color_vertices.clone(),
+                vertices: quad.vertices_pos_color.clone(),
+                base_vertex: 0,
                 indices: quad.indices_quad.clone(),
                 instances,
             },
             DrawVertices::PosUvQuad => DrawOffsets {
-                vertex_buffer: None,
+                vertex_buffer: Some(quad.vertex_buffer.clone()),
                 index_buffer: quad.index_buffer.clone(),
-                vertices: self.quad_pos_uv_vertices.clone(),
+                vertices: quad.vertices_pos_uv.clone(),
+                base_vertex: 0,
                 indices: quad.indices_quad.clone(),
                 instances,
             },
             DrawVertices::Line => DrawOffsets {
-                vertex_buffer: None,
+                vertex_buffer: Some(quad.vertex_buffer.clone()),
                 index_buffer: quad.index_buffer.clone(),
-                vertices: self.quad_pos_color_vertices.clone(),
+                vertices: quad.vertices_pos_color.clone(),
+                base_vertex: 0,
                 indices: quad.indices_line.clone(),
                 instances,
             },
             DrawVertices::RectLine => DrawOffsets {
-                vertex_buffer: None,
+                vertex_buffer: Some(quad.vertex_buffer.clone()),
                 index_buffer: quad.index_buffer.clone(),
-                vertices: self.quad_pos_color_vertices.clone(),
+                vertices: quad.vertices_pos_color.clone(),
+                base_vertex: 0,
                 indices: quad.indices_line_rect.clone(),
                 instances,
             },
             DrawVertices::CustomBuffers {
                 vertex_buffer,
                 vertex_range,
+                base_vertex,
                 index_buffer,
                 indices,
             } => DrawOffsets {
                 vertex_buffer: Some(vertex_buffer),
                 index_buffer,
                 vertices: vertex_range,
+                base_vertex,
                 indices,
                 instances,
             },
         })
+    }
+
+    pub fn recycle_into(self, chunk_buffers: &mut ChunkBuffers) {
+        let t = self.transforms.into_vec();
+        if t.capacity() > chunk_buffers.scratch_transforms.capacity() {
+            chunk_buffers.scratch_transforms = t;
+        }
+        let v = self.vertices.into_vec();
+        if v.capacity() > chunk_buffers.scratch_vertices.capacity() {
+            chunk_buffers.scratch_vertices = v;
+        }
     }
 
     pub fn copy_to(
@@ -285,10 +289,17 @@ impl ChunkBufferBuilder {
         draw_encoder: &mut wgpu::CommandEncoder,
         chunk_buffers: &mut ChunkBuffers,
     ) {
-        self.transforms
-            .copy_to(staging_belt, draw_encoder, &chunk_buffers.transforms);
-        chunk_buffers.ensure_vertex_buffer_fit(device, self.vertices.len() as u64);
-        self.vertices
-            .copy_to(staging_belt, draw_encoder, &chunk_buffers.vertex_buffer);
+        let t = self
+            .transforms
+            .copy_to_and_recycle(staging_belt, draw_encoder, &chunk_buffers.transforms);
+        let v = if self.vertices.len() > 0 {
+            chunk_buffers.ensure_vertex_buffer_fit(device, self.vertices.len() as u64);
+            self.vertices
+                .copy_to_and_recycle(staging_belt, draw_encoder, &chunk_buffers.vertex_buffer)
+        } else {
+            self.vertices.into_vec()
+        };
+        chunk_buffers.scratch_transforms = t;
+        chunk_buffers.scratch_vertices = v;
     }
 }

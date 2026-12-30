@@ -66,6 +66,29 @@ impl Surface {
         }
     }
 
+    /// Fast constructor that reuses a pre-cached `Arc<Pipelines>` without locking
+    /// `Descriptors::pipelines` or re-querying adapter sample counts (hot path for CABs).
+    pub fn with_pipelines(
+        quality: StageQuality,
+        sample_count: u32,
+        width: u32,
+        height: u32,
+        frame_buffer_format: wgpu::TextureFormat,
+        pipelines: Arc<Pipelines>,
+    ) -> Self {
+        Self {
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            quality,
+            sample_count,
+            pipelines,
+            format: frame_buffer_format,
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     #[instrument(level = "debug", skip_all)]
     pub fn draw_commands_and_copy_to<'encoder, 'global: 'encoder>(
@@ -195,14 +218,11 @@ impl Surface {
                     chunk_buffers,
                 );
                 let mut render_pass = draw_encoder.scoped_render_pass(
-                    format!(
-                        "Chunked draw calls {}",
-                        if needs_stencil {
-                            "(with stencil)"
-                        } else {
-                            "(Stencilless)"
-                        }
-                    ),
+                    if needs_stencil {
+                        "Chunked draw calls (with stencil)"
+                    } else {
+                        "Chunked draw calls (Stencilless)"
+                    },
                     wgpu::RenderPassDescriptor {
                         color_attachments: &[target.color_attachments()],
                         depth_stencil_attachment: if needs_stencil {
@@ -238,8 +258,28 @@ impl Surface {
                     needs_stencil,
                 );
 
+                if crate::perf_xray_timing_enabled() {
+                    crate::SUBMIT_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::SUBMIT_DRAW_CMDS
+                        .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let (mut nt, mut nc, mut ng) = (0u64, 0u64, 0u64);
+                    for cmd in &chunk {
+                        match cmd {
+                            chunk::DrawCommand::RenderTexture { .. } => nt += 1,
+                            chunk::DrawCommand::DrawColor { .. } => nc += 1,
+                            chunk::DrawCommand::RenderGradient { .. } => ng += 1,
+                            _ => {}
+                        }
+                    }
+                    crate::SUBMIT_DRAWS_TEX.fetch_add(nt, std::sync::atomic::Ordering::Relaxed);
+                    crate::SUBMIT_DRAWS_COL.fetch_add(nc, std::sync::atomic::Ordering::Relaxed);
+                    crate::SUBMIT_DRAWS_GRD.fetch_add(ng, std::sync::atomic::Ordering::Relaxed);
+                }
                 for command in &chunk {
+                    #[cfg(any(feature = "profile-with-tracy", feature = "render_debug_labels"))]
                     renderer.execute(&mut render_pass.scope(command.name()), command);
+                    #[cfg(not(any(feature = "profile-with-tracy", feature = "render_debug_labels")))]
+                    renderer.execute(&mut render_pass, command);
                 }
             }
             Chunk::Blend {

@@ -155,12 +155,11 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
-        // Adaptive iterated box-blur pass cap: 1 pass (H+V) for tight <=4px outlines/glows,
-        // 2 passes for larger soft blurs (quadratic B-spline Gaussian, visually indistinguishable
-        // from 3+ passes), and early-out before allocating flip/flop when both axes <= 1px.
+        // Adaptive iterated box-blur pass cap: 1 pass (H+V) for <=8px text/UI glows & outlines,
+        // 2 passes for larger soft blurs, and early-out before allocating flip/flop when both <= 1px.
         let bx = filter.blur_x.to_f32().min(255.0);
         let by = filter.blur_y.to_f32().min(255.0);
-        let max_passes = if bx <= 4.0 && by <= 4.0 { 1 } else { 2 };
+        let max_passes = if bx <= 8.0 && by <= 8.0 { 1 } else { 2 };
         let num_passes = (filter.num_passes() as usize).min(max_passes);
         if num_passes == 0 || (bx <= 1.0 && by <= 1.0) {
             return None;
@@ -197,9 +196,14 @@ impl BlurFilter {
             draw_encoder,
         );
 
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
+        let full_texture_source = source.point == (0, 0)
+            && source.size.0 == source.texture.width()
+            && source.size.1 == source.texture.height();
+        if !full_texture_source {
+            staging_belt
+                .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
+                .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
+        }
 
         let source_view = source.texture_view();
         let mut first = true;
@@ -222,7 +226,14 @@ impl BlurFilter {
                     first = false;
                     (
                         &*source_view,
-                        self.vertex_buffer.slice(..),
+                        if full_texture_source {
+                            descriptors
+                                .quad
+                                .vertex_buffer
+                                .slice(descriptors.quad.vertices_filter.clone())
+                        } else {
+                            self.vertex_buffer.slice(..)
+                        },
                         source.texture.width() as f32,
                         source.texture.height() as f32,
                     )

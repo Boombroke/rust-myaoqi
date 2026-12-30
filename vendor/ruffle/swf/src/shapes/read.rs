@@ -6,6 +6,25 @@ use crate::{
 };
 
 impl<'a> Reader<'a> {
+    /// Fast header-only reader for `DefineShape`/`DefineShape2`/`DefineShape3`/`DefineShape4`.
+    /// Extracts `(id, shape_bounds, edge_bounds)` in O(1) without parsing or allocating any
+    /// fill/line styles or shape records, enabling lazy on-demand decoding.
+    pub fn read_define_shape_header(
+        &mut self,
+        version: u8,
+    ) -> Result<(CharacterId, Rectangle<Twips>, Rectangle<Twips>)> {
+        let id = self.read_u16()?;
+        let shape_bounds = self.read_rectangle()?;
+        let edge_bounds = if version >= 4 {
+            let eb = self.read_rectangle()?;
+            let _ = self.read_u8()?;
+            eb
+        } else {
+            shape_bounds
+        };
+        Ok((id, shape_bounds, edge_bounds))
+    }
+
     pub fn read_define_shape(&mut self, version: u8) -> Result<Shape> {
         let id = self.read_u16()?;
         let shape_bounds = self.read_rectangle()?;

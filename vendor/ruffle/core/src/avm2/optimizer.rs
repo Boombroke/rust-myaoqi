@@ -25,6 +25,7 @@ pub fn optimize<'gc>(
     method_exceptions: &mut [Exception<'gc>],
     resolved_parameters: &[ResolvedParamConfig<'gc>],
     mut jump_targets: HashSet<usize>,
+    run_tier1: bool,
 ) -> Result<(), Error<'gc>> {
     let code_slice = Cell::from_mut(code.as_mut_slice());
     let code_slice = code_slice.as_slice_of_cells();
@@ -43,23 +44,28 @@ pub fn optimize<'gc>(
         resolved_parameters,
         &mut jump_targets,
         sets_local_0,
+        run_tier1,
     )?;
 
-    peephole::push_scope_removal_peephole(code_slice);
-    peephole::postprocess_peephole(code_slice, &jump_targets);
+    if run_tier1 {
+        peephole::push_scope_removal_peephole(code_slice);
+        peephole::postprocess_peephole(code_slice, &jump_targets);
 
-    dse::eliminate_dead_stores(
-        activation,
-        method,
-        code_slice,
-        method_exceptions,
-        &jump_targets,
-        sets_local_0,
-    );
+        dse::eliminate_dead_stores(
+            activation,
+            method,
+            code_slice,
+            method_exceptions,
+            &jump_targets,
+            sets_local_0,
+        );
 
-    peephole::postprocess_peephole(code_slice, &jump_targets);
+        peephole::postprocess_peephole(code_slice, &jump_targets);
 
-    dce::eliminate_dead_code(code_slice, &jump_targets);
+        dce::eliminate_dead_code(code_slice, &jump_targets);
+    }
+
+    peephole::superinstruction_peephole(code_slice, &jump_targets, method_exceptions);
 
     nop_remover::remove_nops(code, method_exceptions);
 

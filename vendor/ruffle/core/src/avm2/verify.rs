@@ -20,12 +20,36 @@ use swf::avm2::types::{
 };
 use swf::error::AbcParseError;
 
+/// Cached trait resolution for a single monomorphic inline cache site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PropIcKind {
+    #[default]
+    Empty,
+    Slot(u32),
+    ConstSlot(u32),
+    Method(u32),
+    Getter(u32),
+    Setter(u32),
+    DynamicMiss,
+}
+
+/// 16-byte ABA-free, zero-GC-barrier monomorphic inline cache entry.
+/// Keyed by `VTable::id()` (monotonic non-zero `u64`), so `vtable_id == 0` means empty.
+#[derive(Clone, Copy, Default)]
+pub struct PropIcEntry {
+    pub vtable_id: u64,
+    pub kind: PropIcKind,
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct VerifiedMethodInfo<'gc> {
     pub parsed_code: Box<[Op<'gc>]>,
 
     pub exceptions: Box<[Exception<'gc>]>,
+
+    #[collect(require_static)]
+    pub inline_caches: Box<[Cell<PropIcEntry>]>,
 }
 
 #[derive(Collect)]
@@ -58,10 +82,16 @@ impl<'gc> ByteInfo<'gc> {
     }
 }
 
-pub fn verify_method<'gc>(
+/// Verifies and compiles an AVM2 method into executable ops + inline caches.
+/// When `force_tier1` is false and the method has no backward loop branches, runs fast
+/// Tier-0 compilation (full AS3 verification + superinstructions + ICs, skipping Pass 2
+/// early-binding / DSE / DCE dataflow passes until the method warms up to 4 calls).
+/// Returns `(info, compiled_at_tier1)`.
+pub fn verify_method_tiered<'gc>(
     activation: &mut Activation<'_, 'gc>,
     method: Method<'gc>,
-) -> Result<VerifiedMethodInfo<'gc>, Error<'gc>> {
+    force_tier1: bool,
+) -> Result<(VerifiedMethodInfo<'gc>, bool), Error<'gc>> {
     let mc = activation.gc();
     let body = method
         .body()
@@ -277,10 +307,11 @@ pub fn verify_method<'gc>(
         }
     }
 
-    let mut byte_offset_to_idx = HashMap::new();
-    let mut idx_to_byte_offset = Vec::new();
+    let est_ops = (body.code.len() / 2).max(8);
+    let mut byte_offset_to_idx = HashMap::with_capacity(est_ops);
+    let mut idx_to_byte_offset = Vec::with_capacity(est_ops);
 
-    let mut verified_code = Vec::new();
+    let mut verified_code = Vec::with_capacity(est_ops);
     for (i, info) in byte_info.iter().enumerate() {
         if let Some(op) = info.get_op() {
             byte_offset_to_idx.insert(i, verified_code.len());
@@ -479,11 +510,15 @@ pub fn verify_method<'gc>(
         Ok(new_idx)
     };
 
-    // Adjust jump offsets from byte-based to idx-based
+    // Adjust jump offsets from byte-based to idx-based, and detect loops (backward branches).
+    let mut has_backward_branch = false;
     for (i, op) in verified_code.iter_mut().enumerate() {
         match op {
             Op::IfFalse { offset } | Op::IfTrue { offset } | Op::Jump { offset } => {
                 let adjusted_result = adjust_jump_to_idx(i, *offset as i32, true)?;
+                if adjusted_result <= i {
+                    has_backward_branch = true;
+                }
                 *offset = adjusted_result;
 
                 jump_targets.insert(adjusted_result);
@@ -495,6 +530,9 @@ pub fn verify_method<'gc>(
                     .chain(std::slice::from_ref(&lookup_switch.default_offset))
                 {
                     let adjusted_target = adjust_jump_to_idx(i, target.get() as i32, false)?;
+                    if adjusted_target <= i {
+                        has_backward_branch = true;
+                    }
                     target.set(adjusted_target);
 
                     jump_targets.insert(adjusted_target);
@@ -504,6 +542,7 @@ pub fn verify_method<'gc>(
         }
     }
 
+    let run_tier1 = force_tier1 || has_backward_branch;
     crate::avm2::optimizer::optimize(
         activation,
         method,
@@ -511,12 +550,69 @@ pub fn verify_method<'gc>(
         &mut new_exceptions,
         resolved_param_config,
         jump_targets,
+        run_tier1,
     )?;
 
-    Ok(VerifiedMethodInfo {
-        parsed_code: verified_code.into_boxed_slice(),
-        exceptions: new_exceptions.into_boxed_slice(),
-    })
+    // Assign compact per-site monomorphic inline cache indices to static property/call sites
+    // that could not be statically devirtualized at compile time.
+    let mut ic_count: usize = 0;
+    for op in &mut verified_code {
+        if ic_count >= u16::MAX as usize {
+            break;
+        }
+        match *op {
+            Op::GetPropertyStatic { multiname } => {
+                let ic = ic_count as u16;
+                ic_count += 1;
+                *op = Op::GetPropertyStaticIc { multiname, ic };
+            }
+            Op::SetPropertyStatic { multiname } => {
+                let ic = ic_count as u16;
+                ic_count += 1;
+                *op = Op::SetPropertyStaticIc { multiname, ic };
+            }
+            Op::CallProperty {
+                multiname,
+                num_args,
+            } if !multiname.has_lazy_component() && num_args <= u16::MAX as u32 => {
+                let ic = ic_count as u16;
+                ic_count += 1;
+                *op = Op::CallPropertyIc {
+                    multiname,
+                    num_args: num_args as u16,
+                    ic,
+                };
+            }
+            Op::CallPropVoid {
+                multiname,
+                num_args,
+            } if !multiname.has_lazy_component() && num_args <= u16::MAX as u32 => {
+                let ic = ic_count as u16;
+                ic_count += 1;
+                *op = Op::CallPropVoidIc {
+                    multiname,
+                    num_args: num_args as u16,
+                    ic,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let inline_caches = if ic_count == 0 {
+        Box::new([]) as Box<[Cell<PropIcEntry>]>
+    } else {
+        vec![Cell::new(PropIcEntry::default()); ic_count].into_boxed_slice()
+    };
+
+    Ok((
+        VerifiedMethodInfo {
+            parsed_code: verified_code.into_boxed_slice(),
+            exceptions: new_exceptions.into_boxed_slice(),
+            inline_caches,
+        },
+        run_tier1,
+    ))
 }
 
 fn create_activation_class<'gc>(

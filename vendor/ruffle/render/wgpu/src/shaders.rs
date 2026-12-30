@@ -1,5 +1,5 @@
 use crate::blend::ComplexBlend;
-use crate::surface::buffers::transforms_per_draw;
+use crate::surface::buffers::{transforms_per_draw, use_storage_transforms};
 use enum_map::{EnumMap, enum_map};
 use ruffle_render::shader_source::SHADER_FILTER_COMMON;
 
@@ -134,10 +134,20 @@ fn make_shader(
     max_transforms: u64,
 ) -> wgpu::ShaderModule {
     let common = include_str!("../shaders/common.wgsl");
+    let patched_source;
+    let effective_source = if use_storage_transforms(&device.limits()) {
+        patched_source = source.replace(
+            "var<uniform> transforms: array<common__Transforms, max_transforms>;",
+            "var<storage, read> transforms: array<common__Transforms, max_transforms>;",
+        );
+        patched_source.as_str()
+    } else {
+        source
+    };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: create_debug_label!("Shader {name}").as_deref(),
         source: wgpu::ShaderSource::Wgsl(
-            format!("{common}\nconst max_transforms = {max_transforms};\n{source}").into(),
+            format!("{common}\nconst max_transforms = {max_transforms};\n{effective_source}").into(),
         ),
     })
 }

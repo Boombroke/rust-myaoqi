@@ -10,6 +10,12 @@ pub trait RenderTargetFrame: Debug {
     fn into_view(self) -> wgpu::TextureView;
 
     fn view(&self) -> &wgpu::TextureView;
+
+    /// Optional direct render-attachment `(Texture, TextureView)` when the target
+    /// supports rendering directly without an intermediate copy pass (1x MSAA fast path).
+    fn direct_render_target(&self) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        None
+    }
 }
 
 pub trait RenderTarget: Debug + 'static {

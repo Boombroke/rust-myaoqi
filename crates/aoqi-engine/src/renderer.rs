@@ -28,15 +28,22 @@ pub fn stage_quality_from_pref(pref: StageQualityPref) -> StageQuality {
 
 /// Frame handle produced by [`StageTextureTarget::get_next_texture`].
 #[derive(Debug)]
-pub struct StageTextureFrame(wgpu::TextureView);
+pub struct StageTextureFrame {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
 
 impl RenderTargetFrame for StageTextureFrame {
     fn into_view(self) -> wgpu::TextureView {
-        self.0
+        self.view
     }
 
     fn view(&self) -> &wgpu::TextureView {
-        &self.0
+        &self.view
+    }
+
+    fn direct_render_target(&self) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        Some((self.texture.clone(), self.view.clone()))
     }
 }
 
@@ -214,7 +221,10 @@ impl RenderTarget for StageTextureTarget {
     }
 
     fn get_next_texture(&mut self) -> Option<Self::Frame> {
-        Some(StageTextureFrame(self.view.clone()))
+        Some(StageTextureFrame {
+            texture: self.texture.clone(),
+            view: self.view.clone(),
+        })
     }
 
     fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
@@ -227,7 +237,11 @@ impl RenderTarget for StageTextureTarget {
         let index = queue.submit(command_buffers);
         // Reclaim completed StagingBelt & transient DX12/Vulkan buffers every frame so
         // GPU/RAM usage stays flat instead of accumulating across frames.
+        let t_poll = ruffle_render_wgpu::perf_xray_timing_enabled().then(std::time::Instant::now);
         let _ = device.poll(wgpu::PollType::Poll);
+        if let Some(t) = t_poll {
+            ruffle_render_wgpu::record_submit_poll_us(t.elapsed().as_micros() as u64);
+        }
         index
     }
 }
@@ -250,7 +264,8 @@ fn create_stage_texture(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -429,6 +444,9 @@ async fn request_ruffle_device(
     limits = limits.using_resolution(adapter.limits());
     limits = limits.using_alignment(adapter.limits());
     limits.max_uniform_buffer_binding_size = adapter.limits().max_uniform_buffer_binding_size;
+    limits.max_storage_buffers_per_shader_stage =
+        adapter.limits().max_storage_buffers_per_shader_stage;
+    limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
     limits.max_inter_stage_shader_variables = adapter.limits().max_inter_stage_shader_variables;
     limits.max_color_attachments = 4;
 

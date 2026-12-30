@@ -347,6 +347,82 @@ pub enum Op<'gc> {
     TypeOf,
     Timestamp,
     URShift,
+
+    // --- Wave 15 Fused Superinstructions (all strictly <= 16 bytes) ---
+    GetLocalGetSlot {
+        local: u32,
+        slot: u32,
+    },
+    GetLocalSetSlotNoCoerce {
+        val_local: u32,
+        slot: u32,
+    },
+    PushIntSetLocal {
+        value: i32,
+        index: u32,
+    },
+    GetLocalSetLocal {
+        src: u32,
+        dst: u32,
+    },
+    GetLocalIfFalse {
+        index: u32,
+        offset: u32,
+    },
+    GetLocalIfTrue {
+        index: u32,
+        offset: u32,
+    },
+    LessThanIfFalse {
+        offset: u32,
+    },
+    LessEqualsIfFalse {
+        offset: u32,
+    },
+    GreaterThanIfFalse {
+        offset: u32,
+    },
+    GreaterEqualsIfFalse {
+        offset: u32,
+    },
+    StrictEqualsIfFalse {
+        offset: u32,
+    },
+    StrictEqualsIfTrue {
+        offset: u32,
+    },
+    EqualsIfFalse {
+        offset: u32,
+    },
+    EqualsIfTrue {
+        offset: u32,
+    },
+    AddImmI {
+        value: i32,
+    },
+    ReturnLocal {
+        index: u32,
+    },
+
+    // --- Wave 15 Monomorphic Inline-Cached Property/Call Ops (16 bytes exact!) ---
+    GetPropertyStaticIc {
+        multiname: Gc<'gc, Multiname<'gc>>,
+        ic: u16,
+    },
+    SetPropertyStaticIc {
+        multiname: Gc<'gc, Multiname<'gc>>,
+        ic: u16,
+    },
+    CallPropertyIc {
+        multiname: Gc<'gc, Multiname<'gc>>,
+        num_args: u16,
+        ic: u16,
+    },
+    CallPropVoidIc {
+        multiname: Gc<'gc, Multiname<'gc>>,
+        num_args: u16,
+        ic: u16,
+    },
 }
 
 impl Op<'_> {
@@ -388,6 +464,13 @@ impl Op<'_> {
                 | Op::Timestamp
                 | Op::TypeOf
                 | Op::ReturnVoid { .. }
+                | Op::PushIntSetLocal { .. }
+                | Op::GetLocalSetLocal { .. }
+                | Op::GetLocalIfFalse { .. }
+                | Op::GetLocalIfTrue { .. }
+                | Op::StrictEqualsIfFalse { .. }
+                | Op::StrictEqualsIfTrue { .. }
+                | Op::ReturnLocal { .. }
         )
     }
 

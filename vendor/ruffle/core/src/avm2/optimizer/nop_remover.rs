@@ -32,6 +32,18 @@ pub fn remove_nops<'gc>(code: &mut Vec<Op<'gc>>, exceptions: &mut [Exception<'gc
             | Op::PopJump { offset } => {
                 *offset = offset_vec[*offset];
             }
+            Op::GetLocalIfFalse { offset, .. }
+            | Op::GetLocalIfTrue { offset, .. }
+            | Op::LessThanIfFalse { offset }
+            | Op::LessEqualsIfFalse { offset }
+            | Op::GreaterThanIfFalse { offset }
+            | Op::GreaterEqualsIfFalse { offset }
+            | Op::StrictEqualsIfFalse { offset }
+            | Op::StrictEqualsIfTrue { offset }
+            | Op::EqualsIfFalse { offset }
+            | Op::EqualsIfTrue { offset } => {
+                *offset = offset_vec[*offset as usize] as u32;
+            }
             Op::LookupSwitch(lookup_switch) => {
                 for target in lookup_switch
                     .case_offsets

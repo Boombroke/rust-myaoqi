@@ -15,14 +15,26 @@ use gc_arena::barrier::{field, unlock};
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_VTABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_vtable_id() -> u64 {
+    NEXT_VTABLE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Collect, Clone, Copy)]
 #[collect(no_drop)]
 pub struct VTable<'gc>(Gc<'gc, VTableData<'gc>>);
 
-#[derive(Collect, Default)]
+#[derive(Collect)]
 #[collect(no_drop)]
 struct VTableData<'gc> {
+    /// Monotonically unique non-zero ID for ABA-free, zero-GC-barrier monomorphic inline caches.
+    #[collect(require_static)]
+    id: u64,
+
     scope: Option<ScopeChain<'gc>>,
 
     protected_namespace: Option<Namespace<'gc>>,
@@ -71,8 +83,25 @@ impl<'gc> ClassBoundMethod<'gc> {
 }
 
 impl<'gc> VTable<'gc> {
+    #[inline(always)]
+    pub fn id(self) -> u64 {
+        self.0.id
+    }
+
     pub fn empty(mc: &Mutation<'gc>) -> Self {
-        VTable(Gc::new(mc, VTableData::default()))
+        VTable(Gc::new(
+            mc,
+            VTableData {
+                id: next_vtable_id(),
+                scope: None,
+                protected_namespace: None,
+                resolved_traits: PropertyMap::default(),
+                slot_metadata_table: None,
+                disp_metadata_table: None,
+                slot_table: Box::new([]),
+                method_table: Box::new([]),
+            },
+        ))
     }
 
     /// Builds a new vtable by calculating the flattened list of instance traits
@@ -576,6 +605,7 @@ impl<'gc> VTable<'gc> {
         }
 
         Ok(VTableData {
+            id: next_vtable_id(),
             scope,
             protected_namespace: defining_class_def.protected_namespace(),
             resolved_traits,

@@ -35,6 +35,50 @@ pub(crate) static CREATED_STATIC_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INLINE_BLENDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static OFFSCREEN_BLENDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ALPHA_MASKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_CAB_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_DRAW_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_ENC_FINISH_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_QUEUE_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_POLL_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_FRAMES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_CHUNKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_DRAW_CMDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_DRAWS_TEX: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_DRAWS_COL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMIT_DRAWS_GRD: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn perf_xray_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("AOQI_PERF_XRAY").is_some_and(|v| v != "0"))
+}
+
+#[inline]
+pub fn record_submit_poll_us(us: u64) {
+    SUBMIT_POLL_US.fetch_add(us, Ordering::Relaxed);
+}
+
+/// Returns `(cab_us, draw_us, enc_finish_us, queue_submit_us, poll_us, frames, chunks, draws)`.
+pub fn take_submit_timing_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    (
+        SUBMIT_CAB_US.swap(0, Ordering::Relaxed),
+        SUBMIT_DRAW_US.swap(0, Ordering::Relaxed),
+        SUBMIT_ENC_FINISH_US.swap(0, Ordering::Relaxed),
+        SUBMIT_QUEUE_US.swap(0, Ordering::Relaxed),
+        SUBMIT_POLL_US.swap(0, Ordering::Relaxed),
+        SUBMIT_FRAMES.swap(0, Ordering::Relaxed),
+        SUBMIT_CHUNKS.swap(0, Ordering::Relaxed),
+        SUBMIT_DRAW_CMDS.swap(0, Ordering::Relaxed),
+    )
+}
+
+pub fn take_draw_kind_stats() -> (u64, u64, u64) {
+    (
+        SUBMIT_DRAWS_TEX.swap(0, Ordering::Relaxed),
+        SUBMIT_DRAWS_COL.swap(0, Ordering::Relaxed),
+        SUBMIT_DRAWS_GRD.swap(0, Ordering::Relaxed),
+    )
+}
 pub(crate) static OFFSCREEN_BLEND_BY_MODE: [AtomicU64; 15] = [
     AtomicU64::new(0),
     AtomicU64::new(0),

@@ -35,6 +35,10 @@ pub enum DrawCommand {
         binds: wgpu::BindGroup,
         blend_mode: TrivialBlend,
         render_stage3d: bool,
+        /// Present when vertices are CPU-pretransformed in stage space so consecutive sub-rect
+        /// quads (e.g. `FontAtlas` text glyphs & spritesheet tiles) with identical texture,
+        /// blend mode, and color transform coalesce into one single multi-quad `draw_indexed`!
+        batched_color: Option<([f32; 4], [f32; 4])>,
         draw_offsets: DrawOffsets,
     },
     RenderAlphaMask {
@@ -59,6 +63,7 @@ pub enum DrawCommand {
 }
 
 impl DrawCommand {
+    #[cfg(any(feature = "profile-with-tracy", feature = "render_debug_labels"))]
     pub fn name(&self) -> &'static str {
         match self {
             DrawCommand::RenderTexture { .. } => "render texture",
@@ -110,6 +115,7 @@ impl DrawCommand {
                     binds: self_binds,
                     blend_mode: self_blend,
                     render_stage3d: self_stage3d,
+                    batched_color: None,
                     draw_offsets: self_offsets,
                 },
                 DrawCommand::RenderTexture {
@@ -117,6 +123,7 @@ impl DrawCommand {
                     binds: other_binds,
                     blend_mode: other_blend,
                     render_stage3d: other_stage3d,
+                    batched_color: None,
                     draw_offsets: other_offsets,
                 },
             ) if self_texture == other_texture
@@ -161,6 +168,9 @@ pub struct CommandRenderer<'encoder> {
     chunk_buffers: &'encoder ChunkBuffers,
     current_pipeline: Option<&'encoder wgpu::RenderPipeline>,
     current_index_buffer: Option<&'encoder wgpu::Buffer>,
+    current_vertex_buffer: Option<(&'encoder wgpu::Buffer, u64, u64)>,
+    current_bind_group_2: Option<&'encoder wgpu::BindGroup>,
+    current_stencil_ref: Option<u32>,
 }
 
 impl<'encoder> CommandRenderer<'encoder> {
@@ -177,6 +187,9 @@ impl<'encoder> CommandRenderer<'encoder> {
             chunk_buffers,
             current_pipeline: None,
             current_index_buffer: None,
+            current_vertex_buffer: None,
+            current_bind_group_2: None,
+            current_stencil_ref: None,
         }
     }
 
@@ -186,7 +199,12 @@ impl<'encoder> CommandRenderer<'encoder> {
         command: &'encoder DrawCommand,
     ) {
         if self.needs_stencil {
-            self.mask_state.apply_stencil_reference(render_pass);
+            if let Some(reference) = self.mask_state.stencil_reference()
+                && self.current_stencil_ref != Some(reference)
+            {
+                render_pass.set_stencil_reference(reference);
+                self.current_stencil_ref = Some(reference);
+            }
         }
 
         match command {
@@ -196,6 +214,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                 blend_mode,
                 draw_offsets,
                 render_stage3d,
+                ..
             } => self.render_texture(
                 render_pass,
                 binds,
@@ -234,19 +253,32 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
+    #[inline]
+    pub fn set_bind_group_2(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        bind_group: &'encoder wgpu::BindGroup,
+    ) {
+        if self.current_bind_group_2 != Some(bind_group) {
+            render_pass.set_bind_group(2, bind_group, &[]);
+            self.current_bind_group_2 = Some(bind_group);
+        }
+    }
+
     pub fn draw(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         draw_offsets: &'encoder DrawOffsets,
     ) {
-        render_pass.set_vertex_buffer(
-            0,
-            draw_offsets
-                .vertex_buffer
-                .as_ref()
-                .unwrap_or(&self.chunk_buffers.vertex_buffer)
-                .slice(draw_offsets.vertices.clone()),
-        );
+        let vb = draw_offsets
+            .vertex_buffer
+            .as_ref()
+            .unwrap_or(&self.chunk_buffers.vertex_buffer);
+        let vb_key = (vb, draw_offsets.vertices.start, draw_offsets.vertices.end);
+        if self.current_vertex_buffer != Some(vb_key) {
+            render_pass.set_vertex_buffer(0, vb.slice(draw_offsets.vertices.clone()));
+            self.current_vertex_buffer = Some(vb_key);
+        }
 
         if self.current_index_buffer != Some(&draw_offsets.index_buffer) {
             render_pass.set_index_buffer(
@@ -258,7 +290,7 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         render_pass.draw_indexed(
             draw_offsets.indices.clone(),
-            0,
+            draw_offsets.base_vertex,
             draw_offsets.instances.clone(),
         );
     }
@@ -292,7 +324,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             }
         }
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group_2(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }
@@ -313,7 +345,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             },
         );
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group_2(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }
@@ -335,7 +367,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             },
         );
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group_2(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }

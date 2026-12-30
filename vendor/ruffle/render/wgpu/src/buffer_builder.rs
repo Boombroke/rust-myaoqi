@@ -14,8 +14,13 @@ pub struct BufferFull;
 
 impl BufferBuilder {
     pub fn new(limits: &wgpu::Limits, alignment: u32) -> Self {
+        Self::from_vec(Vec::new(), limits, alignment)
+    }
+
+    pub fn from_vec(mut inner: Vec<u8>, limits: &wgpu::Limits, alignment: u32) -> Self {
+        inner.clear();
         Self {
-            inner: Vec::new(),
+            inner,
             align_mask: if alignment > 0 {
                 assert!(alignment.is_power_of_two());
                 (alignment - 1) as usize
@@ -24,6 +29,11 @@ impl BufferBuilder {
             },
             limit: limits.max_buffer_size,
         }
+    }
+
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.inner.clear();
+        self.inner
     }
 
     pub fn set_buffer_limit(&mut self, limit: u64) {
@@ -72,20 +82,27 @@ impl BufferBuilder {
         })
     }
 
-    pub fn copy_to(
-        self,
+    pub fn copy_to_and_recycle(
+        mut self,
         staging_belt: &mut wgpu::util::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
         buffer: &wgpu::Buffer,
-    ) {
+    ) -> Vec<u8> {
         if let Some(length) = wgpu::BufferSize::new(self.inner.len() as u64) {
             let mut view =
                 staging_belt.write_buffer(encoder, buffer, BufferAddress::default(), length);
             view.copy_from_slice(&self.inner);
         }
+        self.inner.clear();
+        self.inner
     }
 
     pub fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.inner
     }
 }

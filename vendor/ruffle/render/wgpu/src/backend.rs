@@ -2,7 +2,7 @@ use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::{BufferPool, TexturePool};
 use crate::context3d::WgpuContext3D;
 use crate::filters::FilterSource;
-use crate::mesh::{CommonGradient, Mesh, PendingDraw};
+use crate::mesh::{CommonGradient, Mesh, MeshArenaAllocator, PendingDraw};
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
 use crate::surface::{LayerRef, Surface};
@@ -112,6 +112,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     cab_texture_pool: Arc<std::sync::Mutex<crate::CabTexturePool>>,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
+    mesh_arena: MeshArenaAllocator,
+    cab_pipelines_1x: Arc<crate::Pipelines>,
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
     max_bitmap_dimension: u32,
@@ -282,6 +284,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         ));
 
         let chunk_buffers = ChunkBuffers::new(&descriptors);
+        let cab_pipelines_1x = descriptors.pipelines(1, wgpu::TextureFormat::Rgba8Unorm);
         let active_frame = ActiveFrame::new(&descriptors);
 
         let profiler_settings = GpuProfilerSettings {
@@ -312,6 +315,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             cab_texture_pool: Arc::new(std::sync::Mutex::new(crate::CabTexturePool::new())),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
+            mesh_arena: MeshArenaAllocator::new(),
+            cab_pipelines_1x,
             active_frame,
             profiler,
             max_bitmap_dimension,
@@ -356,9 +361,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             &self.descriptors.limits,
             self.descriptors.limits.min_uniform_buffer_offset_alignment,
         );
-        let mut vertex_buffer = BufferBuilder::new(&self.descriptors.limits, 0);
-        let mut index_buffer = BufferBuilder::new(&self.descriptors.limits, 0);
-        let mut indices_so_far = 0;
+        let mut color_verts = Vec::new();
+        let mut uv_verts = Vec::new();
+        let mut indices = Vec::new();
         let mut gradients = Vec::with_capacity(lyon_mesh.gradients.len());
 
         for gradient in lyon_mesh.gradients {
@@ -377,45 +382,123 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 draw,
                 shape_id,
                 draw_id,
-                &mut vertex_buffer,
-                &mut index_buffer,
-                &mut indices_so_far,
+                &mut color_verts,
+                &mut uv_verts,
+                &mut indices,
             ) {
                 draws.push(draw);
             }
         }
 
-        let mesh_bytes = (uniform_buffer.len() + vertex_buffer.len() + index_buffer.len()) as u64;
-        let uniform_buffer = if !gradients.is_empty() && uniform_buffer.len() > 0 {
-            Some(uniform_buffer.finish(
-                &self.descriptors.device,
-                create_debug_label!("Shape {} uniforms", shape_id),
-                wgpu::BufferUsages::UNIFORM,
-            ))
+        let color_bytes = color_verts.len() * size_of::<crate::PosColorVertex>();
+        let uv_bytes = uv_verts.len() * size_of::<crate::PosUvVertex>();
+        let index_bytes = indices.len() * size_of::<u32>();
+        let uniform_bytes = if !gradients.is_empty() && uniform_buffer.len() > 0 {
+            uniform_buffer.as_bytes()
         } else {
-            None
+            &[]
         };
-        let vertex_buffer = vertex_buffer.finish(
-            &self.descriptors.device,
-            create_debug_label!("Shape {} vertices", shape_id),
-            wgpu::BufferUsages::VERTEX,
-        );
-        let index_buffer = index_buffer.finish(
-            &self.descriptors.device,
-            create_debug_label!("Shape {} indices", shape_id),
-            wgpu::BufferUsages::INDEX,
-        );
+        let mesh_bytes = (uniform_bytes.len() + color_bytes + uv_bytes + index_bytes) as u64;
 
-        let draws = draws
-            .into_iter()
-            .map(|d| d.finish(&self.descriptors, uniform_buffer.as_ref(), &gradients))
-            .collect();
+        let (arena_page, index_buffer, draws) = if let Some(alloc) = self.mesh_arena.try_alloc_shape(
+            &self.descriptors,
+            &color_verts,
+            &uv_verts,
+            &indices,
+            uniform_bytes,
+        ) {
+            let finished_draws = draws
+                .into_iter()
+                .map(|d| {
+                    d.finish(
+                        &self.descriptors,
+                        Some(&alloc.page.color_vb),
+                        alloc.color_base_vertex,
+                        Some(&alloc.page.uv_vb),
+                        alloc.uv_base_vertex,
+                        alloc.index_base,
+                        if uniform_bytes.is_empty() {
+                            None
+                        } else {
+                            Some(&alloc.page.uniform_buffer)
+                        },
+                        alloc.uniform_base,
+                        &gradients,
+                    )
+                })
+                .collect();
+            let ib = alloc.page.index_buffer.clone();
+            (Some(alloc.page), ib, finished_draws)
+        } else {
+            use wgpu::util::DeviceExt;
+            let standalone_uniform = if !uniform_bytes.is_empty() {
+                Some(uniform_buffer.finish(
+                    &self.descriptors.device,
+                    create_debug_label!("Shape {} uniforms", shape_id),
+                    wgpu::BufferUsages::UNIFORM,
+                ))
+            } else {
+                None
+            };
+            let standalone_color_vb = if !color_verts.is_empty() {
+                Some(
+                    self.descriptors
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: create_debug_label!("Shape {} color vertices", shape_id)
+                                .as_deref(),
+                            contents: bytemuck::cast_slice(&color_verts),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                )
+            } else {
+                None
+            };
+            let standalone_uv_vb = if !uv_verts.is_empty() {
+                Some(
+                    self.descriptors
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: create_debug_label!("Shape {} UV vertices", shape_id).as_deref(),
+                            contents: bytemuck::cast_slice(&uv_verts),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                )
+            } else {
+                None
+            };
+            let standalone_ib =
+                self.descriptors
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: create_debug_label!("Shape {} indices", shape_id).as_deref(),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+            let finished_draws = draws
+                .into_iter()
+                .map(|d| {
+                    d.finish(
+                        &self.descriptors,
+                        standalone_color_vb.as_ref(),
+                        0,
+                        standalone_uv_vb.as_ref(),
+                        0,
+                        0,
+                        standalone_uniform.as_ref(),
+                        0,
+                        &gradients,
+                    )
+                })
+                .collect();
+            (None, standalone_ib, finished_draws)
+        };
 
         crate::record_mesh_alloc(mesh_bytes);
         Mesh {
             draws,
-            vertex_buffer,
             index_buffer,
+            _arena_page: arena_page,
             byte_size: mesh_bytes,
         }
     }
@@ -724,23 +807,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
+        let xray = crate::perf_xray_timing_enabled();
+        let t_cab = xray.then(std::time::Instant::now);
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
-            // Blurred/filtered CAB entries do not benefit from 4x MSAA offscreen resolve targets
-            // (which multiply transient offscreen VRAM by 5x on animated clips); keep main stage
-            // at full StageQuality while rendering filtered CABs cleanly at 1x sample.
-            let cab_quality = if entry.filters.is_empty() {
-                self.surface.quality()
+            let surface = if entry.filters.is_empty() && self.surface.sample_count() > 1 {
+                let samples = self.surface.sample_count();
+                Surface::with_pipelines(
+                    self.surface.quality(),
+                    samples,
+                    texture.texture.width(),
+                    texture.texture.height(),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    self.descriptors
+                        .pipelines(samples, wgpu::TextureFormat::Rgba8Unorm),
+                )
             } else {
-                StageQuality::Low
+                Surface::with_pipelines(
+                    StageQuality::Low,
+                    1,
+                    texture.texture.width(),
+                    texture.texture.height(),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    Arc::clone(&self.cab_pipelines_1x),
+                )
             };
-            let surface = Surface::new(
-                &self.descriptors,
-                cab_quality,
-                texture.texture.width(),
-                texture.texture.height(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
             if entry.filters.is_empty() {
                 surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
@@ -829,30 +920,72 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.active_frame.maybe_flush(&self.descriptors);
         }
 
-        self.surface.draw_commands_and_copy_to(
-            frame_output.view(),
-            RenderTargetMode::FreshWithColor(wgpu::Color {
-                r: f64::from(clear.r) / 255.0,
-                g: f64::from(clear.g) / 255.0,
-                b: f64::from(clear.b) / 255.0,
-                a: f64::from(clear.a) / 255.0,
-            }),
-            &self.descriptors,
-            &mut self.active_frame.staging_belt,
-            &mut self.chunk_buffers,
-            &mut self
-                .profiler
-                .scope("Frame commands", &mut self.active_frame.command_encoder),
-            &self.meshes,
-            commands,
-            LayerRef::None,
-            &mut self.texture_pool,
-        );
+        if let Some(t) = t_cab {
+            crate::SUBMIT_CAB_US.fetch_add(
+                t.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        let t_draw = xray.then(std::time::Instant::now);
+        let clear_color = wgpu::Color {
+            r: f64::from(clear.r) / 255.0,
+            g: f64::from(clear.g) / 255.0,
+            b: f64::from(clear.b) / 255.0,
+            a: f64::from(clear.a) / 255.0,
+        };
+        if let Some((direct_tex, direct_view)) = frame_output.direct_render_target() {
+            // Direct-to-stage-texture fast path for BOTH 1x (Balanced) and 4x MSAA (HighQuality):
+            // CommandTarget::new resolves 4x MSAA straight into `direct_view`, skipping both the
+            // 8 MB fullscreen intermediate ResolveBuffer and the fullscreen `run_copy_pipeline` pass!
+            let _ = self.surface.draw_commands(
+                RenderTargetMode::ExistingWithColor(direct_tex, direct_view, clear_color),
+                &self.descriptors,
+                &self.meshes,
+                commands,
+                &mut self.active_frame.staging_belt,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Frame commands", &mut self.active_frame.command_encoder),
+                LayerRef::None,
+                &mut self.texture_pool,
+            );
+        } else {
+            self.surface.draw_commands_and_copy_to(
+                frame_output.view(),
+                RenderTargetMode::FreshWithColor(clear_color),
+                &self.descriptors,
+                &mut self.active_frame.staging_belt,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Frame commands", &mut self.active_frame.command_encoder),
+                &self.meshes,
+                commands,
+                LayerRef::None,
+                &mut self.texture_pool,
+            );
+        }
         self.profiler
             .resolve_queries(&mut self.active_frame.command_encoder);
+        if let Some(t) = t_draw {
+            crate::SUBMIT_DRAW_US.fetch_add(
+                t.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
 
+        let t_qsub = xray.then(std::time::Instant::now);
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
+        if let Some(t) = t_qsub {
+            crate::SUBMIT_QUEUE_US.fetch_add(
+                t.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            crate::SUBMIT_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Frame-aged LRU eviction: NEVER wipe render targets used in the current/previous
         // frame (fixes 500MB/frame vkCreateImage thrashing!), while bounding stale filter pools.
         self.offscreen_texture_pool
@@ -897,6 +1030,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.texture_pool.clear();
         self.offscreen_texture_pool.clear();
         self.offscreen_buffer_pool.clear();
+        self.mesh_arena.reset();
         if let Ok(mut cab) = self.cab_texture_pool.lock() {
             cab.clear();
         }
@@ -1462,6 +1596,9 @@ async fn request_device(
     limits = limits.using_resolution(adapter.limits());
     limits = limits.using_alignment(adapter.limits());
     limits.max_uniform_buffer_binding_size = adapter.limits().max_uniform_buffer_binding_size;
+    limits.max_storage_buffers_per_shader_stage =
+        adapter.limits().max_storage_buffers_per_shader_stage;
+    limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
     limits.max_inter_stage_shader_variables = adapter.limits().max_inter_stage_shader_variables;
     // This will be a default limit in a future wgpu version (down from 8).
     // It's required for some WebGL devices to be supported.
@@ -1525,14 +1662,14 @@ pub struct ActiveFrame {
 }
 
 impl ActiveFrame {
-    const MAX_DRAWS_PER_FLUSH: u32 = 100;
+    const MAX_DRAWS_PER_FLUSH: u32 = 256;
 
     pub fn new(descriptors: &Descriptors) -> Self {
         Self {
             command_encoder: descriptors
                 .device
                 .create_command_encoder(&Default::default()),
-            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 256 * 1024),
+            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 1024 * 1024),
             draws_since_flush: 0,
         }
     }
@@ -1544,6 +1681,7 @@ impl ActiveFrame {
         frame: T::Frame,
     ) -> SubmissionIndex {
         self.draws_since_flush = 0;
+        let t_fin = crate::perf_xray_timing_enabled().then(std::time::Instant::now);
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
             &mut self.command_encoder,
@@ -1551,12 +1689,14 @@ impl ActiveFrame {
                 .device
                 .create_command_encoder(&Default::default()),
         );
-        let index = target.submit(
-            &descriptors.device,
-            &descriptors.queue,
-            Some(draw_encoder.finish()),
-            frame,
-        );
+        let cmd_buf = draw_encoder.finish();
+        if let Some(t) = t_fin {
+            crate::SUBMIT_ENC_FINISH_US.fetch_add(
+                t.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let index = target.submit(&descriptors.device, &descriptors.queue, Some(cmd_buf), frame);
         self.staging_belt.recall();
         index
     }

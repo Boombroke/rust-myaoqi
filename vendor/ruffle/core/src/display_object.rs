@@ -112,6 +112,12 @@ pub struct BitmapCache {
     /// The current contents of the cache, if any. Values are post-filters.
     bitmap: Option<BitmapInfo>,
 
+    /// Whether child/content invalidation requested regeneration while geometry is unchanged.
+    content_dirty: bool,
+
+    /// Render frame counter when this CAB was last regenerated (for crowd round-robin pacing).
+    last_update_frame: u64,
+
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
 }
@@ -120,12 +126,10 @@ impl BitmapCache {
     /// Forcefully make this BitmapCache invalid and require regeneration.
     /// This should be used for changes that aren't automatically detected, such as children.
     pub fn make_dirty(&mut self) {
-        // Setting the old transform to something invalid is a cheap way of making it invalid,
-        // without reserving an extra field for.
-        self.matrix_a = f32::NAN;
+        self.content_dirty = true;
     }
 
-    fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
+    fn is_geometry_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
         self.matrix_a != other.a
             || self.matrix_b != other.b
             || self.matrix_c != other.c
@@ -133,6 +137,10 @@ impl BitmapCache {
             || self.source_width != source_width
             || self.source_height != source_height
             || self.bitmap.is_none()
+    }
+
+    fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
+        self.content_dirty || self.is_geometry_dirty(other, source_width, source_height)
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
@@ -157,6 +165,8 @@ impl BitmapCache {
         self.source_width = source_width;
         self.source_height = source_height;
         self.draw_offset = draw_offset;
+        self.content_dirty = false;
+        self.last_update_frame = crate::player::current_render_frame();
         if let Some(current) = &mut self.bitmap {
             if current.width == actual_width && current.height == actual_height {
                 return; // Exact match — no reallocation needed
@@ -1100,7 +1110,17 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
-                if cache.is_dirty(&base_transform.matrix, width, height) {
+                let cur_frame = crate::player::current_render_frame();
+                let geom_dirty = cache.is_geometry_dirty(&base_transform.matrix, width, height);
+                // Crowd round-robin pacing: when >18 animated filtered CABs are dirty on the same
+                // frame (e.g. 60+ glowing players in Plaza), defer purely content-dirty sprites
+                // that already refreshed last frame by 1 frame (~12.5 Hz) while keeping geometry
+                // changes, UI panels, PetBag, and Battles at full 25 Hz.
+                let defer_crowd_cab = !geom_dirty
+                    && cache.content_dirty
+                    && context.cache_draws.len() >= 18
+                    && cur_frame.saturating_sub(cache.last_update_frame) < 2;
+                if !defer_crowd_cab && cache.is_dirty(&base_transform.matrix, width, height) {
                     cache.update(
                         context.renderer,
                         context.gc_context,

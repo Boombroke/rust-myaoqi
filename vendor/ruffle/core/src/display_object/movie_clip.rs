@@ -633,6 +633,10 @@ impl<'gc> MovieClip<'gc> {
             }
             // Flag the movie as fully preloaded when we hit the end of the tag stream.
             progress.next_preload_chunk.set(u64::MAX);
+            // Release any untaken pre-parsed ABC ASTs once the root movie finishes preloading.
+            if swf.start == 0 && swf.end == shared.movie().data().len() {
+                shared.movie().clear_preparsed_abcs();
+            }
         } else {
             let next_chunk =
                 (reader.get_ref().as_ptr() as u64).saturating_sub(swf.data().as_ptr() as u64);
@@ -3565,9 +3569,17 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
     ) -> Result<(), Error> {
-        let swf_shape = reader.read_define_shape(version)?;
-        let id = swf_shape.id;
-        let graphic = Graphic::from_swf_tag(context, swf_shape, self.movie());
+        let shape_slice = self.swf_data.resize_to_reader(reader);
+        let (id, shape_bounds, edge_bounds) = reader.read_define_shape_header(version)?;
+        let graphic = Graphic::from_swf_slice_lazy(
+            context,
+            id,
+            shape_bounds,
+            edge_bounds,
+            shape_slice,
+            version,
+            self.movie(),
+        );
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())

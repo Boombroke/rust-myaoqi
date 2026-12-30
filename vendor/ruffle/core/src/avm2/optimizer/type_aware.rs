@@ -610,6 +610,7 @@ pub fn type_aware_optimize<'gc>(
     resolved_parameters: &[ResolvedParamConfig<'gc>],
     jump_targets: &mut HashSet<usize>,
     sets_local_0: bool,
+    run_early_binding: bool,
 ) -> Result<(), Error<'gc>> {
     let (block_list, op_index_to_block_index_table) = assemble_blocks(code_slice, jump_targets);
 
@@ -705,11 +706,11 @@ pub fn type_aware_optimize<'gc>(
         )?;
     }
 
-    if activation.avm2().optimizer_settings().early_binding_enabled {
-        // Now run through the ops and actually optimize them
+    if run_early_binding && activation.avm2().optimizer_settings().early_binding_enabled {
+        // Now run through the ops and actually optimize them.
+        // Pass 2 never reads other blocks' `abstract_states`, so `.take()` avoids cloning!
         for (i, block) in block_list.iter().enumerate() {
-            // todo: don't need to clone here
-            let block_entry_state = abstract_states[i].clone().expect("Entry state not found");
+            let block_entry_state = abstract_states[i].take().expect("Entry state not found");
             abstract_interpret_ops(
                 activation,
                 block.start_index,
@@ -724,12 +725,12 @@ pub fn type_aware_optimize<'gc>(
                 true,
             )?;
         }
-    }
 
-    // It's possible that an optimization removed some jumps, so let's
-    // recalculate the jump targets. This makes some later optimizations, such
-    // as dead code elimination, more likely to happen.
-    recalculate_jump_targets(code_slice, method_exceptions, jump_targets);
+        // It's possible that an optimization removed some jumps, so let's
+        // recalculate the jump targets. This makes some later optimizations, such
+        // as dead code elimination, more likely to happen.
+        recalculate_jump_targets(code_slice, method_exceptions, jump_targets);
+    }
 
     Ok(())
 }
@@ -789,7 +790,7 @@ fn abstract_interpret_ops<'gc>(
     let mut scope_stack = initial_state.scope_stack;
 
     for (i, op) in ops.iter().enumerate() {
-        if op.get().can_throw_error() {
+        if !do_optimize && op.get().can_throw_error() {
             let current_idx = start_index + i;
             for exception in method_exceptions {
                 if current_idx >= exception.from_offset && current_idx < exception.to_offset {
@@ -2186,7 +2187,27 @@ fn abstract_interpret_ops<'gc>(
             | Op::GetScriptGlobals { .. }
             | Op::PopJump { .. }
             | Op::SetSlotCoerceI { .. }
-            | Op::SetSlotNoCoerce { .. } => unreachable!("Custom ops should not be encountered"),
+            | Op::SetSlotNoCoerce { .. }
+            | Op::GetLocalGetSlot { .. }
+            | Op::GetLocalSetSlotNoCoerce { .. }
+            | Op::PushIntSetLocal { .. }
+            | Op::GetLocalSetLocal { .. }
+            | Op::GetLocalIfFalse { .. }
+            | Op::GetLocalIfTrue { .. }
+            | Op::LessThanIfFalse { .. }
+            | Op::LessEqualsIfFalse { .. }
+            | Op::GreaterThanIfFalse { .. }
+            | Op::GreaterEqualsIfFalse { .. }
+            | Op::StrictEqualsIfFalse { .. }
+            | Op::StrictEqualsIfTrue { .. }
+            | Op::EqualsIfFalse { .. }
+            | Op::EqualsIfTrue { .. }
+            | Op::AddImmI { .. }
+            | Op::ReturnLocal { .. }
+            | Op::GetPropertyStaticIc { .. }
+            | Op::SetPropertyStaticIc { .. }
+            | Op::CallPropertyIc { .. }
+            | Op::CallPropVoidIc { .. } => unreachable!("Custom ops should not be encountered"),
         }
     }
 

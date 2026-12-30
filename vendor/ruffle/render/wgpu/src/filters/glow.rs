@@ -208,11 +208,17 @@ impl GlowFilter {
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: if filter.composite_source() { 1 } else { 0 },
             }]));
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[
-                source.vertices_with_blur_offset(blur_offset)
-            ]));
+        let use_static_vertices = blur_offset == (0.0, 0.0)
+            && source.point == (0, 0)
+            && source.size.0 == source.texture.width()
+            && source.size.1 == source.texture.height();
+        if !use_static_vertices {
+            staging_belt
+                .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
+                .copy_from_slice(bytemuck::cast_slice(&[
+                    source.vertices_with_blur_offset(blur_offset)
+                ]));
+        }
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -248,7 +254,17 @@ impl GlowFilter {
 
         render_pass.set_bind_group(0, &filter_group, &[]);
 
-        render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        render_pass.set_vertex_buffer(
+            0,
+            if use_static_vertices {
+                descriptors
+                    .quad
+                    .vertex_buffer
+                    .slice(descriptors.quad.vertices_filter_with_blur.clone())
+            } else {
+                self.vertex_buffer.slice(..)
+            },
+        );
         render_pass.set_index_buffer(
             descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,

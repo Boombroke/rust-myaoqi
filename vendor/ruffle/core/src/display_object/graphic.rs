@@ -7,7 +7,7 @@ use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::tessellation_cache::TessellationCache;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -46,17 +46,23 @@ pub struct GraphicData<'gc> {
 }
 
 impl<'gc> Graphic<'gc> {
-    /// Construct a `Graphic` from it's associated `Shape` tag.
-    pub fn from_swf_tag(
+    /// Construct a `Graphic` lazily from its raw `DefineShape` tag slice without
+    /// eagerly parsing or permanently retaining thousands of `swf::Shape` AST records.
+    pub fn from_swf_slice_lazy(
         context: &mut UpdateContext<'gc>,
-        swf_shape: swf::Shape,
+        id: CharacterId,
+        shape_bounds: Rectangle<Twips>,
+        edge_bounds: Rectangle<Twips>,
+        slice: SwfSlice,
+        version: u8,
         movie: SwfMovie<'gc>,
     ) -> Self {
         let shared = GraphicShared {
-            id: swf_shape.id,
-            shape_bounds: swf_shape.shape_bounds,
-            edge_bounds: swf_shape.edge_bounds,
-            shape: swf_shape,
+            id,
+            shape_bounds,
+            edge_bounds,
+            source: GraphicSource::LazySwf { slice, version },
+            known_empty: Cell::new(false),
             movie,
             scaled_handle: RefCell::new(TessellationCache::new()),
             last_used_frame: Cell::new(0),
@@ -80,18 +86,8 @@ impl<'gc> Graphic<'gc> {
             id: 0,
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
-            shape: swf::Shape {
-                version: 32,
-                id: 0,
-                shape_bounds: Default::default(),
-                edge_bounds: Default::default(),
-                flags: swf::ShapeFlag::empty(),
-                styles: swf::ShapeStyles {
-                    fill_styles: Vec::new(),
-                    line_styles: Vec::new(),
-                },
-                shape: Vec::new(),
-            },
+            source: GraphicSource::Empty,
+            known_empty: Cell::new(true),
             movie: *context.root_swf,
             scaled_handle: RefCell::new(TessellationCache::new()),
             last_used_frame: Cell::new(0),
@@ -133,27 +129,36 @@ impl<'gc> Graphic<'gc> {
         self,
         context: &mut RenderContext<'_, 'gc>,
         current_scale: f32,
-    ) -> ShapeHandle {
+    ) -> Option<ShapeHandle> {
         // Since graphics are created from a shared shape, we may be able to reuse a
         // cached tessellation from another instance at a similar scale.
         let shared = self.0.shared.get();
+        if shared.known_empty.get() {
+            return None;
+        }
         shared.last_used_frame.set(crate::player::current_render_frame());
 
         {
             let mut cache = shared.scaled_handle.borrow_mut();
             if let Some(handle) = cache.find_near_and_touch(current_scale) {
                 // Found a cached handle at a similar scale; reuse it.
-                return handle;
+                return Some(handle);
             }
         }
 
-        // Tessellate at the current scale
+        // Decode `swf::Shape` lazily on stack, tessellate (or load `.mshc`), then drop AST immediately!
+        let swf_shape = shared.decode_shape()?;
+        if swf_shape.shape.is_empty() {
+            shared.known_empty.set(true);
+            return None;
+        }
+
         let library = context
             .library
             .library_for_movie(shared.movie)
             .expect("Graphic's movie has a library");
         let new_handle = context.renderer.register_shape_with_scale(
-            (&shared.shape).into(),
+            (&swf_shape).into(),
             &MovieLibrarySource { library },
             current_scale,
         );
@@ -169,7 +174,7 @@ impl<'gc> Graphic<'gc> {
             cache.insert(current_scale, new_handle.clone());
         }
 
-        new_handle
+        Some(new_handle)
     }
 
     /// Evicts cached GPU tessellated meshes if this graphic has not been drawn since `min_frame`.
@@ -261,7 +266,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
 
         if let Some(drawing) = self.0.drawing.get() {
             drawing.borrow().render(context);
-        } else if !self.0.shared.get().shape.shape.is_empty() {
+        } else if !self.0.shared.get().known_empty.get() {
             let transform = context.transform_stack.transform();
 
             // Calculate the current scale from the transform, to determine if
@@ -271,9 +276,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             let scale_y = f32::abs(matrix.b + matrix.d);
             let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
 
-            let handle = self.get_or_retessellate_handle(context, current_scale);
-
-            context.commands.render_shape(handle, transform)
+            if let Some(handle) = self.get_or_retessellate_handle(context, current_scale) {
+                context.commands.render_shape(handle, transform);
+            }
         }
     }
 
@@ -296,8 +301,18 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                     return true;
                 }
             } else {
-                let shape = &self.0.shared.get().shape;
-                return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
+                let shared = self.0.shared.get();
+                if shared.known_empty.get() {
+                    return false;
+                }
+                if let Some(shape) = shared.decode_shape() {
+                    if shape.shape.is_empty() {
+                        shared.known_empty.set(true);
+                        return false;
+                    }
+                    return ruffle_render::shape_utils::shape_hit_test(&shape, point, &local_matrix);
+                }
+                return false;
             }
         }
 
@@ -338,6 +353,11 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     }
 }
 
+enum GraphicSource {
+    Empty,
+    LazySwf { slice: SwfSlice, version: u8 },
+}
+
 /// Data shared between all instances of a Graphic.
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -346,7 +366,10 @@ struct GraphicShared<'gc> {
     id: CharacterId,
 
     #[collect(require_static)]
-    shape: swf::Shape,
+    source: GraphicSource,
+
+    #[collect(require_static)]
+    known_empty: Cell<bool>,
 
     #[collect(require_static)]
     shape_bounds: Rectangle<Twips>,
@@ -359,4 +382,16 @@ struct GraphicShared<'gc> {
 
     #[collect(require_static)]
     last_used_frame: Cell<u64>,
+}
+
+impl GraphicShared<'_> {
+    fn decode_shape(&self) -> Option<swf::Shape> {
+        match &self.source {
+            GraphicSource::Empty => None,
+            GraphicSource::LazySwf { slice, version } => {
+                let mut reader = slice.read_from(0);
+                reader.read_define_shape(*version).ok()
+            }
+        }
+    }
 }

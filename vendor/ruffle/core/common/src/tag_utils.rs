@@ -569,6 +569,16 @@ impl SwfMovieData {
         let idx = guard.iter().position(|(k, _)| *k == key)?;
         Some(guard.swap_remove(idx).1)
     }
+
+    /// Releases any remaining pre-parsed `AbcFile` ASTs after a movie finishes preloading.
+    pub fn clear_preparsed_abcs(&self) {
+        if let Ok(mut guard) = self.preparsed_abcs.lock() {
+            if !guard.is_empty() {
+                guard.clear();
+                guard.shrink_to_fit();
+            }
+        }
+    }
 }
 
 impl Debug for SwfMovieData {

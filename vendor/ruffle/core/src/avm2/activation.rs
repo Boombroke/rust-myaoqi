@@ -209,6 +209,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         signature: &[ResolvedParamConfig<'gc>],
         user_arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<(), Error<'gc>> {
+        if signature.is_empty() && user_arguments.is_empty() {
+            return Ok(());
+        }
         if user_arguments.len() > signature.len() && !method.is_variadic() && !method.is_unchecked()
         {
             return Err(make_error_1063(self, method, user_arguments.len()));
@@ -620,13 +623,16 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let verified_info = method.get_verified_info();
         let opcodes: &[Op<'gc>] = &verified_info.parsed_code;
+        let ic_table = &verified_info.inline_caches;
 
         self.timeout_check()?;
 
         let mut ip = 0;
 
         loop {
-            let op = &opcodes[ip];
+            // SAFETY: Bytecode verification guarantees all reachable IPs and jump targets
+            // stay strictly within `0..opcodes.len()`, terminating in Return/Throw/Jump.
+            let op = unsafe { opcodes.get_unchecked(ip) };
             ip += 1;
 
             let result = match op {
@@ -731,7 +737,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::SetSuper { multiname } => self.op_set_super(*multiname),
                 Op::In => self.op_in(),
                 Op::PushScope { .. } => self.op_push_scope(),
-                Op::NewCatch { index } => self.op_newcatch(method, *index),
+                Op::NewCatch { index } => self.op_newcatch(verified_info, *index),
                 Op::PushWith => self.op_push_with(),
                 Op::PopScope => self.op_pop_scope(),
                 Op::GetOuterScope { index } => self.op_get_outer_scope(*index),
@@ -741,10 +747,27 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::FindPropStrict { multiname } => self.op_find_prop_strict(*multiname),
                 Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
                 Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
-                Op::GetSlot { index } => self.op_get_slot(*index),
+                Op::GetSlot { index } => {
+                    let stack_top = self.stack.stack_top();
+                    if let Value::Object(object) = stack_top.get() {
+                        stack_top.set(object.get_slot(*index));
+                        continue;
+                    }
+                    self.op_get_slot(*index)
+                }
                 Op::SetSlot { index } => self.op_set_slot(*index),
                 Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
-                Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
+                Op::SetSlotNoCoerce { index } => {
+                    let value = self.pop_stack();
+                    let receiver = self.pop_stack();
+                    if let Value::Object(object) = receiver {
+                        object.set_slot_no_coerce(*index, value, self.gc());
+                        continue;
+                    }
+                    self.push_stack(receiver);
+                    self.push_stack(value);
+                    self.op_set_slot_no_coerce(*index)
+                }
                 Op::SetGlobalSlot { index } => self.op_set_global_slot(*index),
                 Op::Construct { num_args } => self.op_construct(*num_args),
                 Op::ConstructProp {
@@ -783,30 +806,236 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
                 Op::ConvertO => self.op_convert_o(),
                 Op::ConvertS => self.op_convert_s(),
-                Op::Add { .. } => self.op_add(),
-                Op::AddI => self.op_add_i(),
-                Op::BitAnd => self.op_bitand(),
-                Op::BitNot => self.op_bitnot(),
-                Op::BitOr => self.op_bitor(),
-                Op::BitXor => self.op_bitxor(),
+                Op::Add { .. } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => {
+                            if let Some(res) = a.checked_add(b) {
+                                self.push_stack(res);
+                            } else {
+                                self.push_stack((a as i64 + b as i64) as f64);
+                            }
+                            continue;
+                        }
+                        (Value::Number(a), Value::Number(b)) => {
+                            self.push_stack(a + b);
+                            continue;
+                        }
+                        (Value::Integer(a), Value::Number(b)) => {
+                            self.push_stack(a as f64 + b);
+                            continue;
+                        }
+                        (Value::Number(a), Value::Integer(b)) => {
+                            self.push_stack(a + b as f64);
+                            continue;
+                        }
+                        _ => {
+                            self.push_stack(v1);
+                            self.push_stack(v2);
+                            self.op_add()
+                        }
+                    }
+                }
+                Op::AddI => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a.wrapping_add(b));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_add_i()
+                }
+                Op::BitAnd => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a & b);
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_bitand()
+                }
+                Op::BitNot => {
+                    let v1 = self.pop_stack();
+                    if let Value::Integer(a) = v1 {
+                        self.push_stack(!a);
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.op_bitnot()
+                }
+                Op::BitOr => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a | b);
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_bitor()
+                }
+                Op::BitXor => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a ^ b);
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_bitxor()
+                }
                 Op::DecLocal { index } => self.op_declocal(*index),
-                Op::DecLocalI { index } => self.op_declocal_i(*index),
+                Op::DecLocalI { index } => {
+                    if let Value::Integer(a) = self.local_register(*index) {
+                        self.set_local_register(*index, a.wrapping_sub(1));
+                        continue;
+                    }
+                    self.op_declocal_i(*index)
+                }
                 Op::Decrement => self.op_decrement(),
-                Op::DecrementI => self.op_decrement_i(),
+                Op::DecrementI => {
+                    let v1 = self.pop_stack();
+                    if let Value::Integer(a) = v1 {
+                        self.push_stack(a.wrapping_sub(1));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.op_decrement_i()
+                }
                 Op::Divide => self.op_divide(),
                 Op::IncLocal { index } => self.op_inclocal(*index),
-                Op::IncLocalI { index } => self.op_inclocal_i(*index),
+                Op::IncLocalI { index } => {
+                    if let Value::Integer(a) = self.local_register(*index) {
+                        self.set_local_register(*index, a.wrapping_add(1));
+                        continue;
+                    }
+                    self.op_inclocal_i(*index)
+                }
                 Op::Increment => self.op_increment(),
-                Op::IncrementI => self.op_increment_i(),
-                Op::LShift => self.op_lshift(),
+                Op::IncrementI => {
+                    let v1 = self.pop_stack();
+                    if let Value::Integer(a) = v1 {
+                        self.push_stack(a.wrapping_add(1));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.op_increment_i()
+                }
+                Op::LShift => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a << ((b as u32) & 0x1F));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_lshift()
+                }
                 Op::Modulo => self.op_modulo(),
-                Op::Multiply => self.op_multiply(),
-                Op::MultiplyI => self.op_multiply_i(),
+                Op::Multiply => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => {
+                            if let Some(res) = a.checked_mul(b) {
+                                self.push_stack(res);
+                            } else {
+                                self.push_stack((a as f64) * (b as f64));
+                            }
+                            continue;
+                        }
+                        (Value::Number(a), Value::Number(b)) => {
+                            self.push_stack(a * b);
+                            continue;
+                        }
+                        (Value::Integer(a), Value::Number(b)) => {
+                            self.push_stack((a as f64) * b);
+                            continue;
+                        }
+                        (Value::Number(a), Value::Integer(b)) => {
+                            self.push_stack(a * (b as f64));
+                            continue;
+                        }
+                        _ => {
+                            self.push_stack(v1);
+                            self.push_stack(v2);
+                            self.op_multiply()
+                        }
+                    }
+                }
+                Op::MultiplyI => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a.wrapping_mul(b));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_multiply_i()
+                }
                 Op::Negate => self.op_negate(),
                 Op::NegateI => self.op_negate_i(),
-                Op::RShift => self.op_rshift(),
-                Op::Subtract { .. } => self.op_subtract(),
-                Op::SubtractI => self.op_subtract_i(),
+                Op::RShift => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a >> ((b as u32) & 0x1F));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_rshift()
+                }
+                Op::Subtract { .. } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => {
+                            if let Some(res) = a.checked_sub(b) {
+                                self.push_stack(res);
+                            } else {
+                                self.push_stack((a as i64 - b as i64) as f64);
+                            }
+                            continue;
+                        }
+                        (Value::Number(a), Value::Number(b)) => {
+                            self.push_stack(a - b);
+                            continue;
+                        }
+                        (Value::Integer(a), Value::Number(b)) => {
+                            self.push_stack(a as f64 - b);
+                            continue;
+                        }
+                        (Value::Number(a), Value::Integer(b)) => {
+                            self.push_stack(a - b as f64);
+                            continue;
+                        }
+                        _ => {
+                            self.push_stack(v1);
+                            self.push_stack(v2);
+                            self.op_subtract()
+                        }
+                    }
+                }
+                Op::SubtractI => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack(a.wrapping_sub(b));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_subtract_i()
+                }
                 Op::Swap => {
                     let value2 = self.pop_stack();
                     let value1 = self.pop_stack();
@@ -814,7 +1043,17 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     self.push_stack(value1);
                     continue;
                 }
-                Op::URShift => self.op_urshift(),
+                Op::URShift => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if let (Value::Integer(a), Value::Integer(b)) = (v1, v2) {
+                        self.push_stack((a as u32) >> ((b as u32) & 0x1F));
+                        continue;
+                    }
+                    self.push_stack(v1);
+                    self.push_stack(v2);
+                    self.op_urshift()
+                }
                 Op::StrictEquals => {
                     let value2 = self.pop_stack();
                     let value1 = self.pop_stack();
@@ -877,46 +1116,317 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::Sxi16 => self.op_sxi16(),
                 Op::Throw => self.op_throw(),
 
-                // Branch ops
+                // Branch ops (timeout check only needed on backward loop edges!)
                 Op::Jump { offset } => {
-                    self.timeout_check()?;
-
-                    ip = *offset;
-
+                    let target = *offset;
+                    if target < ip {
+                        self.timeout_check()?;
+                    }
+                    ip = target;
                     continue;
                 }
                 Op::IfTrue { offset } => {
-                    self.timeout_check()?;
-
+                    let target = *offset;
                     if self.check_if_true() {
-                        ip = *offset;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
                     }
-
                     continue;
                 }
                 Op::IfFalse { offset } => {
-                    self.timeout_check()?;
-
+                    let target = *offset;
                     if !self.check_if_true() {
-                        ip = *offset;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
                     }
-
                     continue;
                 }
                 Op::PopJump { offset } => {
-                    self.timeout_check()?;
-
+                    let target = *offset;
+                    if target < ip {
+                        self.timeout_check()?;
+                    }
                     let _ = self.pop_stack();
-                    ip = *offset;
-
+                    ip = target;
                     continue;
                 }
                 Op::LookupSwitch(lookup_switch) => {
-                    self.timeout_check()?;
-
-                    ip = self.lookup_switch(lookup_switch);
-
+                    let target = self.lookup_switch(lookup_switch);
+                    if target < ip {
+                        self.timeout_check()?;
+                    }
+                    ip = target;
                     continue;
+                }
+
+                // --- Wave 15 Fused Superinstructions ---
+                Op::GetLocalGetSlot { local, slot } => {
+                    match self.local_register(*local).null_check(self, None) {
+                        Ok(object) => {
+                            let value = object
+                                .as_object()
+                                .expect("Cannot get_slot on primitive")
+                                .get_slot(*slot as usize);
+                            self.push_stack(value);
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::GetLocalSetSlotNoCoerce { val_local, slot } => {
+                    let value = self.local_register(*val_local);
+                    match self.pop_stack().null_check(self, None) {
+                        Ok(object) => {
+                            object
+                                .as_object()
+                                .expect("Cannot set_slot on primitive")
+                                .set_slot_no_coerce(*slot as usize, value, self.gc());
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::PushIntSetLocal { value, index } => {
+                    self.set_local_register(*index, *value);
+                    continue;
+                }
+                Op::GetLocalSetLocal { src, dst } => {
+                    let v = self.local_register(*src);
+                    self.set_local_register(*dst, v);
+                    continue;
+                }
+                Op::GetLocalIfFalse { index, offset } => {
+                    if !self.local_register(*index).coerce_to_boolean() {
+                        let target = *offset as usize;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
+                    }
+                    continue;
+                }
+                Op::GetLocalIfTrue { index, offset } => {
+                    if self.local_register(*index).coerce_to_boolean() {
+                        let target = *offset as usize;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
+                    }
+                    continue;
+                }
+                Op::LessThanIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let cond_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a < b),
+                        (Value::Number(a), Value::Number(b)) => Ok(a < b),
+                        (Value::Integer(a), Value::Number(b)) => Ok((a as f64) < b),
+                        (Value::Number(a), Value::Integer(b)) => Ok(a < (b as f64)),
+                        _ => v1.abstract_lt(&v2, self).map(|r| r.unwrap_or(false)),
+                    };
+                    match cond_res {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::LessEqualsIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let cond_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a <= b),
+                        (Value::Number(a), Value::Number(b)) => Ok(a <= b),
+                        (Value::Integer(a), Value::Number(b)) => Ok((a as f64) <= b),
+                        (Value::Number(a), Value::Integer(b)) => Ok(a <= (b as f64)),
+                        _ => v2.abstract_lt(&v1, self).map(|r| !r.unwrap_or(true)),
+                    };
+                    match cond_res {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::GreaterThanIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let cond_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a > b),
+                        (Value::Number(a), Value::Number(b)) => Ok(a > b),
+                        (Value::Integer(a), Value::Number(b)) => Ok((a as f64) > b),
+                        (Value::Number(a), Value::Integer(b)) => Ok(a > (b as f64)),
+                        _ => v2.abstract_lt(&v1, self).map(|r| r.unwrap_or(false)),
+                    };
+                    match cond_res {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::GreaterEqualsIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let cond_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a >= b),
+                        (Value::Number(a), Value::Number(b)) => Ok(a >= b),
+                        (Value::Integer(a), Value::Number(b)) => Ok((a as f64) >= b),
+                        (Value::Number(a), Value::Integer(b)) => Ok(a >= (b as f64)),
+                        _ => v1.abstract_lt(&v2, self).map(|r| !r.unwrap_or(true)),
+                    };
+                    match cond_res {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::StrictEqualsIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if !v1.strict_eq(&v2) {
+                        let target = *offset as usize;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
+                    }
+                    continue;
+                }
+                Op::StrictEqualsIfTrue { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    if v1.strict_eq(&v2) {
+                        let target = *offset as usize;
+                        if target < ip {
+                            self.timeout_check()?;
+                        }
+                        ip = target;
+                    }
+                    continue;
+                }
+                Op::EqualsIfFalse { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let eq_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a == b),
+                        (Value::Null, Value::Null)
+                        | (Value::Undefined, Value::Undefined)
+                        | (Value::Null, Value::Undefined)
+                        | (Value::Undefined, Value::Null) => Ok(true),
+                        _ => v1.abstract_eq(&v2, self),
+                    };
+                    match eq_res {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::EqualsIfTrue { offset } => {
+                    let v2 = self.pop_stack();
+                    let v1 = self.pop_stack();
+                    let eq_res = match (v1, v2) {
+                        (Value::Integer(a), Value::Integer(b)) => Ok(a == b),
+                        (Value::Null, Value::Null)
+                        | (Value::Undefined, Value::Undefined)
+                        | (Value::Null, Value::Undefined)
+                        | (Value::Undefined, Value::Null) => Ok(true),
+                        _ => v1.abstract_eq(&v2, self),
+                    };
+                    match eq_res {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            let target = *offset as usize;
+                            if target < ip {
+                                self.timeout_check()?;
+                            }
+                            ip = target;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::AddImmI { value } => {
+                    let lhs = self.pop_stack();
+                    match lhs {
+                        Value::Integer(a) => {
+                            self.push_stack(a.wrapping_add(*value));
+                            continue;
+                        }
+                        other => match other.coerce_to_i32(self) {
+                            Ok(a) => {
+                                self.push_stack(a.wrapping_add(*value));
+                                continue;
+                            }
+                            Err(e) => Err(e),
+                        },
+                    }
+                }
+                Op::ReturnLocal { index } => {
+                    return Ok(self.local_register(*index));
+                }
+
+                // --- Wave 15 Monomorphic Inline-Cached Property / Call Ops ---
+                Op::GetPropertyStaticIc { multiname, ic } => {
+                    let ic_cell = unsafe { ic_table.get_unchecked(*ic as usize) };
+                    self.op_get_property_static_ic(*multiname, ic_cell)
+                }
+                Op::SetPropertyStaticIc { multiname, ic } => {
+                    let ic_cell = unsafe { ic_table.get_unchecked(*ic as usize) };
+                    self.op_set_property_static_ic(*multiname, ic_cell)
+                }
+                Op::CallPropertyIc {
+                    multiname,
+                    num_args,
+                    ic,
+                } => {
+                    let ic_cell = unsafe { ic_table.get_unchecked(*ic as usize) };
+                    self.op_call_property_ic(*multiname, u32::from(*num_args), ic_cell, true)
+                }
+                Op::CallPropVoidIc {
+                    multiname,
+                    num_args,
+                    ic,
+                } => {
+                    let ic_cell = unsafe { ic_table.get_unchecked(*ic as usize) };
+                    self.op_call_property_ic(*multiname, u32::from(*num_args), ic_cell, false)
                 }
 
                 // Return ops
@@ -933,7 +1443,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             };
 
             if let Err(error) = result {
-                ip = self.handle_err(method, ip, error)?;
+                ip = self.handle_err(method, verified_info, ip, error)?;
             }
         }
     }
@@ -943,6 +1453,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn handle_err(
         &mut self,
         method: Method<'gc>,
+        verified_info: Gc<'gc, crate::avm2::verify::VerifiedMethodInfo<'gc>>,
         ip: usize,
         original_error: Error<'gc>,
     ) -> Result<usize, Error<'gc>> {
@@ -950,7 +1461,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             return Err(original_error);
         };
 
-        let verified_info = method.get_verified_info();
         let exception_list = &verified_info.exceptions;
 
         let last_ip = ip - 1;
@@ -1305,6 +1815,252 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     #[inline(always)]
+    fn op_get_property_static_ic(
+        &mut self,
+        multiname: Gc<'gc, Multiname<'gc>>,
+        ic_cell: &Cell<crate::avm2::verify::PropIcEntry>,
+    ) -> Result<(), Error<'gc>> {
+        use crate::avm2::property::Property;
+        use crate::avm2::verify::{PropIcEntry, PropIcKind};
+
+        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+        let vtable = receiver.vtable(self);
+        let vid = vtable.id();
+        let cached = ic_cell.get();
+        if cached.vtable_id == vid {
+            let value = match cached.kind {
+                PropIcKind::Slot(id) | PropIcKind::ConstSlot(id) => {
+                    receiver.as_object().unwrap().get_slot(id as usize)
+                }
+                PropIcKind::Getter(disp) => {
+                    receiver.call_method_with_args(disp as usize, FunctionArgs::empty(), self)?
+                }
+                PropIcKind::DynamicMiss => {
+                    if let Some(obj) = receiver.as_object() {
+                        obj.get_property_local(&multiname, self)?
+                    } else {
+                        receiver.get_property(&multiname, self)?
+                    }
+                }
+                _ => receiver.get_property(&multiname, self)?,
+            };
+            self.push_stack(value);
+            return Ok(());
+        }
+
+        // Cache miss: resolve trait once and populate monomorphic IC for cacheable kinds.
+        let value = match vtable.get_trait(&multiname) {
+            Some(Property::Slot { slot_id }) => {
+                if slot_id <= u32::MAX as usize {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::Slot(slot_id as u32),
+                    });
+                }
+                receiver.as_object().unwrap().get_slot(slot_id)
+            }
+            Some(Property::ConstSlot { slot_id }) => {
+                if slot_id <= u32::MAX as usize {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::ConstSlot(slot_id as u32),
+                    });
+                }
+                receiver.as_object().unwrap().get_slot(slot_id)
+            }
+            Some(Property::Virtual { get: Some(get), .. }) => {
+                if get <= u32::MAX as usize {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::Getter(get as u32),
+                    });
+                }
+                receiver.call_method_with_args(get, FunctionArgs::empty(), self)?
+            }
+            None => {
+                if receiver.as_object().is_some() {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::DynamicMiss,
+                    });
+                }
+                receiver.get_property(&multiname, self)?
+            }
+            _ => receiver.get_property(&multiname, self)?,
+        };
+        self.push_stack(value);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn op_set_property_static_ic(
+        &mut self,
+        multiname: Gc<'gc, Multiname<'gc>>,
+        ic_cell: &Cell<crate::avm2::verify::PropIcEntry>,
+    ) -> Result<(), Error<'gc>> {
+        use crate::avm2::property::Property;
+        use crate::avm2::verify::{PropIcEntry, PropIcKind};
+
+        let value = self.pop_stack();
+        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+        let vtable = receiver.vtable(self);
+        let vid = vtable.id();
+        let cached = ic_cell.get();
+        if cached.vtable_id == vid {
+            return match cached.kind {
+                PropIcKind::Slot(id) => {
+                    receiver.as_object().unwrap().set_slot(id as usize, value, self)
+                }
+                PropIcKind::Setter(disp) => {
+                    receiver.call_method(disp as usize, &[value], self).map(|_| ())
+                }
+                PropIcKind::DynamicMiss => {
+                    if let Some(obj) = receiver.as_object() {
+                        obj.set_property_local(&multiname, value, self)
+                    } else {
+                        receiver.set_property(&multiname, value, self)
+                    }
+                }
+                _ => receiver.set_property(&multiname, value, self),
+            };
+        }
+
+        match vtable.get_trait(&multiname) {
+            Some(Property::Slot { slot_id }) => {
+                if slot_id <= u32::MAX as usize {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::Slot(slot_id as u32),
+                    });
+                }
+                receiver.as_object().unwrap().set_slot(slot_id, value, self)
+            }
+            Some(Property::Virtual { set: Some(set), .. }) => {
+                if set <= u32::MAX as usize {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::Setter(set as u32),
+                    });
+                }
+                receiver.call_method(set, &[value], self).map(|_| ())
+            }
+            None => {
+                if receiver.as_object().is_some() {
+                    ic_cell.set(PropIcEntry {
+                        vtable_id: vid,
+                        kind: PropIcKind::DynamicMiss,
+                    });
+                }
+                receiver.set_property(&multiname, value, self)
+            }
+            _ => receiver.set_property(&multiname, value, self),
+        }
+    }
+
+    #[inline(always)]
+    fn op_call_property_ic(
+        &mut self,
+        multiname: Gc<'gc, Multiname<'gc>>,
+        arg_count: u32,
+        ic_cell: &Cell<crate::avm2::verify::PropIcEntry>,
+        push_return: bool,
+    ) -> Result<(), Error<'gc>> {
+        use crate::avm2::property::Property;
+        use crate::avm2::verify::{PropIcEntry, PropIcKind};
+
+        let args = self.get_args(arg_count);
+        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+        let vtable = receiver.vtable(self);
+        let vid = vtable.id();
+        let cached = ic_cell.get();
+        let value = if cached.vtable_id == vid {
+            match cached.kind {
+                PropIcKind::Method(disp) => {
+                    receiver.call_method_with_args(disp as usize, args, self)?
+                }
+                PropIcKind::Slot(id) | PropIcKind::ConstSlot(id) => {
+                    let func = receiver.as_object().unwrap().get_slot(id as usize);
+                    func.call(self, receiver, args)?
+                }
+                PropIcKind::Getter(disp) => {
+                    let func = receiver.call_method_with_args(
+                        disp as usize,
+                        FunctionArgs::empty(),
+                        self,
+                    )?;
+                    func.call(self, receiver, args)?
+                }
+                PropIcKind::DynamicMiss => {
+                    if let Some(obj) = receiver.as_object() {
+                        obj.call_property_local(&multiname, args, self)?
+                    } else {
+                        receiver.call_property(&multiname, args, self)?
+                    }
+                }
+                _ => receiver.call_property(&multiname, args, self)?,
+            }
+        } else {
+            match vtable.get_trait(&multiname) {
+                Some(Property::Method { disp_id }) => {
+                    if disp_id <= u32::MAX as usize {
+                        ic_cell.set(PropIcEntry {
+                            vtable_id: vid,
+                            kind: PropIcKind::Method(disp_id as u32),
+                        });
+                    }
+                    receiver.call_method_with_args(disp_id, args, self)?
+                }
+                Some(Property::Slot { slot_id }) => {
+                    if slot_id <= u32::MAX as usize {
+                        ic_cell.set(PropIcEntry {
+                            vtable_id: vid,
+                            kind: PropIcKind::Slot(slot_id as u32),
+                        });
+                    }
+                    let func = receiver.as_object().unwrap().get_slot(slot_id);
+                    func.call(self, receiver, args)?
+                }
+                Some(Property::ConstSlot { slot_id }) => {
+                    if slot_id <= u32::MAX as usize {
+                        ic_cell.set(PropIcEntry {
+                            vtable_id: vid,
+                            kind: PropIcKind::ConstSlot(slot_id as u32),
+                        });
+                    }
+                    let func = receiver.as_object().unwrap().get_slot(slot_id);
+                    func.call(self, receiver, args)?
+                }
+                Some(Property::Virtual { get: Some(get), .. }) => {
+                    if get <= u32::MAX as usize {
+                        ic_cell.set(PropIcEntry {
+                            vtable_id: vid,
+                            kind: PropIcKind::Getter(get as u32),
+                        });
+                    }
+                    let func =
+                        receiver.call_method_with_args(get, FunctionArgs::empty(), self)?;
+                    func.call(self, receiver, args)?
+                }
+                None => {
+                    if receiver.as_object().is_some() {
+                        ic_cell.set(PropIcEntry {
+                            vtable_id: vid,
+                            kind: PropIcKind::DynamicMiss,
+                        });
+                    }
+                    receiver.call_property(&multiname, args, self)?
+                }
+                _ => receiver.call_property(&multiname, args, self)?,
+            }
+        };
+
+        if push_return {
+            self.push_stack(value);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn op_get_property_fast(
         &mut self,
         multiname: Gc<'gc, Multiname<'gc>>,
@@ -1632,9 +2388,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_newcatch(&mut self, method: Method<'gc>, index: usize) -> Result<(), Error<'gc>> {
+    fn op_newcatch(
+        &mut self,
+        verified_info: Gc<'gc, crate::avm2::verify::VerifiedMethodInfo<'gc>>,
+        index: usize,
+    ) -> Result<(), Error<'gc>> {
         // TODO can we store the catch class in the op?
-        let verified_info = method.get_verified_info();
         let exception_list = &verified_info.exceptions;
 
         let catch_class = &exception_list[index].catch_class;
