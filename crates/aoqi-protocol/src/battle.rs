@@ -151,6 +151,14 @@ pub struct RawTargetNode {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Last observed HP for every member of the initial team, excluding summons.
+/// A partial observation is represented by None on BattleSummary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSurvival {
+    pub alive: usize,
+    pub total: usize,
+}
+
 /// High-level analyzed summary of an Aoqi battle replay, displayed in the UI
 /// Battle Inspector and used by the strategy matcher.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +168,7 @@ pub struct BattleSummary {
     pub activity_id: Option<i64>,
     pub player_a: String,
     pub player_b: String,
+    /// Historical name for br.fr.len(), including empty replay fragments.
     pub rounds: usize,
     pub total_actions: usize,
     pub total_damage_dealt_a: i64,
@@ -167,6 +176,14 @@ pub struct BattleSummary {
     pub crit_hits: u32,
     pub block_hits: u32,
     pub win_flag: Option<i64>,
+    /// Raw win codes are not necessarily player-relative. Only populated when
+    /// the result agrees with the final HP of both teams.
+    #[serde(default)]
+    pub victory_a: Option<bool>,
+    #[serde(default)]
+    pub survival_a: Option<TeamSurvival>,
+    #[serde(default)]
+    pub survival_b: Option<TeamSurvival>,
     pub buff_pool_count: usize,
     pub turn_log: Vec<BattleTurnLine>,
 }

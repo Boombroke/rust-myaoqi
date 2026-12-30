@@ -509,7 +509,7 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                 let cache_for_read = cache.clone();
                 let url_for_read = requested_url_str.clone();
                 let cached = spawn_on_tokio(&runtime, async move {
-                    tokio::task::spawn_blocking(move || cache_for_read.get_bytes(&url_for_read))
+                    tokio::task::spawn_blocking(move || cache_for_read.get_display_bytes(&url_for_read))
                         .await
                         .ok()
                         .flatten()

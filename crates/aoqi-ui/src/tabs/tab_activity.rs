@@ -9,7 +9,7 @@ use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Strok
 use crate::state::{ActivitySubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    card, danger_button, mini_action_button, primary_button, secondary_button, status_pill,
+    card, danger_button, mini_action_button, primary_button, secondary_button,
     tag_badge,
 };
 
@@ -119,6 +119,7 @@ fn draw_spirit_activities(
                         }
                         if secondary_button(ui, palette, "加入刷关队列").clicked() {
                             actions.push(UiAction::EnqueueActivityStage {
+                                id: entry.id.to_owned(),
                                 name: entry.name.to_owned(),
                                 ext: entry.ext.to_owned(),
                                 cmd: entry.cmd.to_owned(),
@@ -241,7 +242,7 @@ fn draw_special_activities(
     ui.add_space(6.0);
 
     // 3. 排位脚本 (exact MyPura PVP fairplay guard!)
-    card(ui, palette, Some("排位脚本"), None, |ui| {
+    card(ui, palette, Some("单次排位匹配"), None, |ui| {
         let rank_str = view
             .world
             .arena_rank_label
@@ -266,28 +267,12 @@ fn draw_special_activities(
                 .color(palette.warning),
         );
         ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            if state.ranked_script_active {
-                if danger_button(ui, palette, "停止排位脚本").clicked() {
-                    state.ranked_script_active = false;
-                    actions.push(UiAction::ToggleRankedScript(false));
-                }
-                status_pill(ui, palette.success, "运行中");
-            } else if ui
-                .add_enabled(
-                    guard.is_ok(),
-                    Button::new(RichText::new("开始排位脚本").size(11.5).strong().color(palette.on_accent))
-                        .fill(palette.accent)
-                        .corner_radius(CornerRadius::same(5)),
-                )
-                .clicked()
-            {
-                state.ranked_script_active = true;
-                actions.push(UiAction::ToggleRankedScript(true));
+        ui.add_enabled_ui(guard.is_ok() && view.world.arena_rank_label.is_some() && weekly.is_some(), |ui| {
+            if secondary_button(ui, palette, "提交一次匹配").clicked() {
+                actions.push(UiAction::RequestRankedMatch);
             }
         });
     });
-
     ui.add_space(6.0);
 
     // 4. 星神猎取 + 聊天红包监听
@@ -305,33 +290,20 @@ fn draw_special_activities(
             });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if state.star_hunt_active {
-                if danger_button(ui, palette, "停止猎星").clicked() {
-                    state.star_hunt_active = false;
-                    actions.push(UiAction::ToggleStarHunt {
-                        start: false,
-                        gold_limit: state.star_hunt_gold_limit,
-                        stop_id: state.star_hunt_stop_id,
-                    });
-                }
-            } else if primary_button(ui, palette, "开始猎星").clicked() {
-                state.star_hunt_active = true;
-                actions.push(UiAction::ToggleStarHunt {
-                    start: true,
+            if primary_button(ui, palette, "提交猎星请求").clicked() {
+                actions.push(UiAction::RequestStarHunt {
                     gold_limit: state.star_hunt_gold_limit,
                     stop_id: state.star_hunt_stop_id,
                 });
             }
-
-            if state.red_packet_listening {
-                if danger_button(ui, palette, "结束监听红包").clicked() {
-                    state.red_packet_listening = false;
-                    actions.push(UiAction::ToggleRedPacketListen(false));
-                }
-            } else if secondary_button(ui, palette, "领聊天红包 · 开始监听").clicked() {
-                state.red_packet_listening = true;
-                actions.push(UiAction::ToggleRedPacketListen(true));
+        });
+        ui.label(RichText::new("本地提醒仅匹配聊天中的“红包”字样，不自动领取。").size(11.5).color(palette.text_secondary));
+        ui.horizontal_wrapped(|ui| {
+            let on=state.red_packet_listening;
+            if (if on { danger_button(ui, palette, "停止提醒") } else { secondary_button(ui,palette,"开启红包提醒") }).clicked() {
+                actions.push(UiAction::ToggleRedPacketListen(!on));
             }
+            ui.label(format!("已提醒 {} 次",state.red_packet_count));
         });
     });
 }

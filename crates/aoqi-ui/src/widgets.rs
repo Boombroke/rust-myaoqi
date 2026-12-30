@@ -8,6 +8,16 @@ use egui::{
 
 use crate::theme::ThemePalette;
 
+/// Bound labels in pinned bars. The unabridged name remains available on hover.
+pub(crate) fn compact_name(name: &str) -> String {
+    let mut chars = name.trim().chars().filter(|c| !c.is_control());
+    let mut s: String = chars.by_ref().take(7).collect();
+    if chars.next().is_some() {
+        s.push('…');
+    }
+    s
+}
+
 /// Aoqi-style crisp royal-blue framed game panel with optional compact header bar.
 pub fn card<R>(
     ui: &mut Ui,
@@ -55,7 +65,7 @@ pub fn card_with_header_actions<H: Default, R>(
 
                     ui.label(
                         RichText::new(t)
-                            .size(12.5)
+                            .size(13.5)
                             .strong()
                             .color(if palette.is_dark {
                                 Color32::from_rgb(0xFF, 0xE6, 0xA3)
@@ -71,7 +81,7 @@ pub fn card_with_header_actions<H: Default, R>(
                 });
                 if let Some(sub) = subtitle {
                     if !sub.is_empty() {
-                        ui.label(RichText::new(sub).size(11.0).color(palette.text_secondary));
+                        ui.label(RichText::new(sub).size(12.0).color(palette.text_secondary));
                     }
                 }
                 // Crisp hairline rule separating header from panel body
@@ -101,7 +111,7 @@ pub fn card_with_header_actions<H: Default, R>(
 pub fn status_pill(ui: &mut Ui, color: Color32, text: &str) -> Response {
     let text_galley = ui.painter().layout_no_wrap(
         text.to_owned(),
-        FontId::proportional(11.5),
+        FontId::proportional(12.0),
         color,
     );
     let pad_x = 9.0;
@@ -582,7 +592,7 @@ pub fn progress_ring(
 /// Primary Aoqi warm-gold action button.
 pub fn primary_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
     ui.add(
-        Button::new(RichText::new(text).size(12.0).strong().color(palette.on_accent))
+        Button::new(RichText::new(text).size(13.0).strong().color(palette.on_accent))
             .fill(palette.accent)
             .stroke(Stroke::new(1.0, palette.accent_hover))
             .corner_radius(CornerRadius::same(5))
@@ -592,20 +602,10 @@ pub fn primary_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Respon
 
 /// Secondary Aoqi crystal-blue button.
 pub fn secondary_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
-    let fill = if palette.is_dark {
-        Color32::from_rgb(0x1D, 0x42, 0x7A)
-    } else {
-        palette.card_elevated_bg
-    };
-    let stroke = if palette.is_dark {
-        Color32::from_rgb(0x3D, 0x76, 0xC4)
-    } else {
-        palette.border
-    };
     ui.add(
-        Button::new(RichText::new(text).size(11.5).color(palette.text_primary))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
+        Button::new(RichText::new(text).size(12.0).color(palette.text_primary))
+            .fill(palette.card_elevated_bg)
+            .stroke(Stroke::new(1.0, palette.border))
             .corner_radius(CornerRadius::same(5))
             .min_size(Vec2::new(50.0, 24.0)),
     )
@@ -613,15 +613,10 @@ pub fn secondary_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Resp
 
 /// Compact inline header button (`全选`, `清空`, `+ 添加`).
 pub fn mini_action_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
-    let fill = if palette.is_dark {
-        Color32::from_rgb(0x1C, 0x40, 0x76)
-    } else {
-        palette.card_elevated_bg
-    };
     ui.add(
-        Button::new(RichText::new(text).size(11.0).color(palette.text_primary))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, palette.border))
+        Button::new(RichText::new(text).size(12.0).color(palette.text_primary))
+            .fill(palette.card_elevated_bg)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(4))
             .min_size(Vec2::new(36.0, 20.0)),
     )
@@ -630,7 +625,7 @@ pub fn mini_action_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Re
 /// Danger / stop button.
 pub fn danger_button(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
     ui.add(
-        Button::new(RichText::new(text).size(11.5).strong().color(palette.danger))
+        Button::new(RichText::new(text).size(12.0).strong().color(palette.danger))
             .fill(palette.tint_bg(palette.danger))
             .stroke(Stroke::new(1.0, palette.tint_border(palette.danger)))
             .corner_radius(CornerRadius::same(5))
@@ -643,7 +638,7 @@ pub fn section_label(ui: &mut Ui, palette: &ThemePalette, text: &str) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(text)
-            .size(11.5)
+            .size(12.5)
             .strong()
             .color(palette.text_secondary),
     );

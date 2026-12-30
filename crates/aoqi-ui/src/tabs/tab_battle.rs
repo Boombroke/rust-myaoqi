@@ -82,12 +82,12 @@ fn draw_formation_parser(
     actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("阵型解析与一键布阵"), None, |ui| {
-        ui.add(
+        if ui.add(
             egui::TextEdit::multiline(&mut state.formation_code_input)
                 .desired_rows(2)
                 .desired_width((ui.available_width() - 8.0).max(120.0))
                 .hint_text("粘贴官方阵型码、My 阵型码 (AOQI-F1|...) 或 站位:精灵ID"),
-        );
+        ).changed() { state.parsed_formation_preview = None; }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, palette, "解析阵型").clicked() {
@@ -97,7 +97,7 @@ fn draw_formation_parser(
                 }
                 actions.push(UiAction::ParseFormationCode(raw));
             }
-            if secondary_button(ui, palette, "复制当前阵容").clicked() {
+            if secondary_button(ui, palette, "读取当前阵容").clicked() {
                 actions.push(UiAction::ReadLiveFormation);
             }
             if let Some(ref spec) = state.parsed_formation_preview.clone() {
@@ -138,7 +138,8 @@ fn draw_formation_parser(
                             for col in 0u8..3 {
                                 let slot_num = row * 3 + col + 1;
                                 let found = spec.slots.iter().find(|s| {
-                                    s.slot_index == slot_num || (slot_num == 1 && s.slot_index == 0)
+                                    let offset = u8::from(spec.slots.iter().any(|s| s.slot_index == 0));
+                                    s.slot_index.checked_add(offset) == Some(slot_num)
                                 });
                                 Frame::new()
                                     .fill(if found.is_some() {
@@ -195,20 +196,18 @@ fn draw_formation_parser(
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, palette, "应用此阵型").clicked() {
-                    actions.push(UiAction::AddFormation(spec.clone()));
-                    actions.push(UiAction::ApplyFormation(spec.name.clone()));
+                    actions.push(UiAction::ApplyPreview { spec: spec.clone(), chain: false });
                 }
                 if secondary_button(ui, palette, "应用到连战")
-                    .on_hover_text("应用到双阵挑战页；只清理无关精灵，保护另一阵及其关联精灵")
+                    .on_hover_text("发送当前预览的连战布阵请求，提交后请在双阵挑战页检查两队站位")
                     .clicked()
                 {
-                    actions.push(UiAction::AddFormation(spec.clone()));
-                    actions.push(UiAction::ApplyFormationChain(spec.name.clone()));
+                    actions.push(UiAction::ApplyPreview { spec: spec.clone(), chain: true });
                 }
             });
         } else {
             ui.label(
-                RichText::new("保存站位、战术加成与携带/契约关系；粘贴阵型码后点击「解析阵型」即可预览九宫格并一键布阵。")
+                RichText::new("粘贴阵型码后选择「解析阵型」核对站位。应用预览不会修改本地阵型库。")
                     .size(11.0)
                     .color(palette.text_muted),
             );
@@ -389,10 +388,12 @@ pub(crate) fn draw_replay_inspector(
                         .desired_width((ui.available_width() - 104.0).max(110.0))
                         .hint_text(r"输入战报 JSON 路径 (如 222.json)"),
                 );
-                if secondary_button(ui, palette, "加载文件").clicked() {
+                if secondary_button(ui, palette, if state.replay_path_input.trim().is_empty() { "浏览文件" } else { "加载文件" }).clicked() {
                     let p = state.replay_path_input.trim();
                     if !p.is_empty() {
                         actions.push(UiAction::LoadReplayFromPath(p.to_owned()));
+                    } else {
+                        actions.push(UiAction::Browse(crate::state::LocalFile::Replay));
                     }
                 }
             });
@@ -435,7 +436,7 @@ pub(crate) fn draw_replay_inspector(
                                 ui,
                                 palette.success,
                                 &format!(
-                                    "校验通过 · #{} · {}回合 · {}次行动",
+                                    "校验通过 · #{} · {}段 · {}次行动",
                                     preview.battle_id, preview.rounds, preview.total_actions
                                 ),
                             );
@@ -486,7 +487,7 @@ pub(crate) fn draw_replay_inspector(
                 .show_ui(ui, |ui| {
                     for (idx, &(tag, s)) in replay_refs.iter().enumerate() {
                         let lbl = format!(
-                            "[{tag}] #{} · {} vs {} ({}回合)",
+                            "[{tag}] #{} · {} vs {} ({}段)",
                             s.battle_id,
                             non_empty(&s.player_a, "我方"),
                             non_empty(&s.player_b, "敌方"),
@@ -532,9 +533,9 @@ pub(crate) fn draw_replay_inspector(
                                 .color(palette.danger),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (win_col, win_txt) = match summary.win_flag {
-                                Some(1) => (palette.success, "我方胜利"),
-                                Some(0) => (palette.danger, "挑战惜败"),
+                            let (win_col, win_txt) = match summary.victory_a {
+                                Some(true) => (palette.success, "A 方胜利"),
+                                Some(false) => (palette.danger, "B 方胜利"),
                                 _ => (palette.text_muted, "胜负未知"),
                             };
                             status_pill(ui, win_col, win_txt);
@@ -546,9 +547,16 @@ pub(crate) fn draw_replay_inspector(
                         if let Some(ai) = summary.activity_id {
                             tag_badge(ui, palette.secondary_accent, &format!("活动 {ai}"));
                         }
-                        tag_badge(ui, palette.accent, &format!("{} 回合", summary.rounds));
+                        tag_badge(ui, palette.accent, &format!("{} 段战报", summary.rounds));
                         tag_badge(ui, palette.text_secondary, &format!("{} 次行动", summary.total_actions));
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        for (side, survival) in [("A", summary.survival_a), ("B", summary.survival_b)] {
+                            let note = survival.map_or_else(|| "未确认".to_owned(),
+                                |team| format!("{}/{}", team.alive, team.total));
+                            tag_badge(ui, palette.text_secondary, &format!("{side} 方存活 {note}"));
+                        }
+                    }).response.on_hover_text("按初始阵容成员的最后一条生命值记录统计。记录不完整时不推断胜负。");
 
                     ui.add_space(6.0);
                     draw_damage_comparison_bar(
@@ -592,7 +600,7 @@ pub(crate) fn draw_replay_inspector(
             // Round filter chips + Scrollable Round-by-Round Action Log
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("回合筛选:").size(11.0).color(palette.text_secondary));
+                ui.label(RichText::new("有行动的分段").size(12.0).color(palette.text_secondary));
                 if ui
                     .selectable_label(state.turn_log_round_filter.is_none(), "全部")
                     .clicked()
@@ -600,10 +608,13 @@ pub(crate) fn draw_replay_inspector(
                     state.turn_log_round_filter = None;
                 }
                 for r in 0..summary.rounds.min(12) {
+                    if !summary.turn_log.iter().any(|turn| turn.round_index == r) {
+                        continue;
+                    }
                     if ui
                         .selectable_label(
                             state.turn_log_round_filter == Some(r),
-                            format!("R{}", r + 1),
+                            format!("第 {} 段", r + 1),
                         )
                         .clicked()
                     {
@@ -640,7 +651,7 @@ pub(crate) fn draw_replay_inspector(
                                 let side_tag = if turn.actor_side == 0 { "我" } else { "敌" };
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("R{}", turn.round_index + 1))
+                                        RichText::new(format!("#{}", turn.round_index + 1))
                                             .size(10.5)
                                             .monospace()
                                             .color(palette.text_muted),
@@ -689,7 +700,7 @@ pub(crate) fn draw_replay_inspector(
                             }
                             if shown == 0 {
                                 ui.label(
-                                    RichText::new("该回合无行动记录")
+                                    RichText::new("该段无行动记录")
                                         .size(11.0)
                                         .color(palette.text_muted),
                                 );
@@ -842,6 +853,9 @@ fn draw_strategy_and_formations(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if mini_action_button(ui, palette, "导出").clicked() {
                         actions.push(UiAction::ExportFormations);
+                    }
+                    if mini_action_button(ui, palette, "导入阵型库").clicked() {
+                        actions.push(UiAction::Browse(crate::state::LocalFile::FormationLibrary));
                     }
                     if mini_action_button(
                         ui,

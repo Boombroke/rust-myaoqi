@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
+use super::profile::{bind_session, ProfileLease};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use aoqi_protocol::{
 use aoqi_telemetry::{unix_millis, LogLevel, Logger, TelemetryHistory};
 use aoqi_ui::fonts::install_cjk_fonts;
 use aoqi_ui::theme::{apply_theme, ThemePalette};
-use aoqi_ui::{AoqiUiApp, UiFrameOutput, UiViewData};
+use aoqi_ui::{AoqiUiApp, LoginPhase, StageLoad, UiFrameOutput, UiViewData};
 use ruffle_core::events::{ImeEvent, PlayerEvent};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use winit::application::ApplicationHandler;
@@ -39,6 +40,10 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId, WindowLevel};
 
 use super::capture::capture_composite_png;
+use super::external_page::ExternalPage;
+#[path = "window_scale.rs"]
+mod window_scale;
+use window_scale::WindowSizing;
 use super::input::{
     ruffle_cursor_to_egui, window_pos_to_stage, window_pos_to_stage_clamped,
     winit_input_to_ruffle_key_descriptor, winit_mouse_button_to_ruffle,
@@ -99,6 +104,7 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
         settings.active_account_id = acc_id;
     }
 
+    let (profile, paths) = ProfileLease::open(&paths, &mut settings, args.account.is_some())?;
     let cli_preset_override = args.preset.as_deref().and_then(parse_preset);
     if let Some(preset) = cli_preset_override {
         settings.apply_preset(preset);
@@ -222,11 +228,10 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
     // Open bounded per-account asset cache.
     let cache_budget = settings.cache_max_mb.saturating_mul(1024 * 1024);
     let cache = AssetCache::open(paths.account_cache_dir(&settings.active_account_id), cache_budget)
-        .or_else(|_| AssetCache::open(paths.cache_dir.clone(), cache_budget))
         .context("failed to open bounded AssetCache")?;
 
     // Load optional SHA-256 verified compatibility patch manifest.
-    let manifest_path = paths.data_dir.join("patches").join("manifest.json");
+    let manifest_path = paths.root.join("data/patches").join("manifest.json");
     let patch_manifest = PatchManifest::load_or_empty(&manifest_path).unwrap_or_else(|err| {
         logger.log_src(
             LogLevel::Warn,
@@ -247,19 +252,7 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
         bridge.sync_cookies(cookie_jar.all_cookies());
     }
 
-    // Create AutomationHub and wire PacketTap directly into observe_packet + UI channel.
-    let hub = AutomationHub::from_runtime_paths(&paths, logger.clone());
-    hub.apply_settings(&settings);
-
-    let packet_tap = PacketTap::new();
-    {
-        let hub_for_tap = hub.clone();
-        packet_tap.add_listener(move |pkt| {
-            let _ = hub_for_tap.observe_packet(pkt);
-        });
-    }
-    let (packet_tx, packet_rx) = mpsc::channel();
-    packet_tap.add_channel_listener(packet_tx);
+    let (hub, packet_tap, packet_rx) = bind_session(&paths, &settings, logger.clone());
 
     // Optional loopback IPC server when launched with --ipc-port / --ipc-token.
     let ipc_server = if args.ipc_port.is_some() || args.ipc_token.is_some() {
@@ -330,6 +323,7 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
     let has_cli_gpu_power_override = args.gpu_power.is_some();
 
     let bootstrap = ClientBootstrap {
+        profile,
         paths,
         settings,
         hardware,
@@ -372,6 +366,7 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
 }
 
 struct ClientBootstrap {
+    profile: ProfileLease,
     paths: RuntimePaths,
     settings: AppSettings,
     hardware: HardwareProfile,
@@ -533,6 +528,8 @@ pub struct ClientRuntime {
 
     // Core services
     pub engine_state: EngineState,
+    pub profile: ProfileLease,
+    pub feedback: super::feedback::Feedback,
     pub paths: RuntimePaths,
     pub settings: AppSettings,
     pub hardware: HardwareProfile,
@@ -550,7 +547,9 @@ pub struct ClientRuntime {
 
     // Auth, replays, formations, and UI overlays
     pub login_session: Option<EphemeralLoginSession>,
+    pub login_phase: LoginPhase,
     pub pending_login_url: Option<String>,
+    pub(super) external_page: Option<ExternalPage>,
     pub login_status_text: String,
     pub saved_replays: Vec<BattleSummary>,
     pub formations: Vec<FormationSpec>,
@@ -569,6 +568,8 @@ pub struct ClientRuntime {
     pub queue_notified_terminal: bool,
 
     // Cached settings mirror for direct egui slider/field edits
+    last_window_scales: (u32, u32),
+    pub pending_window_capture: Option<PathBuf>,
     last_cache_max_mb: u64,
     last_background_fps: u32,
     last_gc_interval_secs: u64,
@@ -613,6 +614,8 @@ pub struct ClientRuntime {
 
 impl ClientRuntime {
     fn init(event_loop: &ActiveEventLoop, mut boot: ClientBootstrap) -> anyhow::Result<Self> {
+        let scale = WindowSizing::Game.layout(boot.settings.game.window_scale, event_loop.primary_monitor());
+        let use_window_scale = boot.initial_size_override.is_none() && !boot.initial_fullscreen;
         let (init_w, init_h) = if let Some((w, h)) = boot.initial_size_override {
             (f64::from(w), f64::from(h))
         } else if boot.initial_fullscreen {
@@ -628,11 +631,8 @@ impl ClientRuntime {
         if let Some(icon) = load_embedded_window_icon() {
             win_attrs = win_attrs.with_window_icon(Some(icon));
         }
-        if boot.initial_size_override.is_none() && !boot.initial_fullscreen {
-            win_attrs = win_attrs.with_inner_size(LogicalSize::new(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-            ));
+        if use_window_scale {
+            win_attrs = win_attrs.with_inner_size(scale.size).with_min_inner_size(scale.minimum);
         }
 
         let window = Arc::new(
@@ -707,7 +707,7 @@ impl ClientRuntime {
                 boot.settings.performance.low_power_gpu = saved_low_power;
             }
             if boot.first_run && boot.smoke_cfg.is_none() {
-                let _ = boot.settings.save(&boot.paths.settings_file);
+                let _ = boot.profile.save(&boot.paths, &boot.settings);
             }
         } else if boot.settings.performance.fps_target == FrameRateTarget::Auto
             && boot.settings.performance.preset != PerformancePreset::HeadlessGrind
@@ -780,6 +780,9 @@ impl ClientRuntime {
         );
 
         let egui_ctx = egui::Context::default();
+        if use_window_scale {
+            egui_ctx.set_zoom_factor(scale.zoom);
+        }
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let font_db = load_chinese_font_database();
@@ -828,6 +831,7 @@ impl ClientRuntime {
         }
 
         let now = Instant::now();
+        let last_window_scales = (boot.settings.game.window_scale, boot.settings.game.function_window_scale);
         let last_cache_max_mb = boot.settings.cache_max_mb;
         let last_background_fps = boot.settings.performance.background_fps;
         let last_gc_interval_secs = boot.settings.performance.gc_interval_secs;
@@ -875,6 +879,8 @@ impl ClientRuntime {
 
             engine: None,
             engine_state: EngineState::Starting,
+            profile: boot.profile,
+            feedback: Default::default(),
             paths: boot.paths,
             settings: boot.settings,
             hardware: boot.hardware,
@@ -891,7 +897,9 @@ impl ClientRuntime {
             ipc_server: boot.ipc_server,
 
             login_session: None,
+            login_phase: LoginPhase::Idle,
             pending_login_url: None,
+            external_page: None,
             login_status_text: String::new(),
             saved_replays: Vec::new(),
             formations: Vec::new(),
@@ -908,6 +916,8 @@ impl ClientRuntime {
             queue_prev_headless: false,
             queue_notified_terminal: false,
 
+            last_window_scales,
+            pending_window_capture: None,
             last_cache_max_mb,
             last_background_fps,
             last_gc_interval_secs,
@@ -998,6 +1008,8 @@ impl ClientRuntime {
     }
 
     pub fn start_or_restart_engine(&mut self, is_restart: bool) {
+        self.sync_visual_rules();
+        self.reset_web_login();
         if is_restart {
             self.total_restarts = self.total_restarts.saturating_add(1);
             self.engine_state = EngineState::Restarting;
@@ -1098,6 +1110,34 @@ impl ClientRuntime {
         }
     }
 
+    pub fn reset_profile_view(&mut self) {
+        self.external_page = None;
+        self.feedback = Default::default();
+        self.saved_replays.clear();
+        self.refresh_saved_replays();
+        self.formations = self.hub.list_formations();
+        self.cached_world_snap = self.hub.world_snapshot();
+        self.cached_automation_snap = self.hub.status_snapshot();
+        self.cached_recent_ei.clear();
+        self.cached_recent_packets.clear();
+        self.cached_recent_logs.clear();
+        self.pending_window_capture = None;
+        self.pending_stage_mouse = None;
+        self.daily_wait_until = None;
+        self.daily_event_deadline = None;
+        self.queue_in_flight = None;
+        self.queue_next_step_at = None;
+        self.queue_auto_headless_applied = false;
+        self.queue_notified_terminal = false;
+        self.battle_mode_synced_live = false;
+        let fullscreen = self.ui_app.state.fullscreen_cinema;
+        self.ui_app = AoqiUiApp::new();
+        self.ui_app.state.detached_control_window = true;
+        self.ui_app.state.fullscreen_cinema = fullscreen;
+        self.ui_snapshots_dirty = true;
+        self.mark_tool_window_dirty();
+    }
+
     pub fn refresh_saved_replays(&mut self) {
         let Ok(entries) = self.hub.list_replays() else {
             return;
@@ -1123,6 +1163,14 @@ impl ClientRuntime {
         {
             acc.has_saved_session = has_session;
         }
+    }
+
+    pub fn sync_visual_rules(&self) {
+        let game = &self.settings.game;
+        self.cache.set_visual_rules(
+            game.model_rules.iter().filter(|_| game.model_battle).map(|r| (r.source_id,r.target_id)),
+            game.bag_transmog_rules.iter().filter(|_| game.model_bag).map(|r| (r.source_id,r.target_id)),
+        );
     }
 
     pub fn sync_cache_budget(&mut self) {
@@ -1242,13 +1290,11 @@ impl ClientRuntime {
     }
 
     fn create_tool_window(&self, event_loop: &ActiveEventLoop) -> anyhow::Result<ToolWindowRuntime> {
+        let scale = WindowSizing::Tools.layout(self.settings.game.function_window_scale, self.window.current_monitor());
         let mut attrs = WindowAttributes::default()
             .with_title("奥奇传说 · 辅助控制台")
-            .with_inner_size(LogicalSize::new(TOOL_WINDOW_WIDTH, TOOL_WINDOW_HEIGHT))
-            .with_min_inner_size(LogicalSize::new(
-                TOOL_WINDOW_MIN_WIDTH,
-                TOOL_WINDOW_MIN_HEIGHT,
-            ))
+            .with_inner_size(scale.size)
+            .with_min_inner_size(scale.minimum)
             .with_visible(false);
         if let Some(icon) = load_embedded_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
@@ -1304,6 +1350,7 @@ impl ClientRuntime {
         );
 
         let egui_ctx = egui::Context::default();
+        egui_ctx.set_zoom_factor(scale.zoom);
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let _ = install_cjk_fonts(&egui_ctx, &self.font_db);
         let _ = apply_theme(&egui_ctx, self.settings.display.theme);
@@ -1380,8 +1427,8 @@ impl ClientRuntime {
             let msize = mon.size();
             let m_right = mpos.x + msize.width as i32;
             let m_bottom = mpos.y + msize.height as i32;
-            let tw_w = tool_outer.width.max(400) as i32;
-            let tw_h = tool_outer.height.max(520) as i32;
+            let tw_w = tool_outer.width as i32;
+            let tw_h = tool_outer.height as i32;
 
             if x + tw_w > m_right {
                 // Try docking on the left edge of the game window if right edge lacks room;
@@ -1559,6 +1606,7 @@ impl ClientRuntime {
             (raw, sf, tw.egui_winit.egui_ctx().clone())
         };
 
+        let stage_load = self.stage_load();
         let pending_login = self.pending_login_url.as_deref();
         let login_status = self.login_status_text.as_str();
         let toast_msg = self.toast.as_ref().map(|(m, _)| m.as_str());
@@ -1576,7 +1624,10 @@ impl ClientRuntime {
                 recent_ei_calls: &self.cached_recent_ei,
                 recent_packets: &self.cached_recent_packets,
                 stage_texture: None,
+                stage_load,
+                login_phase: self.login_phase,
                 pending_login_url: pending_login,
+                external_page: self.external_page.as_ref().map(ExternalPage::prompt),
                 login_status_text: login_status,
                 saved_replays: &self.saved_replays,
                 formations: &self.formations,
@@ -1816,7 +1867,7 @@ impl ClientRuntime {
         }
     }
 
-    fn is_headless_paused(&self) -> bool {
+    pub(super) fn is_headless_paused(&self) -> bool {
         self.settings.performance.headless_grind_0fps
             || self
                 .engine
@@ -1831,6 +1882,10 @@ impl ClientRuntime {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match &event {
             WindowEvent::CloseRequested => {
+                if self.smoke_cfg.is_none() && self.settings.game.confirm_close
+                    && !aoqi_win32::dialogs::confirm(self.hwnd.unwrap_or(0), "退出奥奇传说", "退出游戏并停止当前任务？") {
+                    return;
+                }
                 self.shutdown_requested = true;
                 self.shutdown_cleanup();
                 event_loop.exit();
@@ -2658,7 +2713,7 @@ impl ClientRuntime {
                     LogLevel::Info,
                     "scene_snap",
                     format!(
-                        "SCENE_SNAP name={name} t={at_s:.1}s disp_fps={:.1} swf_fps={:.1} work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB gpu_tex={}({:.1}MB) cache={}/{} pkts={} tasks={} daily_pts={:?} sidebar_collapsed={}",
+                        "SCENE_SNAP name={name} t={at_s:.1}s disp_fps={:.1} swf_fps={:.1} engine_work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB gpu_tex={}({:.1}MB) cache={}/{} pkts={} tasks={} daily_pts={:?} sidebar_collapsed={}",
                         t.fps,
                         t.swf_fps,
                         t.frame_time_avg_ms,
@@ -2798,7 +2853,7 @@ impl ClientRuntime {
             LogLevel::Info,
             "smoke_summary",
             format!(
-                "SOAK_SUMMARY win={}x{} stage={}x{} internal={}x{} res={:?} eff_q={} target_fps={} gpu='{}' ({}, {}) disp_fps={:.1} swf_fps={:.1} work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB slope={:+.2}MB/min gpu_tex={} ({:.1}MB) pkts={} in_bytes={} out_bytes={} tasks={} daily_pts={:?} live_form='{}' rec_stage0='{}'",
+                "SOAK_SUMMARY win={}x{} stage={}x{} internal={}x{} res={:?} eff_q={} target_fps={} gpu='{}' ({}, {}) disp_fps={:.1} swf_fps={:.1} engine_work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB slope={} gpu_tex={} ({:.1}MB) pkts={} in_bytes={} out_bytes={} tasks={} daily_pts={:?} live_form='{}' rec_stage0='{}'",
                 self.size.width,
                 self.size.height,
                 t.stage_width,
@@ -2818,7 +2873,8 @@ impl ClientRuntime {
                 t.frame_time_p99_ms,
                 aoqi_protocol::format_mb(t.memory.private_bytes),
                 aoqi_protocol::format_mb(t.memory.working_set_bytes),
-                t.ram_slope_mb_per_min,
+                if t.ram_slope_samples < 10 { "insufficient".to_owned() }
+                else { format!("{:+.2}MB/min", t.ram_slope_mb_per_min) },
                 t.gpu_textures,
                 t.gpu_texture_bytes as f64 / (1024.0 * 1024.0),
                 tap.decoded_packets,
@@ -2889,6 +2945,16 @@ impl ClientRuntime {
         }
     }
 
+    pub(super) fn stage_load(&self) -> StageLoad {
+        match &self.engine {
+            Some(engine) if engine.last_download_error().is_some() => StageLoad::Failed,
+            Some(engine) if engine.root_movie_loaded() => StageLoad::Ready,
+            None if self.engine_state == EngineState::Failed => StageLoad::Failed,
+            None if self.engine_state == EngineState::Stopped => StageLoad::Stopped,
+            _ => StageLoad::Loading,
+        }
+    }
+
     fn run_ui_pass(&mut self, raw_input: egui::RawInput) -> (UiFrameOutput, egui::FullOutput) {
         self.refresh_ui_snapshots_if_needed();
 
@@ -2897,6 +2963,7 @@ impl ClientRuntime {
         } else {
             None
         };
+        let stage_load = self.stage_load();
         let pending_login = self.pending_login_url.as_deref();
         let login_status = self.login_status_text.as_str();
         let toast_msg = self.toast.as_ref().map(|(m, _)| m.as_str());
@@ -2916,7 +2983,10 @@ impl ClientRuntime {
                 recent_ei_calls: &self.cached_recent_ei,
                 recent_packets: &self.cached_recent_packets,
                 stage_texture: stage_tex,
+                stage_load,
+                login_phase: self.login_phase,
                 pending_login_url: pending_login,
+                external_page: self.external_page.as_ref().map(ExternalPage::prompt),
                 login_status_text: login_status,
                 saved_replays: &self.saved_replays,
                 formations: &self.formations,
@@ -2968,6 +3038,7 @@ impl ClientRuntime {
     }
 
     fn sync_direct_settings(&mut self) {
+        self.sync_window_scales();
         if self.settings.cache_max_mb != self.last_cache_max_mb {
             self.sync_cache_budget();
         }
@@ -2990,6 +3061,33 @@ impl ClientRuntime {
             self.last_strategy = self.settings.strategy.clone();
             self.hub.apply_settings(&self.settings);
         }
+    }
+
+    fn sync_window_scales(&mut self) {
+        let scales = (self.settings.game.window_scale, self.settings.game.function_window_scale);
+        if scales == self.last_window_scales || self.ui_app.state.fullscreen_cinema {
+            return;
+        }
+        // Wait for the slider release so the control does not move under the pointer.
+        if self.tool_window.as_ref().is_some_and(|tw| {
+            tw.egui_winit.egui_ctx().input(|input| input.pointer.any_down())
+        }) {
+            return;
+        }
+        if scales.0 != self.last_window_scales.0 {
+            WindowSizing::Game.apply(scales.0, &self.window, self.egui_winit.egui_ctx());
+            self.ui_dirty = true;
+        }
+        if let Some(tw) = self.tool_window.as_mut() {
+            if scales.1 != self.last_window_scales.1 {
+                WindowSizing::Tools.apply(scales.1, &tw.window, tw.egui_winit.egui_ctx());
+                tw.dirty = true;
+            }
+            if !tw.user_moved {
+                self.position_tool_window_beside_game();
+            }
+        }
+        self.last_window_scales = scales;
     }
 
     fn render_frame(&mut self, smoke_capture_path: Option<&Path>) {
@@ -3099,8 +3197,13 @@ impl ClientRuntime {
             }
         }
 
-        if let Some(out_path) = smoke_capture_path {
-            match capture_composite_png(
+        let user_capture = if smoke_capture_path.is_none() {
+            self.pending_window_capture.take()
+        } else {
+            None
+        };
+        if let Some(out_path) = smoke_capture_path.or(user_capture.as_deref()) {
+            let result = capture_composite_png(
                 &self.descriptors.device,
                 &self.descriptors.queue,
                 &mut self.egui_renderer,
@@ -3110,7 +3213,9 @@ impl ClientRuntime {
                 &clipped_primitives,
                 &screen_descriptor,
                 out_path,
-            ) {
+            );
+            match result {
+                captured if user_capture.is_some() => self.finish_user_screenshot(out_path, captured),
                 Ok((w, h, bytes)) => {
                     self.logger.log_src(
                         LogLevel::Info,
@@ -3130,7 +3235,8 @@ impl ClientRuntime {
                     self.smoke_error = Some(err);
                 }
             }
-        } else if let Some(surface_texture) = surface_texture {
+        }
+        if let Some(surface_texture) = surface_texture {
             let mut encoder = self.descriptors.device.create_command_encoder(
                 &wgpu::CommandEncoderDescriptor {
                     label: Some("aoqi egui encoder"),
@@ -3244,6 +3350,7 @@ impl ClientRuntime {
             frame_time_p95_ms: frame_p95,
             frame_time_p99_ms: frame_p99,
             ram_slope_mb_per_min,
+            ram_slope_samples: self.ram_slope_window.len() as u32,
             gpu_textures: diag.live_textures,
             gpu_texture_bytes: diag.live_texture_bytes,
             gc_heap_bytes: diag.gc_heap_bytes,
@@ -3483,7 +3590,7 @@ impl ClientRuntime {
         // 2. Save settings.toml cleanly (skip overwriting user config during automated smoke QA).
         if self.smoke_cfg.is_none() {
             self.settings.normalize();
-            if let Err(err) = self.settings.save(&self.paths.settings_file) {
+            if let Err(err) = self.profile.save(&self.paths, &self.settings) {
                 self.logger.log_src(
                     LogLevel::Warn,
                     "shutdown",

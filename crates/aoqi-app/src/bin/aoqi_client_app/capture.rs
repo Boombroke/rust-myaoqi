@@ -176,3 +176,64 @@ pub fn capture_composite_png(
 
     Ok((width, height, png_bytes.len()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_png_preserves_toolbar_and_stage_colors_across_padded_rows() {
+        let (gpu, _, _, _) = aoqi_engine::select_wgpu_descriptors(
+            aoqi_protocol::GraphicsBackendPref::Software,
+            true,
+            None,
+        )
+        .expect("wgpu capture adapter");
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
+        // 201 RGBA pixels is deliberately not a multiple of the copy-row alignment.
+        let size = egui::vec2(201.0, 126.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            let bounds = ui.max_rect();
+            ui.painter().rect_filled(bounds, 0, egui::Color32::BLUE);
+            let toolbar =
+                egui::Rect::from_min_size(bounds.min, egui::vec2(size.x, aoqi_ui::TOPBAR_HEIGHT));
+            ui.painter().rect_filled(toolbar, 0, egui::Color32::RED);
+        });
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in deltas {
+                renderer.update_texture(&gpu.device, &gpu.queue, id, &delta);
+            }
+        }
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [201, 126],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let path = std::env::temp_dir().join(format!("aoqi-composite-{}.png", std::process::id()));
+        let (w, h, bytes) = capture_composite_png(
+            &gpu.device,
+            &gpu.queue,
+            &mut renderer,
+            format,
+            201,
+            126,
+            &primitives,
+            &screen,
+            &path,
+        )
+        .expect("capture composed window");
+        let png = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!((w, h, bytes), (201, 126, png.len()));
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (201, 126));
+        assert_eq!(image.get_pixel(100, 16).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(198, 123).0, [0, 0, 255, 255]);
+    }
+}

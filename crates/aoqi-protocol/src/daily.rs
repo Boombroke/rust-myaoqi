@@ -227,7 +227,7 @@ pub struct DailyPresetConfig {
     pub ratio: [u32; 4],
     /// 源兽之门选择 (0=猪神/穷奇, 1=玉兔/毕方, 2=鲲/夫诸, 3=灵狐)
     pub beast_choice: u8,
-    /// 进服自动执行日常
+    /// 进服首次收到有效任务列表后执行已选的联盟签到，不执行消费项目。
     pub auto_run_on_login: bool,
     /// 预选方案备份（点击「设为预选」时保存，「预选」时恢复）
     pub saved_preset_items: Vec<DailyItemId>,
@@ -239,6 +239,31 @@ pub struct DailyPresetConfig {
     pub furnace_target: u8,
     /// 传说石熔炉炼化次数
     pub furnace_repeat: u32,
+}
+
+impl DailyPresetConfig {
+    /// Check imported values too. Widget ranges alone cannot protect a run
+    /// started from a migrated or hand-edited preset.
+    pub fn validate_run(&self) -> Result<(), &'static str> {
+        if self.items.is_empty() {
+            return Err("请至少勾选一项日常。");
+        }
+        if !(1..=99).contains(&self.count) || self.ride > 500 || self.arena > 99
+            || self.classic > 99 || self.legend > 99
+        {
+            return Err("日常次数超出范围，请检查参数。");
+        }
+        if self.ratio.iter().copied().map(u64::from).sum::<u64>() != 100 {
+            return Err("四色比例之和必须为 100%。");
+        }
+        if self.farm as usize >= FARM_TIER_LABELS.len()
+            || self.training as usize >= TRAINING_TYPE_LABELS.len()
+            || self.beast_choice as usize >= BEAST_DOOR_LABELS.len()
+        {
+            return Err("农场、训练营或源兽之门选项无效，请重新选择。");
+        }
+        Ok(())
+    }
 }
 
 impl Default for DailyPresetConfig {

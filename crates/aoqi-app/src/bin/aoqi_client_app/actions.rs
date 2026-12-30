@@ -5,13 +5,14 @@
 //! - Live `EphemeralLoginSession` polling & DPAPI encrypted cookie persistence
 //! - `AutomationHub` driver for DailyEngine, QueueScheduler, and QuickCommands
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use super::external_page::ExternalPage;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aoqi_auth::{account_session_path, CookieJarStore, EphemeralLoginSession, LoginState, DEFAULT_LOGIN_URL};
 use aoqi_automation::{
-    analyze_battle_json, build_auto_recovery_xt, build_restore_xt, DailyStepAction, ReplayStore,
+    analyze_battle_json, build_auto_recovery_xt, DailyStepAction, ReplayStore,
 };
 use aoqi_cache::AssetCache;
 use aoqi_compat::{HostAction, HostValue};
@@ -27,7 +28,7 @@ use aoqi_protocol::{
 };
 use aoqi_telemetry::{unix_millis, LogLevel};
 use aoqi_ui::theme::apply_theme;
-use aoqi_ui::UiAction;
+use aoqi_ui::{LoginPhase, UiAction};
 use serde_json::json;
 
 use super::app::ClientRuntime;
@@ -38,12 +39,16 @@ impl ClientRuntime {
     /// Process all UI actions emitted during the last `draw_aoqi_ui` frame.
     pub fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
         for action in actions {
+            // Discard the rest of an old frame after a profile boundary.
+            let boundary = matches!(action, UiAction::SwitchAccount(_) | UiAction::RemoveAccount(_));
             self.handle_single_ui_action(action);
+            if boundary { break; }
         }
     }
 
     fn handle_single_ui_action(&mut self, action: UiAction) {
         match action {
+            UiAction::Browse(kind) => self.pick_file(kind),
             // --- Engine & Performance ---
             UiAction::ApplyPreset(preset) => {
                 self.settings.apply_preset(preset);
@@ -173,6 +178,7 @@ impl ClientRuntime {
             }
             UiAction::SetSlimEffects(enabled) => {
                 self.settings.performance.slim_effects = enabled;
+                self.settings.game.full_battle_effects = !enabled;
                 self.bridge.set_cookie(
                     "aoqi_slim_effects",
                     if enabled { "1" } else { "0" },
@@ -334,7 +340,7 @@ impl ClientRuntime {
                 }
             }
             UiAction::CaptureScreenshot => {
-                self.capture_user_screenshot(None);
+                self.capture_user_screenshot(None, self.settings.display.hide_launcher_windows_on_capture);
             }
             UiAction::ReloadMovie => {
                 self.reload_movie(None);
@@ -351,9 +357,10 @@ impl ClientRuntime {
                 }
             }
             UiAction::SaveSettings => {
+                self.sync_visual_rules();
                 self.settings.normalize();
                 self.hub.apply_settings(&self.settings);
-                match self.settings.save(&self.paths.settings_file) {
+                match self.profile.save(&self.paths, &self.settings) {
                     Ok(()) => {
                         self.logger
                             .log_src(LogLevel::Info, "config", "用户配置已保存至 settings.toml");
@@ -377,6 +384,14 @@ impl ClientRuntime {
             }
             UiAction::CancelWebLogin => {
                 self.cancel_web_login();
+            }
+            UiAction::RespondToExternalPage { id, accept } => {
+                if let Err(err) = ExternalPage::respond(&mut self.external_page, id, accept, |url| {
+                    aoqi_win32::shell_open(Path::new(url))
+                }) {
+                    self.show_toast(format!("无法打开默认浏览器：{err}"));
+                }
+                self.ui_dirty = true;
             }
             UiAction::ClearSavedSession => {
                 self.clear_saved_session();
@@ -405,23 +420,18 @@ impl ClientRuntime {
 
             // --- Resources, Cultivation & Exchange Center (资源) ---
             UiAction::RefreshResources => {
-                if let Some(engine) = self.engine.as_ref() {
-                    let _ = engine.send_xt("MaterialExtension", "3_0", &json!({}));
-                    let _ = engine.send_xt("UserExtension", "2_1_10", &json!({}));
-                    self.show_toast("已向服务器请求最新资源与背包快照".to_owned());
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action("材料", "MaterialExtension", "3_0", json!({}));
+                self.submit_action("背包", "UserExtension", "2_1_10", json!({}));
             }
             UiAction::ExportResourceLogsCsv => {
                 let csv = self.hub.export_material_changes_csv();
-                let dir = self.paths.logs_dir.join("material-changes");
+                let dir = self.paths.logs_dir.join(&self.settings.active_account_id).join("material-changes");
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("material_changes_{}.csv", unix_millis()));
                 match std::fs::write(&out, csv) {
                     Ok(()) => self.show_toast(format!(
-                        "资源变动日志已导出：logs/material-changes/{}",
-                        out.file_name().and_then(|s| s.to_str()).unwrap_or("log.csv")
+                        "资源变动日志已导出：{}",
+                        out.display()
                     )),
                     Err(err) => self.show_toast(format!("导出 CSV 失败：{err}")),
                 }
@@ -431,151 +441,83 @@ impl ClientRuntime {
                 self.ui_snapshots_dirty = true;
                 self.show_toast("已清除当前会话资源变动日志".to_owned());
             }
-            UiAction::StartCultivationCheck {
-                scope,
-                shenyun_only,
-                accept_zhansheng,
-            } => {
-                if let Some(engine) = self.engine.as_ref() {
-                    let _ = engine.send_xt(
-                        "UserExtension",
-                        "2_1_10",
-                        &json!({
-                            "scope": scope,
-                            "shenyun_only": shenyun_only,
-                            "accept_zhansheng": accept_zhansheng,
-                        }),
-                    );
-                }
-                let mut entries = Vec::new();
-                if let Some(live) = self.hub.live_formation() {
-                    for s in &live.slots {
-                        let (tier_label, gap_text) = if s.power >= 55_000 {
-                            ("终极完美战力".to_owned(), "已达终极完美".to_owned())
-                        } else if s.power >= 45_000 {
-                            (
-                                "超完美战斗力".to_owned(),
-                                format!("距离终极完美缺口 {}", 55_000u32.saturating_sub(s.power)),
-                            )
-                        } else if s.power >= 35_000 {
-                            (
-                                "完美战力".to_owned(),
-                                format!("距离超完美缺口 {}", 45_000u32.saturating_sub(s.power)),
-                            )
-                        } else {
-                            (
-                                "未满战".to_owned(),
-                                format!("距离完美战力缺口 {}", 35_000u32.saturating_sub(s.power)),
-                            )
-                        };
-                        entries.push(CultivationCheckEntry {
-                            pet_id: s.pet_id,
-                            pet_name: s.pet_name.clone(),
-                            tier_label,
-                            power: s.power,
-                            gap_text,
-                        });
-                    }
-                }
-                if entries.is_empty() {
-                    self.show_toast("已发起背包/仓库养成检查，请进入游戏后查看结果".to_owned());
+            UiAction::StartCultivationCheck(target) => {
+                let entries = self.hub.live_formation().map(|spec| {
+                    spec.slots.iter().map(|slot| CultivationCheckEntry::compare(slot, target))
+                        .collect::<Vec<_>>()
+                }).unwrap_or_default();
+                let count = entries.len();
+                let known = entries.iter().filter(|item| item.power > 0).count();
+                self.hub.set_cultivation_results(entries);
+                self.ui_snapshots_dirty = true;
+                if count == 0 {
+                    self.show_toast("尚未读取阵容，请先在游戏里打开布阵界面".into());
                 } else {
-                    let n = entries.len();
-                    self.hub.set_cultivation_results(entries);
-                    self.ui_snapshots_dirty = true;
-                    self.show_toast(format!("已完成 {n} 只当前阵容精灵的养成战力检查"));
+                    self.show_toast(format!("已读取 {count} 只精灵，其中 {known} 只有独立战力数据"));
                 }
             }
             UiAction::RefreshShop(shop) => {
-                let (ext, query_cmd, _) = shop.xt_extension_and_query();
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(ext, query_cmd, &json!({})) {
-                        Ok(()) => self.show_toast(format!("已刷新{}商店数据 ({ext}/{query_cmd})", shop.label_zh())),
-                        Err(err) => self.show_toast(format!("刷新商店失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("进入游戏后即可读取商店数据。".to_owned());
-                }
+                let (ext, cmd, _) = shop.xt_extension_and_query();
+                self.submit_action(shop.label_zh(), ext, cmd, json!({}));
             }
-            UiAction::ExchangeShopItem {
-                shop,
-                item_id,
-                item_name,
-                count,
-            } => {
-                let (ext, _, buy_cmd) = shop.xt_extension_and_query();
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(
-                        ext,
-                        buy_cmd,
-                        &json!({ "id": item_id, "count": count.max(1) }),
-                    ) {
-                        Ok(()) => self.show_toast(format!(
-                            "已提交{}兑换：{} ×{}",
-                            shop.label_zh(),
-                            item_name,
-                            count.max(1)
-                        )),
-                        Err(err) => self.show_toast(format!("兑换提交失败：{err}")),
+            UiAction::ExchangeShopItem {shop, item_id, item_name, count} => {
+                let Some(item) = aoqi_protocol::SHOP_CATALOG_ITEMS.iter()
+                    .find(|i| i.shop == shop && i.id == item_id && i.name == item_name && count > 0 && count <= i.limit) else {
+                    self.show_toast("商品或数量无效，请重新选择".into());
+                    return;
+                };
+                let verified = || self.hub.world_snapshot().shop_offers.iter()
+                    .any(|offer| offer.matches(item,count,unix_millis()));
+                if !verified() {
+                    self.show_toast("商品、币种、价格或余量未经近期回包确认，请刷新商店".into());
+                    return;
+                }
+                let (ext, _, cmd) = shop.xt_extension_and_query();
+                let price = u64::from(item.price) * u64::from(count);
+                if self.confirm_cost(&format!("兑换 {item_name} ×{count}，按最近报价消耗 {price} {}。是否继续？",shop.currency_label_zh())) {
+                    if !self.hub.take_shop_offer(item, count, unix_millis()) {
+                        self.show_toast("报价已失效，请重新刷新商店".into());
+                        return;
                     }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    self.submit_action(&format!("兑换 {item_name} ×{count}"),ext,cmd,json!({"id":item_id,"count":count}));
                 }
             }
 
-            // --- Daily, Treasure Vault & Furnace (日常) ---
             UiAction::SaveDailyPreset => {
-                self.settings.daily_preset.saved_preset_items =
-                    self.settings.daily_preset.items.clone();
-                let _ = self.settings.save(&self.paths.settings_file);
-                self.show_toast("[活跃日常] 已经为您保存当前选项为默认预选状态~".to_owned());
+                let old = std::mem::replace(
+                    &mut self.settings.daily_preset.saved_preset_items,
+                    self.settings.daily_preset.items.clone(),
+                );
+                match self.profile.save(&self.paths, &self.settings) {
+                    Ok(_) => self.show_toast("当前选择已保存为日常预选。".into()),
+                    Err(err) => {
+                        self.settings.daily_preset.saved_preset_items = old;
+                        self.show_toast(format!("保存日常预选失败：{err}"));
+                    }
+                }
             }
             UiAction::ApplySavedDailyPreset => {
-                if self.settings.daily_preset.saved_preset_items.is_empty() {
-                    self.settings.daily_preset.items =
-                        aoqi_protocol::DailyItemId::DEFAULT_CORE_12.to_vec();
-                } else {
-                    self.settings.daily_preset.items =
-                        self.settings.daily_preset.saved_preset_items.clone();
-                }
+                self.settings.daily_preset.items = self.settings.daily_preset.saved_preset_items.clone();
                 self.show_toast(format!(
                     "已载入默认预选（共 {} 项）",
                     self.settings.daily_preset.items.len()
                 ));
             }
             UiAction::OpenTreasureVault(mode_idx) => {
-                let mode_name = TREASURE_VAULT_MODES
-                    .get(mode_idx as usize)
-                    .copied()
-                    .unwrap_or("经典");
-                if let Some(engine) = self.engine.as_ref() {
-                    let _ = engine.send_xt(
-                        "TimelinessActExtension",
-                        "trove_open",
-                        &json!({ "mode": mode_idx }),
-                    );
-                    self.show_toast(format!("已打开超能宝库（{mode_name}）"));
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                let Some(mode_name) = TREASURE_VAULT_MODES.get(mode_idx as usize) else {
+                    self.show_toast("宝库模式无效，请重新选择。".into());
+                    return;
+                };
+                self.submit_action(&format!("打开宝库（{mode_name}）"),
+                    "TimelinessActExtension", "trove_open", json!({ "mode": mode_idx }));
             }
             UiAction::ChallengeTreasureVault(mode_idx) => {
-                let mode_name = TREASURE_VAULT_MODES
-                    .get(mode_idx as usize)
-                    .copied()
-                    .unwrap_or("经典");
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(
-                        "ChallengeExtensionV2",
-                        "trove_challenge",
-                        &json!({ "mode": mode_idx }),
-                    ) {
-                        Ok(()) => self.show_toast(format!("已提交超能宝库挑战（{mode_name}）")),
-                        Err(err) => self.show_toast(format!("超能宝库挑战失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                let Some(mode_name) = TREASURE_VAULT_MODES.get(mode_idx as usize) else {
+                    self.show_toast("宝库模式无效，请重新选择。".into());
+                    return;
+                };
+                self.submit_action(&format!("挑战宝库（{mode_name}）"),
+                    "ChallengeExtensionV2", "trove_challenge", json!({ "mode": mode_idx }));
             }
             UiAction::RunLegendFurnace {
                 sources,
@@ -588,33 +530,25 @@ impl ClientRuntime {
                         .get(target as usize)
                         .copied()
                         .unwrap_or("传说石");
-                    if let Some(engine) = self.engine.as_ref() {
-                        match engine.send_xt(
-                            "FurnaceExtension",
-                            "furnace_refine",
-                            &json!({
-                                "sources": sources,
-                                "target": target,
-                                "repeat": repeat.max(1),
-                            }),
-                        ) {
-                            Ok(()) => self.show_toast(format!(
-                                "已提交传说石炼化：目标「{tgt_name}」×{}",
-                                repeat.max(1)
-                            )),
-                            Err(err) => self.show_toast(format!("炼化请求失败：{err}")),
-                        }
-                    } else {
-                        self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    if !(1..=99).contains(&repeat) {
+                        self.show_toast("炼化次数应为 1 到 99 次。".into());
+                        return;
                     }
+                    self.submit_action(&format!("炼化「{tgt_name}」×{repeat}"),
+                        "FurnaceExtension", "furnace_refine", json!({
+                            "sources": sources, "target": target, "repeat": repeat,
+                        }));
                 }
             },
 
             // --- Daily & Queue & Commands ---
             UiAction::StartDaily => {
+                if let Err(msg) = self.hub.start_live_daily(self.settings.daily_preset.clone()) {
+                    self.show_toast(msg.to_owned());
+                    return;
+                }
                 self.daily_wait_until = None;
                 self.daily_event_deadline = None;
-                self.hub.start_daily(self.settings.daily_preset.clone());
                 self.show_toast(format!(
                     "已启动一键日常（{} 项）",
                     self.settings.daily_preset.items.len()
@@ -634,28 +568,62 @@ impl ClientRuntime {
                 self.hub.cancel_daily();
                 self.show_toast("一键日常已取消".to_owned());
             }
-            UiAction::StartQueue => {
+            UiAction::StartQueue | UiAction::StartSingleQueue(_) | UiAction::ResumeQueue
+            | UiAction::TriggerSuicideGrind if {
+                let status = self.hub.status_snapshot();
+                status.daily.active || status.story.active || self.ui_app.state.record_mode != PacketRecordMode::Idle
+            } => {
+                self.show_toast("请先停止录制、日常或剧情任务，再启动刷关".to_owned());
+            }
+            UiAction::StartQueue | UiAction::StartSingleQueue(_) => {
+                let cfg = if let UiAction::StartSingleQueue(idx) = action {
+                    let Some(single) = self.settings.queue.single_stage(idx) else {
+                        self.show_toast("所选关卡已被移除，请重新选择".to_owned());
+                        return;
+                    };
+                    single
+                } else {
+                    self.settings.queue.clone()
+                };
+                if !self.engine.as_ref().is_some_and(|e| e.has_active_socket())
+                    || !self.hub.world_snapshot().player.logged_in {
+                    self.show_toast("请先登录并进入游戏，再开始刷关".to_owned());
+                    return;
+                }
+                if self.queue_in_flight.is_some() || self.hub.queue_snapshot().state == QueueRunState::Running {
+                    self.show_toast("队列运行中，请先停止当前任务".to_owned());
+                    return;
+                }
+                if !cfg.stages.iter().any(|stage| stage.enabled) {
+                    self.show_toast("请先添加并启用一个阶段".to_owned());
+                    return;
+                }
+                if let Some(stage) = cfg.stages.iter().find(|s| s.enabled && s.recorded_summary().is_none()
+                    && (s.target_code.trim().is_empty() || s.target_code == "ArenaExtension/16_24_A")) {
+                    self.show_toast(format!("「{}」没有可用的挑战目标，请先录制", stage.name));
+                    return;
+                }
                 self.queue_in_flight = None;
                 self.queue_next_step_at = None;
                 self.queue_notified_terminal = false;
-                self.hub.start_queue(self.settings.queue.clone());
+                self.hub.start_queue(cfg);
                 self.sync_queue_headless();
-                self.show_toast(format!(
-                    "已启动刷关队列（{} 阶段）",
-                    self.settings.queue.stages.len()
-                ));
+                self.show_toast(self.hub.queue_snapshot().last_message);
             }
             UiAction::PauseQueue => {
                 self.hub.pause_queue();
-                self.queue_in_flight = None;
                 self.sync_queue_headless();
-                self.show_toast("刷关队列已暂停".to_owned());
+                self.show_toast(self.hub.queue_snapshot().last_message);
             }
             UiAction::ResumeQueue => {
+                if !self.engine.as_ref().is_some_and(|e| e.has_active_socket()) {
+                    self.show_toast("请重新连接后再继续".to_owned());
+                    return;
+                }
                 self.queue_notified_terminal = false;
                 self.hub.resume_queue();
                 self.sync_queue_headless();
-                self.show_toast("刷关队列已恢复".to_owned());
+                self.show_toast(self.hub.queue_snapshot().last_message);
             }
             UiAction::CancelQueue => {
                 self.queue_in_flight = None;
@@ -673,6 +641,17 @@ impl ClientRuntime {
                 self.show_toast("刷关进度已重置回第 1 阶段".to_owned());
             }
             UiAction::ToggleRecordPacket(mode) => {
+                if mode != PacketRecordMode::Idle && (self.settings.queue.stages.is_empty()
+                    || self.queue_in_flight.is_some()
+                    || self.hub.queue_snapshot().state == QueueRunState::Running
+                    || !self.engine.as_ref().is_some_and(|e| e.has_active_socket())) {
+                    self.ui_app.state.record_mode = PacketRecordMode::Idle;
+                    if let Some(engine) = self.engine.as_ref() {
+                        engine.set_record_outbound_xt(false);
+                    }
+                    self.show_toast("录制前请先进入游戏、停止队列，并确认已添加关卡".to_owned());
+                    return;
+                }
                 self.ui_app.state.record_mode = mode;
                 if let Some(engine) = self.engine.as_ref() {
                     engine.set_record_outbound_xt(mode != PacketRecordMode::Idle);
@@ -693,12 +672,7 @@ impl ClientRuntime {
                 if let Some(stage) = self.settings.queue.stages.get(idx).cloned() {
                     if let (Some(ext), Some(cmd)) = (stage.reset_ext, stage.reset_cmd) {
                         let params = stage.reset_params.unwrap_or_else(|| json!({}));
-                        if let Some(engine) = self.engine.as_ref() {
-                            match engine.send_xt(&ext, &cmd, &params) {
-                                Ok(()) => self.show_toast(format!("已发送重置命令 ({ext}/{cmd})")),
-                                Err(err) => self.show_toast(format!("发送重置失败：{err}")),
-                            }
-                        }
+                        self.submit_action("重置当前关卡", &ext, &cmd, params);
                     } else {
                         self.show_toast("当前阶段尚未录制重置命令，请先点击「录制重置」".to_owned());
                     }
@@ -708,53 +682,29 @@ impl ClientRuntime {
             }
             UiAction::HealAtHospital => {
                 let (ext, cmd, params) = build_auto_recovery_xt();
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(&ext, &cmd, &params) {
-                        Ok(()) => self.show_toast("已发送精灵医院回血指令".to_owned()),
-                        Err(err) => self.show_toast(format!("医院回血失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action("精灵医院回血", &ext, &cmd, params);
             }
             UiAction::ResetSpecialStage(grp) => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(
-                        "ChallengeExtensionV2",
-                        "reset_special_group",
-                        &json!({ "group": grp }),
-                    ) {
-                        Ok(()) => self.show_toast(format!("已提交重置第 {grp} 组小关请求")),
-                        Err(err) => self.show_toast(format!("重置特殊关卡失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action(&format!("重置第 {grp} 组小关"), "ChallengeExtensionV2",
+                    "reset_special_group", json!({ "group": grp }));
             }
             UiAction::ReturnLastChallenge => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("ChallengeExtensionV2", "return_last_challenge", &json!({})) {
-                        Ok(()) => self.show_toast("已请求回到上次挑战界面".to_owned()),
-                        Err(err) => self.show_toast(format!("回到上次挑战界面失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action("回到上次挑战", "ChallengeExtensionV2", "return_last_challenge", json!({}));
             }
             UiAction::OpenMiracleShuraChallenge => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("ChallengeExtensionV2", "1024_1", &json!({ "open": true })) {
-                        Ok(()) => self.show_toast("已打开 [神运]奇迹修尔 挑战界面".to_owned()),
-                        Err(err) => self.show_toast(format!("打开奇迹修挑战失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action("奇迹修尔挑战", "ChallengeExtensionV2", "1024_1", json!({ "open": true }));
             }
             UiAction::TriggerSuicideGrind => {
-                // Exact MyPura 2.0.1 safety guard
-                if self.settings.game.auto_recovery {
-                    self.show_toast("请先在战斗设置里关闭「自动回血」，再使用一键送死！".to_owned());
+                let pet = self.settings.queue.suicide_pet_id;
+                if self.queue_in_flight.is_some() || self.hub.queue_snapshot().state == QueueRunState::Running {
+                    self.show_toast("请先停止正在执行的队列".to_owned());
+                } else if !self.engine.as_ref().is_some_and(|e| e.has_active_socket()) {
+                    self.show_toast("请先登录并进入游戏".to_owned());
+                } else if self.settings.game.auto_recovery || self.settings.queue.hospital_heal {
+                    self.show_toast("请先关闭战斗设置的「自动回血」与队列的「医院回血」".to_owned());
+                } else if pet != 0 && !self.hub.live_formation().is_some_and(|f|
+                    f.slots.len() == 1 && f.slots[0].pet_id == pet) {
+                    self.show_toast(format!("请手动仅上阵精灵 {pet}，并重新获取阵型后再试"));
                 } else {
                     let mut suicide_cfg = self.settings.queue.clone();
                     let mut st = QueueStage::new(
@@ -766,19 +716,25 @@ impl ClientRuntime {
                     st.cooldown_ms = self.settings.queue.suicide_interval_ms.max(200);
                     suicide_cfg.stages = vec![st];
                     self.queue_in_flight = None;
-                    self.queue_next_step_at = None;
+                    self.queue_next_step_at = Some(Instant::now() +
+                        Duration::from_millis(suicide_cfg.suicide_interval_ms.clamp(200, 10_000)));
                     self.queue_notified_terminal = false;
                     self.hub.start_queue(suicide_cfg);
-                    self.show_toast("已启动一键送死".to_owned());
+                    self.show_toast("单次挑战已排队，开始前可停止队列".to_owned());
                 }
+            }
+            UiAction::RecoverQueueCheckpoint if self.queue_in_flight.is_some()
+                || self.hub.queue_snapshot().state == QueueRunState::Running => {
+                self.show_toast("请先停止当前任务，再尝试读取断点".to_owned());
             }
             UiAction::RecoverQueueCheckpoint => match self.hub.recover_queue_checkpoint(None) {
                 Ok(true) => {
+                    self.hub.pause_queue();
                     self.queue_in_flight = None;
                     self.queue_next_step_at = None;
                     self.queue_notified_terminal = false;
                     self.sync_queue_headless();
-                    self.show_toast("已从检查点恢复刷关队列".to_owned());
+                    self.show_toast("已读取刷关断点，请核对进度后点击继续运行".to_owned());
                 }
                 Ok(false) => {
                     self.show_toast("未发现未完成的刷关检查点".to_owned());
@@ -853,98 +809,54 @@ impl ClientRuntime {
 
             // --- Activity (活动) ---
             UiAction::OpenActivityEntry { id, name, ext, cmd } => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(&ext, &cmd, &json!({ "activity_id": id })) {
-                        Ok(()) => self.show_toast(format!("已打开活动：{name}")),
-                        Err(err) => self.show_toast(format!("打开活动失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.submit_action(&name, &ext, &cmd, json!({ "activity_id": id }));
             }
-            UiAction::EnqueueActivityStage { name, ext, cmd } => {
-                let target = format!("{ext}/{cmd}");
-                let mut stage = QueueStage::new(name.clone(), GrindAction::Run, target);
-                stage.recorded_ext = Some(ext);
-                stage.recorded_cmd = Some(cmd);
+            UiAction::EnqueueActivityStage { id, name, ext, cmd } => {
+                let params=json!({"activity_id":id});
+                if self.settings.queue.stages.iter().any(|stage| stage.recorded_ext.as_ref()==Some(&ext)
+                    && stage.recorded_cmd.as_ref()==Some(&cmd) && stage.recorded_params.as_ref()==Some(&params)) {
+                    self.show_toast("该活动已在队列中".into());
+                    return;
+                }
+                let mut stage=QueueStage::new(name.clone(),GrindAction::Run,format!("{ext}/{cmd}"));
+                stage.recorded_ext=Some(ext);
+                stage.recorded_cmd=Some(cmd);
+                stage.recorded_params=Some(params);
+                stage.enabled=false;
                 self.settings.queue.stages.push(stage);
-                self.show_toast(format!(
-                    "已将「{name}」加入刷关队列，可在「刷关 -> 刷关队列」开始。"
-                ));
+                self.show_toast(format!("已加入「{name}」，请在刷关队列核对后启用"));
             }
-            UiAction::RunGoldenEgg => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("TimelinessActExtension", "golden_egg_free", &json!({ "free_only": true })) {
-                        Ok(()) => self.show_toast("已提交今日免费砸金蛋（不购买次数、不付费复活）".to_owned()),
-                        Err(err) => self.show_toast(format!("砸金蛋提交失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
-            }
+            UiAction::RunGoldenEgg => self.submit_action("免费砸金蛋","TimelinessActExtension","golden_egg_free",json!({"free_only":true})),
             UiAction::ClaimGuestGiftBag(url) => match validate_gift_share_url(&url) {
                 Err(msg) => self.show_toast(msg.to_owned()),
-                Ok(clean_url) => {
-                    if let Some(engine) = self.engine.as_ref() {
-                        match engine.send_xt(
-                            "TimelinessActExtension",
-                            "guest_gift_claim",
-                            &json!({ "share_url": clean_url }),
-                        ) {
-                            Ok(()) => self.show_toast("已核验分享链接并请求领取可用福袋".to_owned()),
-                            Err(err) => self.show_toast(format!("领取福袋失败：{err}")),
-                        }
-                    } else {
-                        self.show_toast("请先进入游戏并完成登录。".to_owned());
-                    }
-                }
+                Ok(url) => self.submit_action("访客福袋","TimelinessActExtension","guest_gift_claim",json!({"share_url":url})),
             },
-            UiAction::ToggleRankedScript(start) => {
-                if start {
-                    let world = self.hub.world_snapshot();
-                    match check_ranked_fairplay_guard(
-                        world.arena_rank_label.as_deref(),
-                        world.arena_weekly_active,
-                    ) {
-                        Err(msg) => {
-                            self.ui_app.state.ranked_script_active = false;
-                            self.show_toast(msg.to_owned());
-                        }
-                        Ok(()) => {
-                            if let Some(engine) = self.engine.as_ref() {
-                                let _ = engine.send_xt("RankArenaExtension", "rank_match_start", &json!({}));
-                            }
-                            self.show_toast("已启动排位脚本（传说段位或周活跃满时将自动保护停止）".to_owned());
-                        }
-                    }
-                } else {
-                    self.show_toast("已停止排位脚本".to_owned());
+            UiAction::RequestRankedMatch => {
+                let world=self.hub.world_snapshot();
+                if world.arena_rank_label.is_none() || world.arena_weekly_active.is_none() {
+                    self.show_toast("未同步段位与周活跃，已阻止提交".into());
+                    return;
+                }
+                match check_ranked_fairplay_guard(world.arena_rank_label.as_deref(),world.arena_weekly_active) {
+                    Err(msg)=>self.show_toast(msg.to_owned()),
+                    Ok(())=>self.submit_action("单次排位匹配","RankArenaExtension","rank_match_start",json!({})),
                 }
             }
-            UiAction::ToggleStarHunt {
-                start,
-                gold_limit,
-                stop_id,
-            } => {
-                if start {
-                    if let Some(engine) = self.engine.as_ref() {
-                        let _ = engine.send_xt(
-                            "StarGodExtension",
-                            "star_hunt_start",
-                            &json!({ "gold_limit": gold_limit, "stop_id": stop_id }),
-                        );
-                    }
-                    self.show_toast(format!("已启动星神猎取（金币限制 {gold_limit}）"));
-                } else {
-                    self.show_toast("已停止星神猎取".to_owned());
+            UiAction::RequestStarHunt {gold_limit,stop_id} => {
+                if gold_limit == 0 || stop_id == 0 {
+                    self.show_toast("请同时填写金币上限和目标编号".into());
+                } else if self.confirm_cost(&format!("提交一次猎星请求，金币参数 {gold_limit}，目标编号 {stop_id}。服务端限制尚未确认，是否继续？")) {
+                    self.submit_action("猎星请求","StarGodExtension","star_hunt_start",json!({"gold_limit":gold_limit,"stop_id":stop_id}));
                 }
             }
             UiAction::ToggleRedPacketListen(start) => {
-                self.show_toast(if start {
-                    "已开始监听聊天红包".to_owned()
-                } else {
-                    "已结束监听聊天红包".to_owned()
-                });
+                let enabled = start && self.engine.as_ref().is_some_and(|e| e.has_active_socket());
+                self.ui_app.state.red_packet_listening = enabled;
+                self.show_toast(match (start, enabled) {
+                    (true, false) => "进入服务器后才能开启提醒",
+                    (_, true) => "已开启聊天关键词提醒，不会自动领取",
+                    _ => "已关闭聊天提醒",
+                }.into());
             }
 
             // --- Lineup, Formation Codes & Bag Codes (阵容) ---
@@ -962,22 +874,17 @@ impl ClientRuntime {
                 self.copy_text_to_clipboard(code);
                 self.show_toast("阵型码已为您复制到剪切板咯，快去分享吧~".to_owned());
             }
-            UiAction::ApplyFormationChain(name) => {
-                if let Some((ext, cmd, mut params)) = self.hub.resolve_formation_apply_xt(&name) {
-                    if let Some(obj) = params.as_object_mut() {
-                        obj.insert("chain_mode".to_owned(), json!(true));
-                    }
-                    if let Some(engine) = self.engine.as_ref() {
-                        match engine.send_xt(&ext, &cmd, &params) {
-                            Ok(()) => self.show_toast(format!("已应用到连战「{name}」（保护另一阵精灵）")),
-                            Err(err) => self.show_toast(format!("连战布阵失败：{err}")),
-                        }
-                    } else {
-                        self.show_toast("游戏引擎尚未启动".to_owned());
-                    }
-                } else {
-                    self.show_toast(format!("未找到阵型「{name}」"));
+            UiAction::ApplyPreview { spec, chain } => {
+                if let Err(error) = aoqi_protocol::validate_lineup(&spec.slots) {
+                    self.show_toast(error);
+                    return;
                 }
+                let (ext, cmd, mut params) = aoqi_automation::build_formation_apply_xt(&spec);
+                if chain {
+                    params["chain_mode"] = json!(true);
+                }
+                let label = if chain { "连战布阵" } else { "布阵" };
+                self.submit_action(&format!("{label}「{}」", spec.name), &ext, &cmd, params);
             }
             UiAction::SaveBagCode(name) => {
                 let clean_name = name.trim();
@@ -989,6 +896,10 @@ impl ClientRuntime {
                         .live_formation()
                         .map(|f| f.slots.iter().map(|s| s.pet_id).collect())
                         .unwrap_or_default();
+                    if pet_ids.is_empty() || pet_ids.contains(&0) || clean_name.contains('|') {
+                        self.show_toast("需要有效的当前阵容，名称不能包含分隔符 |".into());
+                        return;
+                    }
                     let code = format!(
                         "AOQI-BAG|{}|{}",
                         clean_name,
@@ -1015,40 +926,20 @@ impl ClientRuntime {
                     } else {
                         self.settings.game.bag_presets.push(entry);
                     }
-                    self.show_toast(format!("已为您保存背包码「{clean_name}」到本地咯~"));
+                    match self.profile.save(&self.paths, &self.settings) {
+                        Ok(()) => self.show_toast(format!("背包码「{clean_name}」已保存")),
+                        Err(err) => self.show_toast(format!("写入失败，背包码仅保留在内存中：{err}")),
+                    }
                 }
             }
             UiAction::ApplyBagCode(name) => {
-                if let Some(bp) = self
-                    .settings
-                    .game
-                    .bag_presets
-                    .iter()
-                    .find(|b| b.name == name)
-                    .cloned()
-                {
-                    if let Some(engine) = self.engine.as_ref() {
-                        match engine.send_xt(
-                            "UserExtension",
-                            "2_1_11",
-                            &json!({ "pet_ids": bp.pet_ids }),
-                        ) {
-                            Ok(()) => self.show_toast(format!("已应用背包码「{}」", bp.name)),
-                            Err(err) => self.show_toast(format!("应用背包码失败：{err}")),
-                        }
-                    } else {
-                        self.show_toast("请先进入游戏并完成登录。".to_owned());
-                    }
-                }
+                if let Some(bp) = self.settings.game.bag_presets.iter().find(|b| b.name==name && !b.pet_ids.is_empty() && !b.pet_ids.contains(&0)) {
+                    self.submit_action(&format!("应用背包码「{name}」"),"UserExtension","2_1_11",json!({"pet_ids":bp.pet_ids}));
+                } else { self.show_toast("未找到有效的背包码".into()); }
             }
             UiAction::ClearBag => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("UserExtension", "2_1_12", &json!({ "clear": true })) {
-                        Ok(()) => self.show_toast("已发送清空当前背包指令".to_owned()),
-                        Err(err) => self.show_toast(format!("清空背包失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                if self.confirm_cost("确认清空当前游戏出战背包？") {
+                    self.submit_action("清空背包","UserExtension","2_1_12",json!({"clear":true}));
                 }
             }
             UiAction::RemoveBagCode(name) => {
@@ -1058,153 +949,62 @@ impl ClientRuntime {
 
             // --- Story Tasks (剧情) ---
             UiAction::RefreshStoryTasks => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("TaskExtension", "6_0", &json!({})) {
-                        Ok(()) => self.show_toast("正在同步游戏内剧情任务列表 (TaskExtension 6_0)".to_owned()),
-                        Err(err) => self.show_toast(format!("同步剧情任务失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("剧情任务读取失败，请等待游戏就绪后重试。".to_owned());
-                }
+                self.submit_action("同步剧情任务", "TaskExtension", "6_0", json!({}));
             }
-            UiAction::RunStoryTasks(ids) => {
-                if ids.is_empty() {
-                    self.show_toast("您尚未选择任何剧情项目，无法执行。".to_owned());
-                } else if let Some(engine) = self.engine.as_ref() {
-                    let count = ids.len();
-                    for tid in ids {
-                        let _ = engine.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid }));
-                    }
-                    self.show_toast(format!("已提交执行 {count} 项剧情任务"));
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
-            }
+            UiAction::RunStoryTasks(ids) => match self.hub.start_story(ids) {
+                Ok(count) => self.show_toast(format!("已排队 {count} 项剧情，每项等待服务器确认。")),
+                Err(msg) => self.show_toast(msg.to_owned()),
+            },
             UiAction::AdvanceStoryTaskStep(tid) => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid })) {
-                        Ok(()) => self.show_toast(format!("已推进剧情任务 #{tid} 步骤")),
-                        Err(err) => self.show_toast(format!("推进剧情失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+                self.handle_single_ui_action(UiAction::RunStoryTasks(vec![tid]));
+            }
+            UiAction::CancelStoryTasks => {
+                self.hub.stop_story("已停止后续剧情。已发送的步骤请刷新核对。".into());
+                self.ui_dirty = true;
             }
 
             // --- Other: Ride, Beast, Clothes, Alliance Power, Lucky DID (其它) ---
-            UiAction::RefreshRides => {
-                if let Some(engine) = self.engine.as_ref() {
-                    let _ = engine.send_xt("RideExtension", "ride_list", &json!({}));
-                    self.show_toast("已刷新灵骑数据".to_owned());
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
-            }
+            UiAction::RefreshRides => self.submit_action("刷新灵骑","RideExtension","ride_list",json!({})),
             UiAction::ChargeRide { ride_id, count } => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(
-                        "RideExtension",
-                        "ride_charge",
-                        &json!({ "ride_id": ride_id, "count": count.clamp(1, 500) }),
-                    ) {
-                        Ok(()) => self.show_toast(format!("已提交灵骑 #{ride_id} 充能 ×{count}")),
-                        Err(err) => self.show_toast(format!("灵骑充能失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                if ride_id==0 || !(1..=500).contains(&count) {
+                    self.show_toast("灵骑编号或充能次数无效".into());
+                } else if self.confirm_cost(&format!("为灵骑 #{ride_id} 提交 {count} 次充能？可能消耗经验与卡牌。")) {
+                    self.submit_action("灵骑充能","RideExtension","ride_charge",json!({"ride_id":ride_id,"count":count}));
                 }
             }
-            UiAction::RefreshBeasts => {
-                if let Some(engine) = self.engine.as_ref() {
-                    let _ = engine.send_xt("SourceBeastExtension", "beast_list", &json!({}));
-                    self.show_toast("已刷新源兽数据".to_owned());
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
-            }
+            UiAction::RefreshBeasts => self.submit_action("刷新源兽","SourceBeastExtension","beast_list",json!({})),
             UiAction::ConvertBeast { mode } => {
-                let cmd = match mode {
-                    1 => "beast_hunt_5",
-                    2 => "beast_hunt_50",
-                    _ => "beast_convert",
-                };
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("SourceBeastExtension", cmd, &json!({ "mode": mode })) {
-                        Ok(()) => self.show_toast("已提交源兽转换 / 猎神使指令".to_owned()),
-                        Err(err) => self.show_toast(format!("源兽操作失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                let cmd=match mode {1=>"beast_hunt_5",2=>"beast_hunt_50",0=>"beast_convert",_=>return};
+                if self.confirm_cost("确认执行所选源兽操作？此操作可能消耗游戏资源。") {
+                    self.submit_action("源兽操作","SourceBeastExtension",cmd,json!({"mode":mode}));
                 }
             }
-            UiAction::PurchaseClothes {
-                item_id,
-                name,
-                diamond_cost,
-            } => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt(
-                        "ClothesExtension",
-                        "buy_clothes",
-                        &json!({ "id": item_id, "cost": diamond_cost }),
-                    ) {
-                        Ok(()) => self.show_toast(format!("已提交服饰购买：{name}（{diamond_cost} 钻）")),
-                        Err(err) => self.show_toast(format!("购买服饰失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
+            UiAction::PurchaseClothes {item_id,name,diamond_cost} => {
+                self.submit_action(&format!("购买 {name}"),"ClothesExtension","buy_clothes",json!({"id":item_id,"cost":diamond_cost}));
             }
-            UiAction::RefreshAlliancePower => {
-                if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("LeagueExtension", "league_members", &json!({})) {
-                        Ok(()) => self.show_toast("正在查询联盟成员灵初总战力...".to_owned()),
-                        Err(err) => self.show_toast(format!("查询联盟详情失败：{err}")),
-                    }
-                } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
-                }
-            }
+            UiAction::RefreshAlliancePower => self.submit_action("联盟成员","LeagueExtension","league_members",json!({})),
             UiAction::QueryLuckyDid(did) => {
-                if did.trim().is_empty() {
-                    self.show_toast("多多号输入为空，请检查！".to_owned());
-                } else if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("UserExtension", "query_player_info", &json!({ "did": did.trim() })) {
-                        Ok(()) => self.show_toast(format!("已查询多多号：{}", did.trim())),
-                        Err(err) => self.show_toast(format!("查询失败：{err}")),
-                    }
+                let did = did.trim();
+                if did.is_empty() || !did.bytes().all(|c| c.is_ascii_digit()) {
+                    self.show_toast("请输入数字多多号".into());
                 } else {
-                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    self.submit_action("查询多多号","UserExtension","query_player_info",json!({"did":did}));
                 }
             }
             UiAction::ReadLiveFormation => {
-                if let Some(live) = self.hub.live_formation() {
-                    let name = live.name.clone();
-                    let _ = self.hub.add_formation(live);
-                    self.formations = self.hub.list_formations();
-                    self.show_toast(format!("已读取并保存当前游戏阵容：{name}"));
-                } else if let Some(engine) = self.engine.as_ref() {
-                    match engine.send_xt("PJXExtension", "2_2_10", &json!({})) {
-                        Ok(()) => self.show_toast("已向服务器请求当前阵容 (2_2_10)，请稍候再次点击读取".to_owned()),
-                        Err(err) => self.show_toast(format!("读取阵容失败：{err}")),
-                    }
+                if let Some(live)=self.hub.live_formation() {
+                    self.ui_app.state.formation_code_input=encode_formation_code(&live);
+                    self.ui_app.state.parsed_formation_preview=Some(live);
+                    self.show_toast("当前阵型已载入预览，保存前可核对站位".into());
                 } else {
-                    self.show_toast("请先进入游戏后再读取当前阵容".to_owned());
+                    self.feedback.formation_input=Some(self.ui_app.state.formation_code_input.clone());
+                    self.submit_action("读取当前阵型","PJXExtension","2_2_10",json!({}));
                 }
             }
             UiAction::ApplyFormation(name) => {
-                if let Some((ext, cmd, params)) = self.hub.resolve_formation_apply_xt(&name) {
-                    if let Some(engine) = self.engine.as_ref() {
-                        match engine.send_xt(&ext, &cmd, &params) {
-                            Ok(()) => self.show_toast(format!("已执行一键布阵：{name} ({ext}/{cmd})")),
-                            Err(err) => self.show_toast(format!("一键布阵失败：{err}")),
-                        }
-                    } else {
-                        self.show_toast("游戏引擎尚未启动".to_owned());
-                    }
-                } else {
-                    self.show_toast(format!("未找到阵型「{name}」"));
-                }
+                if let Some((ext,cmd,params))=self.hub.resolve_formation_apply_xt(&name) {
+                    self.submit_action(&format!("布阵「{name}」"),&ext,&cmd,params);
+                } else {self.show_toast(format!("未找到阵型「{name}」"));}
             }
             UiAction::ImportModelRulesCode {
                 code,
@@ -1287,7 +1087,7 @@ impl ClientRuntime {
                                 "battle",
                                 format!("阵型库已导出至 {}", out.display()),
                             );
-                            self.show_toast("阵型已导出至 data/formations_export.json".to_owned());
+                            self.show_toast(format!("阵型已导出至 {}", out.display()));
                         }
                         Err(err) => {
                             self.show_toast(format!("导出阵型文件失败：{err}"));
@@ -1347,6 +1147,9 @@ impl ClientRuntime {
         for action in actions {
             match action {
                 HostAction::OpenWebLogin { url, kind } => {
+                    if self.login_session.is_some() {
+                        continue;
+                    }
                     let target = if url.trim().is_empty() {
                         DEFAULT_LOGIN_URL.to_owned()
                     } else {
@@ -1355,27 +1158,25 @@ impl ClientRuntime {
                     self.logger.log_src(
                         LogLevel::Info,
                         "auth",
-                        format!("SWF 触发官方登录请求 ({kind}): {target}"),
+                        format!("SWF 触发官方登录请求 ({kind})"),
                     );
                     self.pending_login_url = Some(target.clone());
-                    self.login_status_text = format!("检测到 {kind} 登录请求，点击下方按钮安全登录");
+                    self.login_phase = LoginPhase::Requested;
+                    self.login_status_text = "游戏正在等待官方登录".to_owned();
                     self.ui_dirty = true;
                     self.broadcast_ipc(EngineEvent::WebLoginRequested { url: target, kind });
                 }
                 HostAction::OpenExternalOverlay { url, kind } => {
-                    self.logger.log_src(
-                        LogLevel::Info,
-                        "host_bridge",
-                        format!("SWF 请求打开外部页面 ({kind}): {url}"),
-                    );
-                    if !url.trim().is_empty()
-                        && (url.starts_with("http://") || url.starts_with("https://"))
-                    {
-                        self.show_toast(format!("已记录外部页面请求 ({kind})"));
+                    self.external_page = ExternalPage::parse(&url, &kind);
+                    if self.external_page.is_none() {
+                        self.show_toast("已拦截未知来源或格式错误的网页请求".to_owned());
                     }
+                    self.ui_dirty = true;
                 }
                 HostAction::CloseOverlay => {
-                    self.pending_login_url = None;
+                    if self.external_page.take().is_none() && self.login_session.is_none() {
+                        self.reset_web_login();
+                    }
                     self.ui_dirty = true;
                 }
                 HostAction::InvokeAsCallback { .. } => {}
@@ -1480,7 +1281,8 @@ impl ClientRuntime {
                 }
                 EngineControlCmd::CaptureScreenshot { save_path } => {
                     let explicit = save_path.map(PathBuf::from);
-                    self.capture_user_screenshot(explicit);
+                    // IPC clients request the game texture, never the account toolbar.
+                    self.capture_user_screenshot(explicit, true);
                 }
                 EngineControlCmd::ReloadMovie { url } => {
                     self.reload_movie(url);
@@ -1504,11 +1306,11 @@ impl ClientRuntime {
         match state {
             LoginState::Idle => {}
             LoginState::Launching => {
-                self.login_status_text = "正在启动一次性隔离安全登录窗口...".to_owned();
+                self.login_status_text = "正在打开官方登录窗口…".to_owned();
             }
             LoginState::WaitingUserLogin { browser, .. } => {
                 self.login_status_text =
-                    format!("等待在 {browser} 中完成百田/QQ/微信登录（完成后自动销毁浏览器）...");
+                    format!("请在 {browser} 中完成登录，登录后将返回游戏");
             }
             LoginState::Succeeded { cookie_count } => {
                 let captured = self
@@ -1518,17 +1320,12 @@ impl ClientRuntime {
                     .unwrap_or_default();
                 self.login_session = None;
                 self.pending_login_url = None;
+                self.login_phase = LoginPhase::Idle;
 
                 self.cookie_jar.merge_cookies(captured.clone());
                 let session_path =
                     account_session_path(&self.paths, &self.settings.active_account_id);
-                if let Err(err) = self.cookie_jar.save_encrypted(&session_path) {
-                    self.logger.log_src(
-                        LogLevel::Error,
-                        "auth",
-                        format!("保存 DPAPI 加密会话失败: {err}"),
-                    );
-                }
+                let save_result = self.cookie_jar.save_encrypted(&session_path);
                 self.update_active_account_session_badge();
 
                 if let Some(engine) = self.engine.as_mut() {
@@ -1539,24 +1336,29 @@ impl ClientRuntime {
                     self.bridge.sync_cookies(&captured);
                 }
 
-                self.login_status_text =
-                    format!("官方登录成功，已 DPAPI 加密保存 {cookie_count} 条会话凭据");
-                self.logger.log_src(
-                    LogLevel::Info,
-                    "auth",
-                    format!("一次性登录完成，已加密保存 {cookie_count} 条会话并重载游戏"),
-                );
-                self.show_toast(format!("登录成功！已加密保存 {cookie_count} 条会话"));
+                self.login_status_text = match save_result {
+                    Ok(_) => {
+                        self.logger.log_src(LogLevel::Info, "auth", format!("已加密保存 {cookie_count} 条会话"));
+                        "官方登录完成，已保存登录状态".to_owned()
+                    }
+                    Err(err) => {
+                        self.logger.log_src(LogLevel::Error, "auth", format!("保存加密会话失败: {err}"));
+                        "登录完成，保存失败，下次可能需要重新登录".to_owned()
+                    }
+                };
+                self.show_toast(self.login_status_text.clone());
                 self.ui_dirty = true;
             }
             LoginState::Cancelled => {
                 self.login_session = None;
-                self.login_status_text = "官方登录已取消，临时浏览器进程已销毁".to_owned();
+                self.login_phase = LoginPhase::Cancelled;
+                self.login_status_text = "官方登录已取消".to_owned();
                 self.show_toast("官方登录已取消".to_owned());
                 self.ui_dirty = true;
             }
             LoginState::Failed(err) => {
                 self.login_session = None;
+                self.login_phase = LoginPhase::Failed;
                 self.login_status_text = format!("登录失败：{err}");
                 self.logger
                     .log_src(LogLevel::Warn, "auth", format!("官方登录失败: {err}"));
@@ -1574,6 +1376,7 @@ impl ClientRuntime {
         let mut count = 0usize;
         while let Ok(pkt) = self.packet_rx.try_recv() {
             count += 1;
+            self.observe_feedback(&pkt);
             let important_ext = matches!(
                 pkt.ext.as_str(),
                 "TaskExtension"
@@ -1653,33 +1456,38 @@ impl ClientRuntime {
                 }
             }
 
-            if pkt.cmd == "1019_1_0" {
+            if pkt.direction == PacketDirection::Inbound && pkt.cmd == "1019_1_0" {
                 saw_battle = true;
-                if let Ok(raw_json) = serde_json::to_string(&pkt.params) {
+                let payload = pkt.params.as_array().and_then(|arr| arr.iter().find(|p| p.is_object()))
+                    .unwrap_or(&pkt.params);
+                if let Ok(raw_json) = serde_json::to_string(payload) {
                     if let Ok(summary) = analyze_battle_json(&raw_json) {
                         // Auto-persist every live battle replay so Battle Inspector has full history.
                         let _ = self.hub.save_replay(summary.battle_id, &raw_json);
+                        let was_queued = self.queue_in_flight.is_some();
                         if let Some((dir, _)) = self.queue_in_flight.take() {
-                            self.hub.on_queue_battle_summary(&summary, &[]);
+                            self.hub.settle_queue_battle(&summary);
                             self.queue_next_step_at =
                                 Some(Instant::now() + Duration::from_millis(dir.cooldown_ms));
                         }
                         // Trigger MyPura post-battle auto-recovery / hospital heal when enabled.
                         if let Some(engine) = self.engine.as_ref() {
-                            if self.settings.game.auto_recovery || self.settings.queue.hospital_heal
+                            if (self.settings.game.auto_recovery || (was_queued && self.settings.queue.hospital_heal))
+                                && self.hub.queue_snapshot().state != QueueRunState::Failed
                             {
                                 let (ext, cmd, params) = build_auto_recovery_xt();
-                                let _ = engine.send_xt(&ext, &cmd, &params);
-                            }
-                            if self.settings.game.restore {
-                                let (ext, cmd, params) = build_restore_xt();
-                                let _ = engine.send_xt(&ext, &cmd, &params);
+                                if let Err(err) = engine.send_xt(&ext, &cmd, &params) {
+                                    self.hub.suspend_queue("战后回血请求失败，请核对当前状态");
+                                    self.show_toast(format!("回血请求失败：{err}"));
+                                }
                             }
                         }
                         self.broadcast_ipc(EngineEvent::BattleCaptured {
                             summary,
                             raw_json,
                         });
+                    } else if self.queue_in_flight.take().is_some() {
+                        self.hub.suspend_queue("无法解析战报，请核对结算");
                     }
                 }
             }
@@ -1704,6 +1512,8 @@ impl ClientRuntime {
         self.hub
             .set_connection_state(has_engine, has_engine, has_socket, has_socket);
 
+        self.expire_feedback(now, has_socket);
+
         // 1. Drive quick priority commands (`hub.pop_next()`).
         while let Some(cmd) = self.hub.pop_next() {
             let (ok, summary) = self.execute_quick_command(&cmd);
@@ -1711,7 +1521,23 @@ impl ClientRuntime {
             self.ui_dirty = true;
         }
 
+        // The hub accepts one task at a time and waits for the matching 6_4.
+        if let Some(tid) = self.hub.next_story_step(now) {
+            let sent = self.engine.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("引擎未运行"))
+                .and_then(|e| e.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid })));
+            if let Err(err) = sent {
+                self.hub.stop_story(format!("剧情 #{tid} 发送失败，已停止。{err}"));
+            }
+            self.ui_dirty = true;
+        }
+
         // 2. Drive DailyEngine state machine.
+        if self.hub.auto_daily_on_login(&self.settings.daily_preset) {
+            self.daily_wait_until = None;
+            self.daily_event_deadline = None;
+            self.show_toast("进服自动项目已启动，仅执行已勾选的联盟签到。".into());
+        }
         if let Some(deadline) = self.daily_wait_until {
             if now >= deadline {
                 self.daily_wait_until = None;
@@ -1721,7 +1547,8 @@ impl ClientRuntime {
         if let Some(deadline) = self.daily_event_deadline {
             if now >= deadline {
                 self.daily_event_deadline = None;
-                self.hub.on_daily_action_result(false, "等待协议响应超时");
+                self.hub.fail_live_daily("等待确认超时，已停止后续日常。请在游戏内核对，未重试。");
+                self.ui_dirty = true;
             }
         }
 
@@ -1730,28 +1557,21 @@ impl ClientRuntime {
             self.daily_event_deadline = None;
             match action {
                 DailyStepAction::SendXt { ext, cmd, params } => {
-                    let res = match self.engine.as_ref() {
-                        Some(engine) => engine.send_xt(&ext, &cmd, &params),
-                        None => Err(anyhow::anyhow!("引擎未运行")),
-                    };
-                    match res {
-                        Ok(()) => self
-                            .hub
-                            .on_daily_action_result(true, format!("已发送 {ext}.{cmd}")),
-                        Err(err) => self.hub.on_daily_action_result(false, err.to_string()),
+                    if let Some(timeout_ms) = self.hub.arm_daily_reply() {
+                        self.daily_event_deadline = Some(now + Duration::from_millis(timeout_ms));
+                        let sent = self.engine.as_ref().filter(|e| e.has_active_socket())
+                            .ok_or_else(|| anyhow::anyhow!("服务器未连接"))
+                            .and_then(|e| e.send_xt(&ext, &cmd, &params));
+                        if let Err(err) = sent {
+                            self.daily_event_deadline = None;
+                            self.hub.fail_live_daily(format!("发送失败，已停止后续日常。{err}"));
+                        }
+                    } else {
+                        self.hub.fail_live_daily("缺少确认步骤，未发送。");
                     }
                 }
-                DailyStepAction::InvokeBridge { command, args } => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        let payload = format!("{command}#{args}");
-                        let _ = engine
-                            .invoke_as_callback("callASFromJS", &[HostValue::String(payload)]);
-                        self.hub
-                            .on_daily_action_result(true, format!("已触发桥接 {command}"));
-                    } else {
-                        self.hub
-                            .on_daily_action_result(false, "引擎未运行，无法调用桥接");
-                    }
+                DailyStepAction::InvokeBridge { .. } => {
+                    self.hub.fail_live_daily("未配置可验证的回调，已停止。");
                 }
                 DailyStepAction::WaitEvent { timeout_ms, .. } => {
                     self.daily_event_deadline =
@@ -1768,10 +1588,10 @@ impl ClientRuntime {
         self.sync_queue_headless();
 
         if let Some((ref dir, started_at)) = self.queue_in_flight {
-            if now.duration_since(started_at) >= QUEUE_BATTLE_TIMEOUT {
+            if !has_socket || now.duration_since(started_at) >= QUEUE_BATTLE_TIMEOUT {
                 let cooldown = dir.cooldown_ms;
                 self.queue_in_flight = None;
-                self.hub.on_queue_step_failed("等待战斗结算超时");
+                self.hub.suspend_queue("连接中断或结算超时，未自动重发");
                 self.queue_next_step_at = Some(now + Duration::from_millis(cooldown.max(500)));
                 self.ui_dirty = true;
             }
@@ -1783,28 +1603,38 @@ impl ClientRuntime {
             // Heartbeat watchdog: avoid dispatching blind commands if socket went completely silent > 90s.
             let now_ms = unix_millis();
             if self.hub.queue_snapshot().state == QueueRunState::Running
-                && self.hub.is_connection_stale(now_ms, 90_000)
+                && (!has_socket || self.hub.is_connection_stale(now_ms, 90_000))
             {
-                self.hub.pause_queue();
+                self.hub.suspend_queue("游戏未连接或心跳超时，请重新连接");
                 self.logger.log_src(
                     LogLevel::Warn,
                     "queue",
-                    "超过 90 秒未检测到服务器心跳包，已安全暂停刷关队列并保留检查点",
+                    "游戏未连接或 90 秒未收到服务器心跳，已暂停队列",
                 );
-                self.show_toast("连接心跳超时，已安全暂停刷关队列".to_owned());
+                self.show_toast(self.hub.queue_snapshot().last_message);
                 self.ui_dirty = true;
             } else if let Some(dir) = self.hub.step_queue() {
-                // Pre-apply configured formation if stage specifies one.
+                // Do not challenge immediately after an unconfirmed formation write.
                 if let Some(ref form_name) = dir.formation_name {
-                    if let Some((f_ext, f_cmd, f_params)) =
-                        self.hub.resolve_formation_apply_xt(form_name)
-                    {
-                        if let Some(engine) = self.engine.as_ref() {
-                            let _ = engine.send_xt(&f_ext, &f_cmd, &f_params);
-                        }
+                    let saved = self.hub.list_formations().into_iter().find(|f| f.name == *form_name);
+                    let live = self.hub.live_formation();
+                    let matches = saved.zip(live).is_some_and(|(saved, live)| {
+                        !saved.slots.is_empty() && saved.slots.len() == live.slots.len()
+                            && saved.slots.iter().all(|slot| live.slots.iter().any(|actual|
+                                slot.slot_index == actual.slot_index && slot.pet_id == actual.pet_id))
+                    });
+                    if !matches {
+                        self.hub.suspend_queue("当前阵容与所选配置不符，请先布阵并读取当前阵容");
+                        self.ui_dirty = true;
+                        return;
                     }
                 }
                 let (ext, cmd_name, params) = dir.resolve_xt_command();
+                if (dir.target_code.trim().is_empty() && dir.recorded_cmd.is_none())
+                    || (ext == "ArenaExtension" && cmd_name == "16_24_A") {
+                    self.hub.suspend_queue("缺少有效挑战目标，请停止并重新录制关卡");
+                    return;
+                }
                 let send_res = match self.engine.as_ref() {
                     Some(engine) => engine.send_xt(&ext, &cmd_name, &params),
                     None => Err(anyhow::anyhow!("引擎未运行")),
@@ -1927,7 +1757,7 @@ impl ClientRuntime {
         self.show_toast(format!("已整理内存并触发 GC（当前 {priv_mb} MB）"));
     }
 
-    fn capture_user_screenshot(&mut self, explicit_path: Option<PathBuf>) {
+    fn capture_user_screenshot(&mut self, explicit_path: Option<PathBuf>, stage_only: bool) {
         let save_path = explicit_path.unwrap_or_else(|| {
             self.paths
                 .logs_dir
@@ -1935,7 +1765,23 @@ impl ClientRuntime {
                 .join(format!("aoqi_{}.png", unix_millis()))
         });
 
-        let result = if let Some(engine) = self.engine.as_mut() {
+        if !stage_only {
+            // Acquire the next composed frame after input handling. Calling render_frame
+            // from an egui action would re-enter the UI pass and process input twice.
+            if self.pending_window_capture.is_some() {
+                self.show_toast("正在保存上一张截图".to_owned());
+                return;
+            }
+            self.pending_window_capture = Some(save_path);
+            self.window.request_redraw();
+            return;
+        }
+        let result = if self.stage_load() != aoqi_ui::StageLoad::Ready
+            || self.is_headless_paused()
+            || (self.login_phase != LoginPhase::Idle && !self.hub.world_snapshot().player.logged_in)
+        {
+            Err(anyhow::anyhow!("游戏画面尚不可用，请先登录并恢复画面"))
+        } else if let Some(engine) = self.engine.as_mut() {
             engine
                 .capture_screenshot_png(Some(&save_path))
                 .map(|(w, h, bytes)| (w, h, bytes.len()))
@@ -1943,6 +1789,14 @@ impl ClientRuntime {
             Err(anyhow::anyhow!("引擎未运行"))
         };
 
+        self.finish_user_screenshot(&save_path, result);
+    }
+
+    pub(super) fn finish_user_screenshot(
+        &mut self,
+        save_path: &Path,
+        result: anyhow::Result<(u32, u32, usize)>,
+    ) {
         match result {
             Ok((w, h, byte_len)) => {
                 let path_str = save_path.display().to_string();
@@ -1961,7 +1815,7 @@ impl ClientRuntime {
                     height: h,
                     bytes: byte_len,
                 });
-                self.show_toast(format!("截图已保存：screenshots/{name}"));
+                self.show_toast(format!("已保存截图 {name}"));
             }
             Err(err) => {
                 self.logger
@@ -1978,9 +1832,11 @@ impl ClientRuntime {
         };
         match engine.try_reload_movie(url_override) {
             Ok(()) => {
+                self.reset_web_login();
+                self.last_error_message = None;
                 self.stage_texture_generation = 0;
                 self.sync_stage_texture();
-                self.show_toast("已重载游戏 SWF 舞台".to_owned());
+                self.show_toast("正在重新加载游戏…".to_owned());
             }
             Err(err) => {
                 self.logger
@@ -1991,8 +1847,9 @@ impl ClientRuntime {
     }
 
     fn start_web_login(&mut self, url: String) {
-        if let Some(mut old) = self.login_session.take() {
-            old.cancel();
+        if self.login_session.is_some() {
+            self.show_toast("登录窗口已打开，请在浏览器中完成登录".to_owned());
+            return;
         }
         let preferred = if self.settings.engine.browser_path.trim().is_empty() {
             None
@@ -2000,14 +1857,15 @@ impl ClientRuntime {
             Some(self.settings.engine.browser_path.as_str())
         };
         let tmp_root = self.paths.data_dir.join("login_tmp");
+        self.pending_login_url = Some(url.clone());
         match EphemeralLoginSession::start(&url, preferred, &tmp_root) {
             Ok(session) => {
-                self.pending_login_url = Some(url);
-                self.login_status_text = "正在打开一次性安全登录窗口...".to_owned();
+                self.login_phase = LoginPhase::InProgress;
+                self.login_status_text = "正在打开官方登录窗口…".to_owned();
                 self.login_session = Some(session);
-                self.show_toast("已打开一次性官方登录窗口（登完自动关闭释放内存）".to_owned());
             }
             Err(err) => {
+                self.login_phase = LoginPhase::Failed;
                 self.login_status_text = format!("无法启动登录窗口：{err}");
                 self.logger
                     .log_src(LogLevel::Error, "auth", format!("启动一次性登录失败: {err}"));
@@ -2017,11 +1875,22 @@ impl ClientRuntime {
         self.ui_dirty = true;
     }
 
-    fn cancel_web_login(&mut self) {
+    pub(super) fn reset_web_login(&mut self) {
+        self.external_page = None;
         if let Some(mut session) = self.login_session.take() {
             session.cancel();
         }
+        self.login_phase = LoginPhase::Idle;
         self.pending_login_url = None;
+        self.login_status_text.clear();
+    }
+
+    fn cancel_web_login(&mut self) {
+        // Keep the current movie's URL for retry. Changing account/movie clears it.
+        if let Some(mut session) = self.login_session.take() {
+            session.cancel();
+        }
+        self.login_phase = LoginPhase::Cancelled;
         self.login_status_text = "已取消登录".to_owned();
         self.show_toast("已关闭登录请求".to_owned());
         self.ui_dirty = true;
@@ -2057,45 +1926,69 @@ impl ClientRuntime {
             self.show_toast(format!("未找到账号配置：{target_id}"));
             return;
         }
-        self.settings.active_account_id = target_id.clone();
-
-        // Cancel any in-flight login tied to the previous account.
-        if let Some(mut session) = self.login_session.take() {
-            session.cancel();
+        if target_id == self.settings.active_account_id { return; }
+        if let Err(err) = self.try_switch_account(&target_id) {
+            self.show_toast(format!("切换账号失败，已保留当前会话：{err:#}"));
         }
-        self.pending_login_url = None;
+    }
 
-        // Swap per-account DPAPI cookie jar and bounded asset cache.
-        let session_path = account_session_path(&self.paths, &target_id);
-        self.cookie_jar = CookieJarStore::load_encrypted(&session_path).unwrap_or_default();
-
-        let cache_dir = self.paths.account_cache_dir(&target_id);
-        let cache_bytes = self.settings.cache_max_mb.saturating_mul(1024 * 1024);
-        if let Ok(new_cache) = AssetCache::open(cache_dir, cache_bytes) {
-            let _ = self.cache.flush_index();
-            self.cache = new_cache;
-            self.bridge = aoqi_compat::AoqiHostBridge::with_urls(
-                &self.settings.engine.referer,
-                &self.settings.engine.base_url,
-                self.cache.clone(),
-                self.logger.clone(),
-            );
-            if !self.cookie_jar.is_empty() {
-                self.bridge.sync_cookies(self.cookie_jar.all_cookies());
-            }
+    fn try_switch_account(&mut self, target_id: &str) -> anyhow::Result<()> {
+        // Prepare every fallible dependency before touching the running player.
+        let mut next = self.settings.clone();
+        next.active_account_id = target_id.to_owned();
+        if self.queue_auto_headless_applied {
+            next.performance.headless_grind_0fps = self.queue_prev_headless;
         }
-
-        self.update_active_account_session_badge();
-        if let Some(acc) = self.settings.accounts.iter_mut().find(|a| a.id == target_id) {
+        let (lease, paths) = super::profile::ProfileLease::open(&self.paths, &mut next, self.profile.independent)?;
+        let jar = CookieJarStore::load_encrypted(&account_session_path(&paths, target_id))?;
+        let cache = AssetCache::open(paths.cache_dir.clone(), next.cache_max_mb.saturating_mul(1024 * 1024))?;
+        let bridge = aoqi_compat::AoqiHostBridge::with_urls(
+            &next.engine.referer, &next.engine.base_url, cache.clone(), self.logger.clone());
+        bridge.sync_cookies(jar.all_cookies());
+        let (hub, tap, rx) = super::profile::bind_session(&paths, &next, self.logger.clone());
+        let mut old = self.settings.clone();
+        if self.queue_auto_headless_applied {
+            old.performance.headless_grind_0fps = self.queue_prev_headless;
+        }
+        self.profile.save(&self.paths, &old)?;
+        if let Some(acc) = next.accounts.iter_mut().find(|a| a.id == target_id) {
             acc.last_used_ms = unix_millis();
         }
-        let _ = self.settings.save(&self.paths.settings_file);
-
+        lease.save(&paths, &next)?;
+        if let Some(mut session) = self.login_session.take() { session.cancel(); }
+        self.pending_login_url = None;
+        self.login_phase = aoqi_ui::LoginPhase::Idle;
+        self.login_status_text.clear();
+        if let Some(engine) = &self.engine { engine.set_record_outbound_xt(false); }
+        self.hub.pause_queue();
+        self.hub.cancel_daily();
+        self.hub.cancel_queued();
+        self.stop_engine();
+        let _ = self.cache.flush_index();
+        self.cookie_jar = jar;
+        self.cache = cache;
+        self.bridge = bridge;
+        self.packet_rx = rx;
+        self.packet_tap = tap;
+        self.hub = hub;
+        self.paths = paths;
+        self.settings = next;
+        self.profile = lease;
+        self.reset_profile_view();
+        self.update_active_account_session_badge();
+        self.apply_settings_to_runtime();
         self.start_or_restart_engine(true);
-        self.show_toast(format!("已切换至独立账号容器：{target_id}"));
+        if self.engine.is_some() {
+            self.show_toast(format!("已切换至账号 {target_id}，旧账号的队列不会继续执行"));
+        }
+        Ok(())
     }
 
     fn add_account(&mut self, display_name: String, notes: String) {
+        if self.profile.independent {
+            self.show_toast("请在主窗口管理账号列表".into());
+            return;
+        }
         let base_id = sanitize_account_id(&display_name);
         let mut candidate = if base_id == "default" {
             format!("acc_{}", self.settings.accounts.len() + 1)
@@ -2103,7 +1996,8 @@ impl ClientRuntime {
             base_id
         };
         let mut suffix = 2u32;
-        while self.settings.accounts.iter().any(|a| a.id == candidate) {
+        while self.settings.accounts.iter().any(|a| a.id.eq_ignore_ascii_case(&candidate))
+            || self.paths.account_profile_dir(&candidate).exists() {
             candidate = format!("{candidate}_{suffix}");
             suffix += 1;
         }
@@ -2117,7 +2011,11 @@ impl ClientRuntime {
             preferred_preset: self.settings.performance.preset,
         };
         self.settings.accounts.push(summary);
-        let _ = self.settings.save(&self.paths.settings_file);
+        if let Err(e) = self.profile.save(&self.paths, &self.settings) {
+            self.settings.accounts.pop();
+            self.show_toast(format!("未能保存账号列表：{e}"));
+            return;
+        }
         self.logger.log_src(
             LogLevel::Info,
             "account",
@@ -2131,18 +2029,29 @@ impl ClientRuntime {
             self.show_toast("默认账号不可删除".to_owned());
             return;
         }
-        let was_active = self.settings.active_account_id == account_id;
-        self.settings.accounts.retain(|a| a.id != account_id);
-        let _ = self.settings.save(&self.paths.settings_file);
-        if was_active {
-            self.switch_account("default".to_owned());
-        } else {
-            self.show_toast(format!("已移除账号：{account_id}"));
+        if self.profile.independent || self.settings.active_account_id == account_id {
+            self.show_toast("请在主窗口切换到其它账号后再移除此项".into());
+            return;
         }
+        let Some(index) = self.settings.accounts.iter().position(|a| a.id == account_id) else {
+            self.show_toast("账号不在列表中".to_owned());
+            return;
+        };
+        let entry = self.settings.accounts.remove(index);
+        if let Err(e) = self.profile.save(&self.paths, &self.settings) {
+            self.settings.accounts.insert(index, entry);
+            self.show_toast(format!("未能保存账号列表：{e}"));
+            return;
+        }
+        self.show_toast(format!("已从列表移除 {account_id}，本地数据仍保留"));
     }
 
     fn launch_isolated_account(&mut self, account_id: &str) {
         let target_id = sanitize_account_id(account_id);
+        if target_id == self.settings.active_account_id {
+            self.show_toast("该账号已在当前窗口运行，请选择其它账号".into());
+            return;
+        }
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
@@ -2183,7 +2092,10 @@ impl ClientRuntime {
                 Ok(groups) => {
                     self.settings.normalize();
                     self.apply_settings_to_runtime();
-                    let _ = self.settings.save(&self.paths.settings_file);
+                    if let Err(e) = self.profile.save(&self.paths, &self.settings) {
+                        self.show_toast(format!("已载入配置，但未能保存：{e}"));
+                        return;
+                    }
                     self.show_toast(format!("已成功导入 MyPura 配置（共 {groups} 组）"));
                 }
                 Err(err) => {
@@ -2203,7 +2115,10 @@ impl ClientRuntime {
                 self.settings.import_legacy_ini(&text);
                 self.settings.normalize();
                 self.apply_settings_to_runtime();
-                let _ = self.settings.save(&self.paths.settings_file);
+                if let Err(e) = self.profile.save(&self.paths, &self.settings) {
+                    self.show_toast(format!("已载入配置，但未能保存：{e}"));
+                    return;
+                }
                 self.show_toast("已导入旧版 config.ini 配置并保存".to_owned());
             }
             Err(err) => {
@@ -2239,6 +2154,56 @@ impl ClientRuntime {
         }
     }
 
+    fn confirm_cost(&mut self, question: &str) -> bool {
+        if !self.engine.as_ref().is_some_and(|e| e.has_active_socket()) {
+            self.show_toast("请先登录并进入服务器".into());
+            return false;
+        }
+        let owner=self.tool_window.as_ref().and_then(|tw|tw.hwnd).or(self.hwnd).unwrap_or(0);
+        aoqi_win32::dialogs::confirm(owner, "核对操作",question)
+    }
+
+    fn pick_file(&mut self, kind: aoqi_ui::state::LocalFile) {
+        use aoqi_ui::state::LocalFile::*;
+        let (title, pattern) = match kind {
+            MyPuraSettings => ("选择 MyPura 设置", "*.json"),
+            LegacyIni => ("选择旧版配置", "*.ini"),
+            Replay => ("打开战报", "*.json"),
+            FormationLibrary => ("导入阵型库", "*.json"),
+            Poster => ("选择战前海报", "*.png;*.jpg;*.jpeg"),
+            Background => ("选择战斗背景", "*.png;*.jpg;*.jpeg"),
+        };
+        let owner = self.tool_window.as_ref().and_then(|tw| tw.hwnd).or(self.hwnd).unwrap_or(0);
+        match aoqi_win32::dialogs::choose_file(owner, title, pattern) {
+            Ok(Some(path)) => {
+                let value = path.to_string_lossy().to_string();
+                match kind {
+                    Replay => {
+                        self.ui_app.state.replay_path_input = value.clone();
+                        self.load_replay_from_path(&value);
+                    }
+                    FormationLibrary => {
+                        let result = std::fs::read_to_string(&path).map_err(|err| err.to_string())
+                            .and_then(|data| self.hub.import_formations_json(&data).map_err(|err| err.to_string()));
+                        match result {
+                            Ok(n) => {
+                                self.formations = self.hub.list_formations();
+                                self.show_toast(format!("已导入 {n} 个阵型"));
+                            }
+                            Err(err) => self.show_toast(format!("导入失败：{err}")),
+                        }
+                    }
+                    MyPuraSettings => self.ui_app.state.mypura_import_path = value,
+                    LegacyIni => self.ui_app.state.legacy_ini_import_path = value,
+                    Poster => self.settings.game.poster_path = value,
+                    Background => self.settings.game.background_path = value,
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.show_toast(err.to_string()),
+        }
+    }
+
     fn load_replay_from_path(&mut self, path_str: &str) {
         let resolved = self.paths.resolve_path(path_str);
         match self.hub.import_replay_file(&resolved) {
@@ -2271,7 +2236,10 @@ impl ClientRuntime {
         match analyze_battle_json(json_text) {
             Ok(summary) => {
                 let bid = summary.battle_id;
-                let _ = self.hub.save_replay(bid, json_text);
+                if let Err(err) = self.hub.save_replay(bid, json_text) {
+                    self.show_toast(format!("战报已解析，保存失败：{err}"));
+                    return;
+                }
                 self.refresh_saved_replays();
                 if let Some(pos) = self.saved_replays.iter().position(|r| r.battle_id == bid) {
                     self.ui_app.state.selected_replay_index = pos;
@@ -2317,6 +2285,7 @@ impl ClientRuntime {
         self.apply_window_topmost(self.settings.game.topmost);
         self.hub.apply_settings(&self.settings);
         self.sync_cache_budget();
+        self.sync_visual_rules();
 
         if let Some(engine) = self.engine.as_mut() {
             engine.set_speed(self.settings.performance.speed);
@@ -2336,6 +2305,7 @@ impl ClientRuntime {
     }
 
     pub fn stop_engine(&mut self) {
+        self.reset_web_login();
         self.engine = None;
         if let Some(id) = self.stage_texture_id.take() {
             self.egui_renderer.free_texture(&id);

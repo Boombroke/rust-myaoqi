@@ -1,16 +1,69 @@
-//! Full 19-item MyPura 2.0.1 daily preset state machine (`DailyEngine`) emitting
-//! concrete official Aoqi SmartFox Xt / bridge actions with idempotency keys,
-//! bounded retries, pause/resume, and safe cancellation.
+//! Daily plans. Only an observed, correlated response advances live execution.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::world::unwrap_payload_object;
 use aoqi_protocol::{
     DailyItemId, DailyItemProgress, DailyPresetConfig, DailyRunSnapshot, TaskRunStatus, XtPacket,
 };
 use aoqi_telemetry::unix_millis;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+pub fn is_rejected(obj: &Map<String, Value>) -> bool {
+    rejected_fields(obj)
+        || ["task", "data"]
+            .iter()
+            .filter_map(|key| obj.get(*key).and_then(Value::as_object))
+            .any(rejected_fields)
+}
+
+fn rejected_fields(obj: &Map<String, Value>) -> bool {
+    ["ok", "success"].iter().any(|key| {
+        obj.get(*key).is_some_and(|v| {
+            v == false
+                || v == 0
+                || v.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("false") || s == "0")
+        })
+    }) || ["error", "err", "errorCode", "errCode"].iter().any(|key| {
+        obj.get(*key).is_some_and(|v| {
+            !v.is_null() && v != false && v != 0 && !matches!(v.as_str(), Some("" | "0"))
+        })
+    }) || obj.get("code").is_some_and(|v| v != 0 && v != "0")
+}
+
+/// A read response can carry data without an explicit success flag. For writes
+/// keep waiting unless the server has explicitly confirmed the operation.
+fn confirmed(cmd: &str, obj: &Map<String, Value>) -> bool {
+    if ["ok", "success"]
+        .iter()
+        .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    match cmd {
+        "6_0" => ["tasks", "tl", "list", "data"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(Value::is_array)),
+        "62_1" => ["mails", "ml", "list"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(Value::is_array)),
+        "1015_2A" | "1015_2B" => obj
+            .get("leagueId")
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v > 0),
+        "39_0" => obj.get("signed").and_then(Value::as_bool) == Some(true),
+        "1008_20170623_dt_0" => ["av", "active", "active_daily_points"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(Value::is_number)),
+        "16_24_A" => ["rank", "score", "chances"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(Value::is_number)),
+        _ => false,
+    }
+}
 
 /// Maximum number of retries per step before marking a daily item `Failed` and
 /// advancing safely to the next item.
@@ -72,6 +125,7 @@ pub struct DailyEngine {
     current_step_index: usize,
     current_step_retries: u32,
     in_flight: Option<InFlightStep>,
+    sent_at_ms: u64,
     completed_item_keys: HashSet<String>,
     completed_step_keys: HashSet<String>,
 }
@@ -79,6 +133,10 @@ pub struct DailyEngine {
 impl DailyEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active
     }
 
     /// Build an ordered, deduplicated, idempotent execution plan for `preset` and
@@ -93,6 +151,7 @@ impl DailyEngine {
         self.current_step_index = 0;
         self.current_step_retries = 0;
         self.in_flight = None;
+        self.sent_at_ms = 0;
         self.completed_item_keys.clear();
         self.completed_step_keys.clear();
 
@@ -227,38 +286,94 @@ impl DailyEngine {
         Some((item_id, action))
     }
 
-    /// Feed an observed [`XtPacket`] into the state machine. If the current
-    /// in-flight step is a matching `WaitEvent { expected_cmd, .. }` (matching
-    /// either by exact command or prefix), it is automatically completed and
-    /// this returns `true`.
+    /// Arm before handing the request to the VM, so even an immediate reply
+    /// cannot fall in the gap between sending and polling the next UI frame.
+    pub(crate) fn arm_reply(&mut self, now_ms: u64) -> Option<u64> {
+        if !matches!(
+            self.in_flight_action(),
+            Some((_, DailyStepAction::SendXt { .. }))
+        ) {
+            return None;
+        }
+        self.sent_at_ms = now_ms;
+        self.on_action_result(true, "准备发送".into());
+        match self.next_action()? {
+            (_, DailyStepAction::WaitEvent { timeout_ms, .. }) => Some(timeout_ms),
+            _ => None,
+        }
+    }
+
+    /// A timeout or explicit server error must never cause a replay of a write.
+    pub(crate) fn stop_unconfirmed(&mut self, reason: String) {
+        let Some(flight) = self.in_flight.take() else {
+            return;
+        };
+        let p = &mut self.plan[flight.item_index].progress;
+        p.status = TaskRunStatus::Failed;
+        p.message = reason;
+        p.attempts = p.attempts.saturating_add(1);
+        self.cancel();
+        for item in self.plan.iter_mut().skip(flight.item_index + 1) {
+            if item.progress.status == TaskRunStatus::Cancelled {
+                item.progress.message = "前一项目未确认，已停止后续操作".into();
+            }
+        }
+    }
+
     pub fn on_packet(&mut self, pkt: &XtPacket) -> bool {
         let Some(ref flight) = self.in_flight else {
             return false;
         };
-        match &flight.action {
-            DailyStepAction::WaitEvent { expected_cmd, .. }
-                if !expected_cmd.is_empty()
-                    && (pkt.cmd == *expected_cmd || pkt.cmd.starts_with(expected_cmd.as_str())) =>
-            {
-                let match_kind = if pkt.cmd == *expected_cmd {
-                    "精确匹配"
-                } else {
-                    "前缀匹配"
-                };
-                let item_label = self
-                    .plan
-                    .get(flight.item_index)
-                    .map(|p| p.item.label_zh())
-                    .unwrap_or("日常任务");
-                let msg = format!(
-                    "{item_label} 收到协议响应 {}/{} ({match_kind} 预期 {})",
-                    pkt.ext, pkt.cmd, expected_cmd
-                );
-                self.on_action_result(true, msg);
-                true
-            }
-            _ => false,
+        let DailyStepAction::WaitEvent {
+            expected_cmd,
+            timeout_ms,
+        } = &flight.action
+        else {
+            return false;
+        };
+        let item = &self.plan[flight.item_index];
+        let Some(DailyStepAction::SendXt { ext, cmd, .. }) = flight
+            .step_index
+            .checked_sub(1)
+            .and_then(|i| item.steps.get(i))
+            .map(|s| &s.action)
+        else {
+            return false;
+        };
+        if pkt.direction != aoqi_protocol::PacketDirection::Inbound
+            || pkt.timestamp_ms < self.sent_at_ms
+            || (self.sent_at_ms > 0
+                && pkt.timestamp_ms >= self.sent_at_ms.saturating_add(*timeout_ms))
+            || pkt.ext != *ext
+            || expected_cmd.is_empty()
+        {
+            return false;
         }
+        let Some(obj) = unwrap_payload_object(&pkt.params) else {
+            return false;
+        };
+        let unsigned = pkt.cmd == "39_0"
+            && ["signed", "signed_today", "signedToday"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(|v| v == false || v == 0));
+        if (is_rejected(obj) || unsigned) && (pkt.cmd == *cmd || pkt.cmd == *expected_cmd) {
+            self.stop_unconfirmed(format!(
+                "服务器未确认 {}/{}，已停止，请核对游戏内状态",
+                pkt.ext, pkt.cmd
+            ));
+            return true;
+        }
+        if pkt.cmd != *expected_cmd || !confirmed(expected_cmd, obj) {
+            return false;
+        }
+        let msg = format!(
+            "{} 收到服务器确认 {}/{}（精确匹配）",
+            item.item.label_zh(),
+            pkt.ext,
+            pkt.cmd
+        );
+        self.on_action_result(true, msg);
+        true
     }
 
     /// Record the outcome of the currently in-flight step.
@@ -458,13 +573,38 @@ fn describe_action_zh(action: &DailyStepAction) -> String {
     }
 }
 
-/// Build the concrete protocol/bridge action sequence for a single MyPura
-/// [`DailyItemId`] given the active [`DailyPresetConfig`], using verified
-/// official Aoqi Legend SWF extensions and command codes.
+/// Preserve explicit response events. Require a positive reply for any request
+/// that previously fell through directly to a delay, another send or completion.
 pub fn build_actions_for_item(
     item: DailyItemId,
     preset: &DailyPresetConfig,
 ) -> Vec<DailyStepAction> {
+    let mut source = plan_actions(item, preset).into_iter().peekable();
+    let mut result = Vec::new();
+    while let Some(action) = source.next() {
+        let extra = match &action {
+            DailyStepAction::SendXt { cmd, .. }
+                if !matches!(source.peek(), Some(DailyStepAction::WaitEvent { .. })) =>
+            {
+                let expected = match cmd.as_str() {
+                    "1008_20170623_dt_1" => "1008_20170623_dt_3",
+                    "62_5" => "62_A",
+                    _ => cmd,
+                };
+                Some(DailyStepAction::WaitEvent {
+                    expected_cmd: expected.to_owned(),
+                    timeout_ms: 6_000,
+                })
+            }
+            _ => None,
+        };
+        result.push(action);
+        result.extend(extra);
+    }
+    result
+}
+
+fn plan_actions(item: DailyItemId, preset: &DailyPresetConfig) -> Vec<DailyStepAction> {
     let count = preset.count.max(1);
     let ratio = preset.ratio;
 

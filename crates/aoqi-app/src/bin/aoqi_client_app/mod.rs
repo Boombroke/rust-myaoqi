@@ -1,3 +1,6 @@
+mod profile;
+mod feedback;
+mod external_page;
 pub mod actions;
 pub mod app;
 pub mod capture;

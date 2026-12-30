@@ -564,7 +564,7 @@ fn draw_telemetry_submetrics(ui: &mut Ui, palette: &ThemePalette, view: &UiViewD
                         .color(palette.text_secondary),
                 );
                 ui.label(
-                    RichText::new(format!("内存斜率 {slope:+.1} MB/分 ({slope_badge})"))
+                    RichText::new(if t.ram_slope_samples < 10 { "内存斜率采样中".to_owned() } else { format!("内存斜率 {slope:+.1} MB/分 ({slope_badge})") })
                         .size(11.0)
                         .strong()
                         .color(slope_color),

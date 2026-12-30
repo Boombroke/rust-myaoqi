@@ -13,6 +13,7 @@
 #[cfg(windows)]
 mod ffi;
 
+pub mod dialogs;
 pub mod dpapi;
 pub mod job;
 pub mod process;

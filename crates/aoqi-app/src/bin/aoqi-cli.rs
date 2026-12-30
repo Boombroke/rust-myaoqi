@@ -183,7 +183,7 @@ enum Commands {
         seconds: u64,
     },
 
-    /// 1080P60 长时间压测：验证零内存增长（斜率）、Avg/P95/P99 帧耗时、GPU 纹理缓存回收与 Pura 自动化吞吐
+    /// 1080P60 长时间压测：测量预热后内存斜率、Avg/P95/P99 帧耗时、GPU 纹理缓存回收与 Pura 自动化吞吐
     SoakStress {
         /// 指定运行根目录
         #[arg(long, value_name = "DIR")]
@@ -1130,11 +1130,10 @@ fn cmd_replay(path: &Path, as_json: bool) -> Result<ExitCode> {
 
 fn format_battle_summary_zh(summary: &BattleSummary) -> String {
     let mut out = String::new();
-    let win_text = match summary.win_flag {
-        Some(1) => "1 (我方胜利)".to_owned(),
-        Some(0) => "0 (我方战败)".to_owned(),
-        Some(other) => format!("{other} (其他)"),
-        None => "未知".to_owned(),
+    let win_text = match summary.victory_a {
+        Some(true) => "A 方胜利",
+        Some(false) => "B 方胜利",
+        None => "未确认",
     };
     let activity_text = summary
         .activity_id
@@ -1159,12 +1158,17 @@ fn format_battle_summary_zh(summary: &BattleSummary) -> String {
         summary.battle_id, summary.cmd
     ));
     out.push_str(&format!(
-        " 活动编号 (Activity)  : {}   | 胜负标志: {}\n",
-        activity_text, win_text
+        " 活动编号 (Activity)  : {}   | 胜负: {}（原始标志 {}）\n",
+        activity_text, win_text, summary.win_flag.map_or_else(|| "-".into(), |w| w.to_string())
     ));
     out.push_str(&format!(" 对阵双方 (A vs B)    : {}  VS  {}\n", player_a, player_b));
+    let alive = |s: Option<aoqi_protocol::TeamSurvival>| {
+        s.map_or_else(|| "未确认".into(), |t| format!("{}/{}", t.alive, t.total))
+    };
+    out.push_str(&format!(" 初始阵容存活 (A vs B): {}  VS  {}\n",
+        alive(summary.survival_a), alive(summary.survival_b)));
     out.push_str(&format!(
-        " 回合 / 行动数        : {} 回合 / {} 次行动\n",
+        " 战报分段 / 行动数    : {} 段 / {} 次行动\n",
         summary.rounds, summary.total_actions
     ));
     out.push_str(&format!(
@@ -1186,7 +1190,7 @@ fn format_battle_summary_zh(summary: &BattleSummary) -> String {
     ));
     out.push_str(&format!(
         " {:<4} {:<5} {:<6} {:<16} {:<10} {:<10} {:<5} {:>14}  {}\n",
-        "#", "回合", "阵营", "行动方", "角色ID", "技能ID", "命中", "总伤害", "标记"
+        "#", "分段", "阵营", "行动方", "角色ID", "技能ID", "命中", "总伤害", "标记"
     ));
     out.push_str(" ----------------------------------------------------------------------\n");
 
@@ -1752,11 +1756,12 @@ fn cmd_soak_stress(
     };
 
     let duration_secs = seconds.max(5);
+    let warmup_cut = (duration_secs as f64 * 0.2).clamp(3.0, 10.0);
     let target_fps = fps.max(1);
     let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(target_fps));
 
     println!("============================================================");
-    println!(" 奥奇传说纯 Rust 1080P60 长时间压测 (aoqi-cli soak-stress)");
+    println!(" 奥奇传说本地合成场景压测 (aoqi-cli soak-stress)");
     println!("============================================================");
     println!(
         "  目标规格 : {}x{} @ {} FPS | 预设={} ({:?}) | CAS={} | 插帧={}",
@@ -1772,7 +1777,7 @@ fn cmd_soak_stress(
         "  图形设备 : {} (low_power={})",
         adapter_label, settings.performance.low_power_gpu
     );
-    println!("  持续时长 : {} 秒 (含 5s 预热期 + 稳态内存斜率回归)", duration_secs);
+    println!("  持续时长 : {} 秒 (内存统计排除前 {warmup_cut:.1}s)", duration_secs);
 
     // Warm up SWF loading & shader compilation.
     for _ in 0..10 {
@@ -1794,7 +1799,6 @@ fn cmd_soak_stress(
     let mut sec_frame_ms: Vec<f64> = Vec::with_capacity(128);
     let mut mem_samples: Vec<(f64, f64, f64)> = Vec::new(); // (elapsed_s, private_mb, ws_mb)
     let mut total_frames: u64 = 0;
-    let mut total_swf_frames: u64 = 0;
     let mut total_daily_cycles: u64 = 0;
     let mut total_packets_fed: u64 = 0;
 
@@ -1803,7 +1807,8 @@ fn cmd_soak_stress(
     let mut last_tick = start;
     let mut last_sec_log = start;
     let mut sec_frames: u64 = 0;
-    let mut sec_swf_before: u64 = engine.low_spec_state().swf_rendered_frames;
+    let initial_swf_frames = engine.low_spec_state().swf_rendered_frames;
+    let mut sec_swf_before = initial_swf_frames;
 
     // Kick off continuous DailyEngine churn during the soak test to stress automation state machines.
     hub.start_daily(aoqi_protocol::DailyPresetConfig::default());
@@ -1827,9 +1832,9 @@ fn cmd_soak_stress(
         if report.rendered {
             total_frames += 1;
             sec_frames += 1;
-            all_frame_ms.push(frame_work_ms);
-            sec_frame_ms.push(frame_work_ms);
         }
+        all_frame_ms.push(frame_work_ms);
+        sec_frame_ms.push(frame_work_ms);
 
         // Feed synthetic official Xt frames + drive DailyEngine to stress PacketTap & WorldStateStore.
         let frame_idx = (total_packets_fed as usize) % sample_xt_frames.len();
@@ -1849,7 +1854,6 @@ fn cmd_soak_stress(
             let swf_now = engine.low_spec_state().swf_rendered_frames;
             let swf_delta = swf_now.saturating_sub(sec_swf_before);
             sec_swf_before = swf_now;
-            total_swf_frames += swf_delta;
 
             let disp_fps = sec_frames as f64 / sec_elapsed.as_secs_f64();
             let swf_fps = swf_delta as f64 / sec_elapsed.as_secs_f64();
@@ -1913,17 +1917,19 @@ fn cmd_soak_stress(
 
     let total_elapsed = start.elapsed().as_secs_f64().max(0.001);
     let achieved_fps = total_frames as f64 / total_elapsed;
+    let total_swf_frames = engine.low_spec_state().swf_rendered_frames.saturating_sub(initial_swf_frames);
     let achieved_swf_fps = total_swf_frames as f64 / total_elapsed;
     let (avg_ms, p50_ms, p95_ms, p99_ms, max_ms) = full_percentile_stats(&all_frame_ms);
 
-    // Post-warmup linear regression slope (after first 5 seconds) to verify ZERO memory growth.
-    let warmup_cut = (duration_secs as f64 * 0.2).clamp(3.0, 10.0);
+    // Exclude the initial warmup window from the short-term trend.
     let post_warmup: Vec<(f64, f64)> = mem_samples
         .iter()
         .filter(|(t, _, _)| *t >= warmup_cut)
         .map(|(t, p, _)| (*t, *p))
         .collect();
     let slope_mb_per_min = linear_regression_slope_per_min(&post_warmup);
+    let enough_samples = post_warmup.len() >= 10 && post_warmup.iter().all(|(_, m)| *m > 0.0);
+    let frame_budget_ms = 1000.0 / f64::from(target_fps);
 
     let start_priv = mem_samples.first().map(|x| x.1).unwrap_or(0.0);
     let warmup_priv = post_warmup.first().map(|x| x.1).unwrap_or(start_priv);
@@ -1947,13 +1953,13 @@ fn cmd_soak_stress(
     }
 
     println!();
-    println!("---------------- 1080P60 长时间压测验收报告 ----------------");
+    println!("---------------- 本地合成 SWF 压测（无实服交互） ----------------");
     println!(
-        "  显示合成帧率 : {:.2} FPS (目标 {} FPS) | SWF 实际渲染: {:.2} FPS",
+        "  引擎输出帧率 : {:.2} FPS (目标 {} FPS) | SWF 实际渲染: {:.2} FPS",
         achieved_fps, target_fps, achieved_swf_fps
     );
     println!(
-        "  单帧工作耗时 : Avg={:.2}ms | P50={:.2}ms | P95={:.2}ms | P99={:.2}ms | Max={:.2}ms (60FPS预算=16.67ms)",
+        "  单帧工作耗时 : Avg={:.2}ms | P50={:.2}ms | P95={:.2}ms | P99={:.2}ms | Max={:.2}ms (目标预算={frame_budget_ms:.2}ms)",
         avg_ms, p50_ms, p95_ms, p99_ms, max_ms
     );
     println!(
@@ -1961,8 +1967,9 @@ fn cmd_soak_stress(
         start_priv, warmup_priv, end_priv, peak_priv, end_ws
     );
     println!(
-        "  稳态增长斜率 : {:+.2} MB/min (零泄漏判定线: <= +2.0 MB/min)",
-        slope_mb_per_min
+        "  预热后内存   : {} ({} 个样本，仅供趋势参考)",
+        if enough_samples { format!("{slope_mb_per_min:+.2} MB/min") } else { "有效样本不足".into() },
+        post_warmup.len()
     );
     println!(
         "  GPU / GC 状态: 纹理={} ({:.1} MB) | 网格={} ({:.1} MB) | GC轮次={} | 回收网格={} 位图={}",
@@ -1975,8 +1982,9 @@ fn cmd_soak_stress(
         final_diag.evicted_bitmaps_total
     );
     println!(
-        "  自动化吞吐   : AMF3/Xt 解码={} 条 | 一键日常满轮={} 轮 | WorldTasks={}",
+        "  离线模拟     : 注入={} 条 | 解码={} 条 | 模拟日常重启={} 次 | WorldTasks={}",
         total_packets_fed,
+        packet_tap.stats().decoded_packets,
         total_daily_cycles,
         hub.world_snapshot().tasks.len()
     );
@@ -1984,16 +1992,16 @@ fn cmd_soak_stress(
         println!("  CSV 导出     : {}", csv.display());
     }
 
-    let fps_ok = !use_gpu || achieved_fps >= (target_fps as f64) * 0.92;
-    let mem_ok = slope_mb_per_min <= 2.0 && (end_priv - warmup_priv) <= 16.0;
-    let latency_ok = !use_gpu || p95_ms <= 16.67;
+    let fps_ok = !use_gpu || (total_swf_frames > 0 && achieved_fps >= (target_fps as f64) * 0.92);
+    let mem_ok = enough_samples && slope_mb_per_min <= 2.0 && (end_priv - warmup_priv) <= 16.0;
+    let latency_ok = p95_ms <= frame_budget_ms;
 
     println!(
         "  综合压测结论 : {}",
         if fps_ok && mem_ok && latency_ok {
-            "PASS (1080P60 丝滑达标 & 零内存增长!)"
+            "PASS (本次合成场景在阈值内)"
         } else {
-            "WARN (请检查帧率/耗时/内存斜率指标)"
+            "WARN (样本不足或指标超出阈值)"
         }
     );
 
@@ -2732,7 +2740,10 @@ mod tests {
             total_damage_dealt_b: 35_521_300,
             crit_hits: 7,
             block_hits: 5,
-            win_flag: Some(1),
+            win_flag: Some(0),
+            victory_a: Some(true),
+            survival_a: Some(aoqi_protocol::TeamSurvival { alive: 4, total: 5 }),
+            survival_b: Some(aoqi_protocol::TeamSurvival { alive: 0, total: 1 }),
             buff_pool_count: 68,
             turn_log: turns,
         };
@@ -2742,7 +2753,8 @@ mod tests {
         assert!(text.contains("4807"));
         assert!(text.contains("开心飞蛾"));
         assert!(text.contains("守关Boss"));
-        assert!(text.contains("我方胜利"));
+        assert!(text.contains("A 方胜利"));
+        assert!(text.contains("4/5  VS  0/1"));
         assert!(text.contains("3,757,030"));
         assert!(text.contains("35,521,300"));
         assert!(text.contains("暴击 7 次"));

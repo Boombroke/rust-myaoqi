@@ -4,13 +4,13 @@
 use aoqi_protocol::{
     classify_resource_name, ExchangeShopId, ResourceCategory, SHOP_CATALOG_ITEMS,
 };
-use egui::{Button, ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::state::{ResourceSubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
     card, card_with_header_actions, danger_button, mini_action_button, primary_button,
-    secondary_button, status_pill, tag_badge, toggle_row,
+    secondary_button, status_pill, tag_badge,
 };
 
 pub fn draw(
@@ -283,46 +283,17 @@ fn draw_cultivation_and_exchange(
 ) {
     // 1. 养成详情检查
     card(ui, palette, Some("养成详情检查"), None, |ui| {
-        const SCOPES: [&str; 4] = ["全部", "仅背包", "仅普通仓库", "仅精英仓库"];
-        let scope_idx = (state.cultivation_scope as usize).min(SCOPES.len() - 1);
+        ui.label(RichText::new("按本地目标计算差额。只收到全队总战力时，单只精灵显示待同步。").size(11.5).color(palette.text_secondary));
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("检查范围").size(11.5).color(palette.text_secondary));
-            ComboBox::from_id_salt("aoqi_cult_scope")
-                .width(120.0)
-                .selected_text(SCOPES[scope_idx])
-                .show_ui(ui, |ui| {
-                    for (i, &lbl) in SCOPES.iter().enumerate() {
-                        ui.selectable_value(&mut state.cultivation_scope, i as u8, lbl);
-                    }
-                });
-            if primary_button(ui, palette, "开始检查").clicked() {
-                actions.push(UiAction::StartCultivationCheck {
-                    scope: state.cultivation_scope,
-                    shenyun_only: state.cultivation_shenyun_only,
-                    accept_zhansheng: state.cultivation_accept_zhansheng,
-                });
+            ui.label("单只目标战力");
+            ui.add(DragValue::new(&mut state.cultivation_target).range(1..=u32::MAX).speed(100));
+            if primary_button(ui, palette, "检查当前阵容").clicked() {
+                actions.push(UiAction::StartCultivationCheck(state.cultivation_target));
             }
         });
-
-        ui.add_space(3.0);
-        toggle_row(
-            ui,
-            palette,
-            "仅检查神运及以上时代",
-            None,
-            &mut state.cultivation_shenyun_only,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "认可战圣／魔皇／霸气",
-            Some("判定终极完美战力时将战圣/魔皇/霸气视作已达标"),
-            &mut state.cultivation_accept_zhansheng,
-        );
-
         if view.world.cultivation_results.is_empty() {
             ui.label(
-                RichText::new("点击「开始检查」查看当前范围精灵的完美/超完美/终极完美战力缺口。")
+                RichText::new("请先在游戏内打开阵型。")
                     .size(11.0)
                     .color(palette.text_muted),
             );
@@ -406,6 +377,7 @@ fn draw_cultivation_and_exchange(
             });
 
             ui.add_space(4.0);
+            ui.label(RichText::new("本地参考目录，实际价格与余量以游戏为准").size(11.5).color(palette.warning));
             let items: Vec<_> = SHOP_CATALOG_ITEMS
                 .iter()
                 .filter(|it| it.shop == state.selected_shop)
@@ -435,6 +407,12 @@ fn draw_cultivation_and_exchange(
                         .inner_margin(Margin::symmetric(7, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let status = match view.world.shop_offers.iter().find(|o| o.shop==item.shop && o.item_id==item.id) {
+                                Some(o) if o.matches(item, state.shop_buy_count, aoqi_telemetry::unix_millis()) => format!("已核价 · 剩余 {}",o.remaining),
+                                Some(_) => "价格不符、数量超限或报价过期".into(),
+                                None => "等待核对价格与余量".into(),
+                            };
+                            ui.label(RichText::new(status).size(11.5).color(palette.text_secondary));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -458,12 +436,14 @@ fn draw_cultivation_and_exchange(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if mini_action_button(ui, palette, "确认兑换").clicked() {
+                                        let offer=view.world.shop_offers.iter().find(|o| o.shop==item.shop && o.item_id==item.id);
+                                        let available=offer.is_some_and(|o|o.matches(item,state.shop_buy_count,aoqi_telemetry::unix_millis()));
+                                        if ui.add_enabled_ui(available,|ui| mini_action_button(ui,palette,"核对兑换")).inner.clicked() {
                                             actions.push(UiAction::ExchangeShopItem {
                                                 shop: item.shop,
                                                 item_id: item.id,
                                                 item_name: item.name.to_owned(),
-                                                count: state.shop_buy_count.clamp(1, item.limit.max(1)),
+                                                count: state.shop_buy_count,
                                             });
                                         }
                                     },

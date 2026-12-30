@@ -1,7 +1,4 @@
-//! Tab 3 — 刷关队列 (100% aligned with MyPura 2.0.1 smart grind & queue:
-//! 录制常规 / 录制重置 / 一键送死, 挂机（无窗口） / 系统提示 / 语音提示 / 自动补充灵骑 / 医院回血,
-//! smart stop conditions 刷满次数 / 不限次数 / 胜利即停 / 存活条件 / 特征条件 / 获得物品,
-//! in the approved Aoqi blue-gold compact layout).
+//! Battle queue, single-stage controls and replay inspector.
 
 use aoqi_protocol::{
     GrindAction, PacketRecordMode, QueueRunState, QueueStage, QueueStopCondition,
@@ -56,6 +53,8 @@ pub fn draw(
                 )
                 .clicked()
             {
+                state.confirm_stage_reset = None;
+                state.confirm_single_stage = None;
                 state.grind_sub_tab = sub;
             }
         }
@@ -131,15 +130,15 @@ pub fn draw(
                     }
                 }
 
-                if secondary_button(ui, palette, "重置进度")
+                if q_snap.state != QueueRunState::Running && secondary_button(ui, palette, "重置进度")
                     .on_hover_text("将所有阶段计数重置回第 1 阶段")
                     .clicked()
                 {
                     actions.push(UiAction::ResetQueueProgress);
                 }
 
-                if secondary_button(ui, palette, "恢复断点")
-                    .on_hover_text("从上次自动保存的断点继续刷关")
+                if q_snap.state != QueueRunState::Running && secondary_button(ui, palette, "恢复断点")
+                    .on_hover_text("读取上次进度，核对后手动继续")
                     .clicked()
                 {
                     actions.push(UiAction::RecoverQueueCheckpoint);
@@ -317,11 +316,8 @@ pub fn draw(
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
-                ui.checkbox(
-                    &mut view.settings.queue.auto_ride_charge,
-                    RichText::new("自动补充灵骑").size(11.5).color(palette.text_primary),
-                )
-                .on_hover_text("刷关期间自动检查并补充灵骑充能");
+                ui.label(RichText::new("灵骑请手动充能").size(12.0).color(palette.text_secondary))
+                    .on_hover_text("未确认充能状态和资源消耗，自动补充暂不可用");
                 ui.checkbox(
                     &mut view.settings.queue.hospital_heal,
                     RichText::new("医院回血").size(11.5).color(palette.text_primary),
@@ -424,11 +420,7 @@ pub fn draw(
                                     } else {
                                         state.new_stage_name.trim().to_owned()
                                     };
-                                    let target = if state.new_stage_target.trim().is_empty() {
-                                        "ChallengeExtensionV2/1024_1".to_owned()
-                                    } else {
-                                        state.new_stage_target.trim().to_owned()
-                                    };
+                                    let target = state.new_stage_target.trim().to_owned();
                                     let mut stage =
                                         QueueStage::new(name, state.new_stage_action, target);
                                     stage.id = format!(
@@ -463,7 +455,7 @@ pub fn draw(
 
             if cur_count == 0 {
                 ui.label(
-                    RichText::new("队列为空，可点击「+ 加入队尾」或使用上方「录制常规」。")
+                    RichText::new("队列为空，请先点击「+ 加入队尾」添加阶段。")
                         .size(11.5)
                         .color(palette.text_muted),
                 );
@@ -627,7 +619,7 @@ pub fn draw(
                             let hint = match stage.stop_condition {
                                 QueueStopCondition::AliveExpr => "全活 / 全死 / rounds<=2",
                                 QueueStopCondition::TraitExpr => "如 damage>=5000000 && crit>=3",
-                                QueueStopCondition::OnDropItem => "输入目标掉落物品名称或ID",
+                                QueueStopCondition::OnDropItem => "输入资源面板中的完整名称",
                                 _ => "",
                             };
                             ui.horizontal(|ui| {
@@ -638,15 +630,24 @@ pub fn draw(
                                         .hint_text(hint),
                                 );
                             });
+                            if stage.condition_expr.to_ascii_lowercase().contains("rounds") {
+                                ui.label(RichText::new("rounds 统计战报中的全部分段，包含空段。")
+                                    .size(12.0).color(palette.text_secondary));
+                            }
                             if stage.stop_condition == QueueStopCondition::AliveExpr {
+                                ui.label(RichText::new("按 A 方初始阵容最后一次生命值判定，缺记录即暂停。")
+                                    .size(12.0).color(palette.text_secondary));
                                 ui.horizontal(|ui| {
-                                    if mini_action_button(ui, palette, "设为当前全活").clicked() {
+                                    if mini_action_button(ui, palette, "全活").clicked() {
                                         stage.condition_expr = "全活".to_owned();
                                     }
-                                    if mini_action_button(ui, palette, "设为当前全死").clicked() {
+                                    if mini_action_button(ui, palette, "全死").clicked() {
                                         stage.condition_expr = "全死".to_owned();
                                     }
                                 });
+                            } else if stage.stop_condition == QueueStopCondition::OnDropItem {
+                                ui.label(RichText::new("按挑战前后同名库存增加判定，不区分来源。库存未同步时暂停，次数为上限。")
+                                    .size(12.0).color(palette.warning));
                             }
                         }
 
@@ -704,7 +705,54 @@ fn draw_single_grind_controls(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let target_idx = view.settings.queue.stages.len().saturating_sub(1);
+    state.single_stage_index = state.single_stage_index.min(view.settings.queue.stages.len().saturating_sub(1));
+    let snapshot = &view.automation.queue;
+    card(ui, palette, Some("单关挑战"), None, |ui| {
+        if view.settings.queue.stages.is_empty() {
+            ui.label("请先在「刷关队列」添加关卡。");
+            return;
+        }
+        ComboBox::from_id_salt("single_stage")
+            .width(ui.available_width().min(310.0))
+            .selected_text(&view.settings.queue.stages[state.single_stage_index].name)
+            .show_ui(ui, |ui| {
+                for (i, stage) in view.settings.queue.stages.iter().enumerate() {
+                    if ui.selectable_value(&mut state.single_stage_index, i, format!("#{}  {}", i + 1, stage.name)).changed() {
+                        state.confirm_single_stage = None;
+                    }
+                }
+            });
+        let stage = &view.settings.queue.stages[state.single_stage_index];
+        let limit = if stage.effective_stop_condition() == QueueStopCondition::Unlimited {
+            "不限次数".to_string()
+        } else {
+            format!("最多 {} 次", stage.repeat)
+        };
+        ui.label(format!("{}  ·  {}  ·  {}", stage.effective_stop_condition().label_zh(), limit,
+            stage.recorded_summary().unwrap_or_else(|| "尚未录制".to_owned())));
+        if !snapshot.last_message.is_empty() {
+            ui.label(&snapshot.last_message);
+        }
+        if matches!(snapshot.state, QueueRunState::Running | QueueRunState::Failed | QueueRunState::Paused) {
+            if danger_button(ui, palette, "停止当前队列").clicked() {
+                actions.push(UiAction::CancelQueue);
+            }
+        } else if state.confirm_single_stage == Some(state.single_stage_index) {
+            ui.label(RichText::new("连续挑战可能消耗次数和资源，确认只运行此关？").color(palette.warning));
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, palette, "确认开始").clicked() {
+                    state.confirm_single_stage = None;
+                    actions.push(UiAction::StartSingleQueue(state.single_stage_index));
+                }
+                if secondary_button(ui, palette, "取消").clicked() {
+                    state.confirm_single_stage = None;
+                }
+            });
+        } else if primary_button(ui, palette, "只刷当前关卡").clicked() {
+            state.confirm_single_stage = Some(state.single_stage_index);
+        }
+    });
+    let target_idx = state.single_stage_index;
     let rec_normal = matches!(state.record_mode, PacketRecordMode::NormalChallenge(_));
     let rec_reset = matches!(state.record_mode, PacketRecordMode::ResetAction(_));
 
@@ -761,10 +809,21 @@ fn draw_single_grind_controls(
         ui.horizontal_wrapped(|ui| {
             for grp in 1u8..=3 {
                 if mini_action_button(ui, palette, &format!("重置第{grp}组小关")).clicked() {
-                    actions.push(UiAction::ResetSpecialStage(grp));
+                    state.confirm_stage_reset = Some(grp);
                 }
             }
         });
+        if let Some(grp) = state.confirm_stage_reset {
+            ui.horizontal_wrapped(|ui| {
+                if danger_button(ui, palette, &format!("确认消耗 3000 金币重置第 {grp} 组")).clicked() {
+                    state.confirm_stage_reset = None;
+                    actions.push(UiAction::ResetSpecialStage(grp));
+                }
+                if secondary_button(ui, palette, "取消").clicked() {
+                    state.confirm_stage_reset = None;
+                }
+            });
+        }
     });
 
     ui.add_space(6.0);
@@ -775,14 +834,14 @@ fn draw_single_grind_controls(
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("送死宠物").size(11.0).color(palette.text_secondary));
+                ui.label(RichText::new("核对精灵").size(12.0).color(palette.text_secondary));
                 ui.add(
                     DragValue::new(&mut view.settings.queue.suicide_pet_id)
                         .range(0..=999_999)
                         .prefix("ID: "),
                 );
                 ui.end_row();
-                ui.label(RichText::new("送死间隔").size(11.0).color(palette.text_secondary));
+                ui.label(RichText::new("开始前等待").size(12.0).color(palette.text_secondary));
                 ui.add(
                     DragValue::new(&mut view.settings.queue.suicide_interval_ms)
                         .range(200..=10_000)
@@ -791,8 +850,8 @@ fn draw_single_grind_controls(
                 ui.end_row();
             });
         ui.label(
-            RichText::new("宠物 ID 填 0 表示：不指定（按阵型原样送死）。使用前请先在「设置」中关闭自动回血！")
-                .size(10.0)
+            RichText::new("填写精灵 ID 后仅在该精灵单独上阵时允许启动。填 0 跳过核对。请先关闭自动回血和医院回血。")
+                .size(12.0)
                 .color(palette.text_muted),
         );
         ui.add_space(4.0);

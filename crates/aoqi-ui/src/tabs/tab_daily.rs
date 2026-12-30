@@ -1,11 +1,9 @@
-//! Tab 3 — 日常 (1:1 aligned with MyPura 2.0.1:
-//! 3 sub-tabs 「活跃」19项+预选/全选/全不选/设为预选/进服自动+捐赠无敌确认 ·
-//! 「宝库」超能宝库 经典/百变1..12/传奇 · 「熔炉」19种传说石3原料炼化与精确校验).
+//! Daily selection, request confirmation, server feedback, vault and furnace.
 
 use aoqi_protocol::{
     validate_furnace_recipe, DailyItemId, DailyItemProgress, TaskRunStatus, BEAST_DOOR_LABELS,
     FARM_TIER_LABELS, LEGEND_STONE_NAMES, RATIO_COLOR_LABELS, TRAINING_TYPE_LABELS,
-    TREASURE_VAULT_MODES,
+    QueueRunState, TREASURE_VAULT_MODES,
 };
 use egui::{Button, ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
@@ -58,15 +56,19 @@ pub fn draw(
                 .clicked()
             {
                 state.daily_sub_tab = sub;
+                state.daily_confirmation = None;
             }
         }
     });
     ui.add_space(6.0);
 
+    if !view.automation.socket_connected || state.daily_confirmation.as_ref() != Some(&view.settings.daily_preset) {
+        state.daily_confirmation = None;
+    }
     match state.daily_sub_tab {
         DailySubTab::Active => draw_daily_active(ui, palette, state, view, actions),
-        DailySubTab::Vault => draw_treasure_vault(ui, palette, view, actions),
-        DailySubTab::Furnace => draw_legend_furnace(ui, palette, view, actions),
+        DailySubTab::Vault => draw_treasure_vault(ui, palette, state, view, actions),
+        DailySubTab::Furnace => draw_legend_furnace(ui, palette, state, view, actions),
     }
 }
 
@@ -78,12 +80,20 @@ fn draw_daily_active(
     actions: &mut Vec<UiAction>,
 ) {
     let daily = &view.automation.daily;
+    let queue_busy = matches!(
+        view.automation.queue.state,
+        QueueRunState::Running | QueueRunState::Paused
+    );
     let (badge_color, badge_text) = if daily.active && daily.paused {
         (palette.warning, "已暂停")
     } else if daily.active {
         (palette.success, "执行中")
     } else if daily.total > 0 && daily.completed == daily.total {
         (palette.accent, "已完成")
+    } else if daily.failed > 0 {
+        (palette.danger, "未确认")
+    } else if daily.total > 0 {
+        (palette.warning, "已停止")
     } else {
         (palette.text_muted, "待机")
     };
@@ -106,15 +116,16 @@ fn draw_daily_active(
         |ui, ()| {
             ui.horizontal(|ui| {
                 if !daily.active {
-                    if primary_button(ui, palette, "开始执行").clicked() {
-                        if view.settings.daily_preset.items.contains(&DailyItemId::Donate)
-                            && !state.daily_confirm_donate_pending
-                        {
-                            state.daily_confirm_donate_pending = true;
-                        } else {
-                            state.daily_confirm_donate_pending = false;
-                            actions.push(UiAction::StartDaily);
+                    let ready = view.automation.socket_connected && !view.automation.story.active && !queue_busy
+                        && !view.settings.daily_preset.items.is_empty();
+                    ui.add_enabled_ui(ready && state.daily_confirmation.is_none(), |ui| {
+                        if primary_button(ui, palette, "核对并执行").clicked() {
+                            state.daily_confirmation = Some(view.settings.daily_preset.clone());
                         }
+                    });
+                    if view.automation.socket_connected && view.world.tasks.is_empty()
+                        && secondary_button(ui, palette, "同步任务").clicked() {
+                        actions.push(UiAction::RefreshStoryTasks);
                     }
                 } else if daily.paused {
                     if primary_button(ui, palette, "继续日常").clicked() {
@@ -141,8 +152,22 @@ fn draw_daily_active(
                 });
             });
 
-            // Exact MyPura confirmation guard for 联盟-捐赠无敌
-            if state.daily_confirm_donate_pending {
+            if let Some(p) = daily.items.iter().find(|p| matches!(p.status, TaskRunStatus::Running | TaskRunStatus::Failed)) {
+                ui.colored_label(if daily.failed > 0 { palette.warning } else { palette.text_secondary }, &p.message);
+            } else if !view.automation.socket_connected {
+                ui.colored_label(palette.text_secondary, "进入服务器后可执行日常。");
+            } else if view.automation.story.active {
+                ui.colored_label(palette.warning, "请等待剧情执行结束。");
+            } else if queue_busy {
+                ui.colored_label(palette.warning, "刷关队列仍在运行或暂停，停止后可执行日常。");
+            }
+
+            if daily.active || view.automation.story.active || queue_busy {
+                state.daily_confirmation = None;
+            }
+            if state.daily_confirmation.is_some() {
+                let cfg = &view.settings.daily_preset;
+                let names = cfg.items.iter().map(|item| item.label_zh()).collect::<Vec<_>>().join("、");
                 ui.add_space(4.0);
                 Frame::new()
                     .fill(palette.canvas_bg)
@@ -151,24 +176,24 @@ fn draw_daily_active(
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("确认联盟捐赠：「联盟-捐赠无敌」会消耗珍稀资源，请核对所选项目，误选时请取消。")
-                                .size(10.5)
+                            RichText::new(format!("将执行 {names}。\n次数设置 {}，竞技场 {} 次。购买、捐赠、出售和挑战可能消耗资源。未收到确认时会停止。", cfg.count, cfg.arena))
+                                .size(12.0)
                                 .color(palette.warning),
                         );
                         ui.horizontal(|ui| {
                             if danger_button(ui, palette, "确认执行").clicked() {
-                                state.daily_confirm_donate_pending = false;
+                                state.daily_confirmation = None;
                                 actions.push(UiAction::StartDaily);
                             }
                             if secondary_button(ui, palette, "取消").clicked() {
-                                state.daily_confirm_donate_pending = false;
+                                state.daily_confirmation = None;
                             }
                         });
                     });
             }
 
             ui.add_space(4.0);
-            let total = daily.total.max(view.settings.daily_preset.items.len() as u32);
+            let total = if daily.run_id.is_some() { daily.total } else { view.settings.daily_preset.items.len() as u32 };
             let frac = if total > 0 {
                 daily.completed as f32 / total as f32
             } else {
@@ -178,7 +203,7 @@ fn draw_daily_active(
                 ui,
                 palette,
                 frac,
-                &format!("进度 {}/{}", daily.completed, total),
+                &format!("已确认 {}/{}", daily.completed, total),
                 if daily.paused {
                     palette.warning
                 } else {
@@ -190,10 +215,13 @@ fn draw_daily_active(
             toggle_row(
                 ui,
                 palette,
-                "进服自动项目",
-                Some("登录进入服务器后自动执行已勾选的日常预选项目"),
+                "进服自动执行联盟签到",
+                Some("仅在已勾选联盟签到并首次同步任务后触发。消费项目需手动确认。"),
                 &mut view.settings.daily_preset.auto_run_on_login,
             );
+            if view.settings.daily_preset.auto_run_on_login && !view.settings.daily_preset.items.contains(&DailyItemId::Sign) {
+                ui.colored_label(palette.warning, "未勾选「联盟-签到」，进服后不会执行。");
+            }
         },
     );
 
@@ -341,7 +369,7 @@ fn draw_daily_active(
         });
 
         ui.add_space(4.0);
-        let ratio_sum: u32 = cfg.ratio.iter().sum();
+        let ratio_sum: u64 = cfg.ratio.iter().copied().map(u64::from).sum();
         let ratio_color = if ratio_sum == 100 {
             palette.success
         } else {
@@ -374,12 +402,13 @@ fn draw_daily_active(
 fn draw_treasure_vault(
     ui: &mut Ui,
     palette: &ThemePalette,
+    state: &mut UiState,
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("超能宝库"), None, |ui| {
         ui.label(
-            RichText::new("*图为最新版\"超能宝库\"百变阵一阵通阵型，可按模式直接进入或自动挑战。")
+            RichText::new("选择模式后可请求进入。挑战会消耗次数，结果请在游戏内核对。")
                 .size(10.5)
                 .color(palette.text_secondary),
         );
@@ -425,24 +454,32 @@ fn draw_treasure_vault(
         });
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.add_enabled_ui(view.automation.socket_connected, |ui| ui.horizontal(|ui| {
             if primary_button(ui, palette, "打开超能宝库").clicked() {
                 actions.push(UiAction::OpenTreasureVault(
                     view.settings.daily_preset.vault_mode,
                 ));
             }
-            if secondary_button(ui, palette, "一键挑战/扫荡").clicked() {
-                actions.push(UiAction::ChallengeTreasureVault(
-                    view.settings.daily_preset.vault_mode,
-                ));
+            let cfg = &view.settings.daily_preset;
+            if state.daily_confirmation.as_ref() == Some(cfg) {
+                if danger_button(ui, palette, "确认挑战").clicked() {
+                    state.daily_confirmation = None;
+                    actions.push(UiAction::ChallengeTreasureVault(cfg.vault_mode));
+                }
+                if secondary_button(ui, palette, "取消").clicked() {
+                    state.daily_confirmation = None;
+                }
+            } else if secondary_button(ui, palette, "挑战").clicked() {
+                state.daily_confirmation = Some(cfg.clone());
             }
-        });
+        }));
     });
 }
 
 fn draw_legend_furnace(
     ui: &mut Ui,
     palette: &ThemePalette,
+    state: &mut UiState,
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -505,17 +542,29 @@ fn draw_legend_furnace(
         ui.add_space(3.0);
         if ui
             .add_enabled(
-                validation.is_ok(),
+                validation.is_ok() && view.automation.socket_connected && state.daily_confirmation.as_ref() != Some(cfg),
                 Button::new(RichText::new("开始炼化").size(11.5).strong().color(palette.on_accent))
                     .fill(palette.accent)
                     .corner_radius(CornerRadius::same(5)),
             )
             .clicked()
         {
-            actions.push(UiAction::RunLegendFurnace {
-                sources: cfg.furnace_sources,
-                target: cfg.furnace_target,
-                repeat: cfg.furnace_repeat.max(1),
+            state.daily_confirmation = Some(cfg.clone());
+        }
+        if state.daily_confirmation.as_ref() == Some(cfg) && validation.is_ok() {
+            ui.colored_label(palette.warning, format!("将消耗所选原料，炼化 {} 次。结果请在游戏内核对。", cfg.furnace_repeat));
+            ui.horizontal(|ui| {
+                if danger_button(ui, palette, "确认炼化").clicked() {
+                    state.daily_confirmation = None;
+                    actions.push(UiAction::RunLegendFurnace {
+                        sources: cfg.furnace_sources,
+                        target: cfg.furnace_target,
+                        repeat: cfg.furnace_repeat,
+                    });
+                }
+                if secondary_button(ui, palette, "取消").clicked() {
+                    state.daily_confirmation = None;
+                }
             });
         }
     });
@@ -566,4 +615,94 @@ fn draw_compact_daily_item(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LoginPhase, StageLoad};
+    use aoqi_config::{AppSettings, HardwareProfile};
+    use aoqi_protocol::AutomationStatusSnapshot;
+    use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    // Drive the actual egui controls without connecting to a game server.
+    fn click_button(
+        ctx: &Context,
+        settings: &mut AppSettings,
+        state: &mut UiState,
+        connected: bool,
+        label: &str,
+    ) -> Vec<UiAction> {
+        let automation = AutomationStatusSnapshot { socket_connected: connected, ..Default::default() };
+        let mut actions = Vec::new();
+        let mut render = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400., 900.))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let palette = ThemePalette::for_theme(settings.display.theme);
+                let mut view = UiViewData {
+                    external_page: None,
+                    settings, automation: &automation,
+                    hardware: &HardwareProfile::from_specs(8192, 4),
+                    telemetry: &Default::default(), world: &Default::default(),
+                    ram_series: &[], fps_series: &[], recent_logs: &[], recent_ei_calls: &[],
+                    recent_packets: &[], stage_texture: None, stage_load: StageLoad::Ready,
+                    login_phase: LoginPhase::Idle, pending_login_url: None, login_status_text: "",
+                    saved_replays: &[], formations: &[], toast_message: None,
+                };
+                draw(ui, &palette, state, &mut view, &mut actions);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let shapes = render(vec![]);
+        let pos = shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing control {label}"));
+        let button = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        render(vec![Event::PointerMoved(pos), button(true), button(false)]);
+        actions
+    }
+
+    #[test]
+    fn daily_confirmation_cannot_be_bypassed_by_reclick_or_parameter_edits() {
+        let ctx = Context::default();
+        let mut state = UiState::new();
+        let mut settings = AppSettings::default();
+        settings.daily_preset.items = vec![DailyItemId::Donate];
+        let mut click = |label, connected, settings: &mut AppSettings| {
+            click_button(&ctx, settings, &mut state, connected, label)
+        };
+        assert!(click("核对并执行", false, &mut settings).is_empty());
+        assert!(click("核对并执行", true, &mut settings).is_empty());
+        assert!(click("核对并执行", true, &mut settings).is_empty());
+        settings.daily_preset.count = 2;
+        assert!(click("核对并执行", true, &mut settings).is_empty());
+        assert!(click("取消", true, &mut settings).is_empty());
+        assert!(click("核对并执行", true, &mut settings).is_empty());
+        assert_eq!(click("确认执行", true, &mut settings), vec![UiAction::StartDaily]);
+    }
+
+    #[test]
+    fn vault_and_furnace_wait_for_explicit_confirmation() {
+        let mut state = UiState::new();
+        let mut settings = AppSettings::default();
+        for (tab, label, confirmation, expected) in [
+            (DailySubTab::Vault, "挑战", "确认挑战", UiAction::ChallengeTreasureVault(0)),
+            (DailySubTab::Furnace, "开始炼化", "确认炼化", UiAction::RunLegendFurnace {
+                sources: [0, 1, 2], target: 7, repeat: 1,
+            }),
+        ] {
+            let ctx = Context::default();
+            state.daily_sub_tab = tab;
+            assert!(click_button(&ctx, &mut settings, &mut state, true, label).is_empty());
+            assert_eq!(click_button(&ctx, &mut settings, &mut state, true, confirmation), vec![expected]);
+        }
+    }
 }

@@ -1,20 +1,18 @@
 //! Central Game Stage viewport:
 //! - Aspect-ratio-preserving `960:560` (or fill) embedded Flash MovieView texture
 //! - Ultra-low-power **Zen 熄屏挂机仪表盘** when 0-FPS headless mode is active
-//! - Non-blocking floating glass banner when SWF triggers `showWebLogin`
+//! - Loading, login and retry states driven by the root movie and browser events
 //! - Non-intrusive toast banner for instant action feedback
 
-use aoqi_protocol::{format_duration_secs, format_mb, EngineState, PerformancePreset, QueueRunState};
+use aoqi_protocol::{format_duration_secs, format_mb, PerformancePreset, QueueRunState};
 use egui::{
-    Align, Align2, Button, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Button, CentralPanel, Color32, CornerRadius, FontId, Frame, Margin, Mesh, Painter,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
 };
 
-use crate::state::{UiAction, UiFrameOutput, UiState, UiViewData};
+use crate::state::{LoginPhase, StageLoad, UiAction, UiFrameOutput, UiState, UiViewData};
 use crate::theme::ThemePalette;
-use crate::widgets::{
-    metric_tile, primary_button, progress_ring, secondary_button, status_pill,
-};
+use crate::widgets::{metric_tile, progress_ring, status_pill};
 
 /// Official Aoqi Flash stage native aspect ratio (`960 / 560`).
 pub const STAGE_ASPECT_RATIO: f32 = 960.0 / 560.0;
@@ -109,8 +107,8 @@ pub fn draw_stage(
     view: &mut UiViewData<'_>,
     output: &mut UiFrameOutput,
 ) {
-    let is_headless = view.telemetry.headless_render_paused
-        || view.settings.performance.headless_grind_0fps;
+    let is_headless =
+        view.telemetry.headless_render_paused || view.settings.performance.headless_grind_0fps;
     // Pure seamless black backdrop during live gameplay so the game feels like a native
     // full-bleed desktop game with zero colored UI borders or margins around the stage.
     let stage_fill = if !is_headless && view.stage_texture.is_some() {
@@ -129,12 +127,22 @@ pub fn draw_stage(
         let padding = 0.0;
         let raw_stage_rect =
             compute_stage_rect_with_padding(full_rect, state.stage_fill_mode, padding);
-        let stage_rect =
-            snap_rect_to_physical_pixels(raw_stage_rect, ui.ctx().pixels_per_point());
+        let stage_rect = snap_rect_to_physical_pixels(raw_stage_rect, ui.ctx().pixels_per_point());
         output.stage_rect = Some(stage_rect);
 
-        if is_headless {
+        let login = view.login_phase != LoginPhase::Idle;
+        let playing = view.world.player.logged_in
+            && view.automation.socket_connected
+            && view.stage_texture.is_some();
+        let show_welcome = !playing && login;
+        if show_welcome || matches!(view.stage_load, StageLoad::Failed | StageLoad::Stopped) {
+            draw_welcome(ui, full_rect, palette, view, &mut output.actions);
+            output.stage_overlay_rects.push(full_rect);
+        } else if is_headless {
             draw_zen_headless_dashboard(ui, full_rect, palette, view, &mut output.actions);
+        } else if view.stage_load == StageLoad::Loading || view.stage_texture.is_none() {
+            draw_welcome(ui, full_rect, palette, view, &mut output.actions);
+            output.stage_overlay_rects.push(full_rect);
         } else if let Some(tex_id) = view.stage_texture {
             // Paint live 1:1 pixel-aligned embedded wgpu Flash texture with ZERO UI stroke/outline.
             let painter = ui.painter();
@@ -148,20 +156,22 @@ pub fn draw_stage(
             // Track accurate pointer hover over the live Flash stage
             let resp = ui.allocate_rect(stage_rect, Sense::hover());
             output.stage_hovered = resp.hovered();
-        } else {
-            draw_standby_stage(ui, stage_rect, palette, state, view, &mut output.actions);
         }
 
         // Compact translucent top-right exit chip in 1080P fullscreen cinema mode ONLY when
         // the pointer approaches the top edge (keeps the game canvas 100% unobstructed during play).
         let mut exit_chip_visible = false;
-        if state.fullscreen_cinema && !is_headless && full_rect.width() > 220.0 && full_rect.height() > 80.0 {
+        if state.fullscreen_cinema
+            && !is_headless
+            && full_rect.width() > 220.0
+            && full_rect.height() > 80.0
+        {
             let pointer_pos = ui
                 .ctx()
                 .pointer_hover_pos()
                 .or_else(|| ui.ctx().pointer_interact_pos());
-            let near_top_edge = pointer_pos
-                .is_some_and(|p| full_rect.contains(p) && p.y <= full_rect.min.y + 84.0);
+            let near_top_edge =
+                pointer_pos.is_some_and(|p| full_rect.contains(p) && p.y <= full_rect.min.y + 84.0);
             if near_top_edge {
                 exit_chip_visible = true;
                 let exit_rect = Rect::from_min_size(
@@ -209,21 +219,86 @@ pub fn draw_stage(
             draw_toast_overlay(ui, full_rect, palette, toast, toast_y_offset);
         }
 
-        // Non-blocking translucent glass banner when SWF invokes `showWebLogin`
-        if let Some(login_url) = view.pending_login_url {
-            let banner_rect = draw_web_login_banner(
-                ui,
-                full_rect,
-                palette,
-                login_url,
-                view.login_status_text,
-                &mut output.actions,
+        if let Some(page) = view.external_page {
+            let top = if exit_chip_visible || view.toast_message.is_some() {
+                84.0
+            } else {
+                12.0
+            };
+            let width = (full_rect.width() - 16.0).min(492.0);
+            let rect = Rect::from_center_size(
+                full_rect.center_top() + Vec2::new(0.0, top + 34.0),
+                Vec2::new(width, 68.0),
             );
-            output.stage_overlay_rects.push(banner_rect);
+            ui.painter().rect_filled(rect, 12, palette.card_bg);
+            ui.painter().rect_stroke(
+                rect,
+                12,
+                Stroke::new(1.0, palette.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.min + Vec2::new(14.0, 18.0),
+                Align2::LEFT_CENTER,
+                format!("{} · 请求打开网页", page.label),
+                FontId::proportional(14.0),
+                palette.text_primary,
+            );
+            ui.push_id(("external-page", page.id), |ui| {
+                let source = Rect::from_min_max(
+                    rect.min + Vec2::new(14.0, 32.0),
+                    rect.max - Vec2::new(218.0, 8.0),
+                );
+                ui.put(
+                    source,
+                    egui::Label::new(
+                        RichText::new(page.origin)
+                            .size(13.0)
+                            .color(palette.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(page.origin);
+                let right = rect.right_center();
+                for (x, w, label, accept) in [
+                    (150.0, 118.0, "浏览器打开", true),
+                    (46.0, 68.0, "忽略", false),
+                ] {
+                    if welcome_button(ui, right - Vec2::new(x, 0.0), w, label, palette, accept) {
+                        output.actions.push(UiAction::RespondToExternalPage {
+                            id: page.id,
+                            accept,
+                        });
+                    }
+                }
+            });
+            output.stage_overlay_rects.push(rect);
             if ui
                 .ctx()
                 .pointer_hover_pos()
-                .is_some_and(|p| banner_rect.contains(p))
+                .is_some_and(|p| rect.contains(p))
+            {
+                output.stage_hovered = false;
+            }
+        }
+
+        // Keep an active player's view unobstructed when switching browser sessions.
+        if playing
+            && view.stage_load == StageLoad::Ready
+            && login
+            && view.login_phase != LoginPhase::Cancelled
+        {
+            let rect = Rect::from_center_size(
+                full_rect.center_bottom() - Vec2::new(0.0, 32.0),
+                Vec2::new(300.0, 44.0),
+            );
+            ui.painter().rect_filled(rect, 10, palette.card_bg);
+            draw_login_buttons(ui, rect.center(), palette, view, &mut output.actions);
+            output.stage_overlay_rects.push(rect);
+            if ui
+                .ctx()
+                .pointer_hover_pos()
+                .is_some_and(|p| rect.contains(p))
             {
                 output.stage_hovered = false;
             }
@@ -244,14 +319,24 @@ fn draw_zen_headless_dashboard(
     painter.circle_filled(
         c,
         190.0,
-        Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 14),
+        Color32::from_rgba_unmultiplied(
+            palette.accent.r(),
+            palette.accent.g(),
+            palette.accent.b(),
+            14,
+        ),
     );
     painter.circle_stroke(
         c,
         190.0,
         Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(palette.border.r(), palette.border.g(), palette.border.b(), 90),
+            Color32::from_rgba_unmultiplied(
+                palette.border.r(),
+                palette.border.g(),
+                palette.border.b(),
+                90,
+            ),
         ),
     );
 
@@ -272,11 +357,7 @@ fn draw_zen_headless_dashboard(
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    status_pill(
-                        ui,
-                        palette.success,
-                        "Zen 熄屏挂机模式 · 0% GPU 画面渲染",
-                    );
+                    status_pill(ui, palette.success, "熄屏模式 · 游戏画面暂停");
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("游戏画面渲染已安全暂停")
@@ -285,9 +366,13 @@ fn draw_zen_headless_dashboard(
                             .color(palette.text_primary),
                     );
                     ui.label(
-                        RichText::new("AVM2 引擎、网络心跳与自动化任务仍在后台全速稳定运行")
-                            .size(12.0)
-                            .color(palette.text_secondary),
+                        RichText::new(if view.automation.socket_connected {
+                            "已连接游戏服务器，可在辅助工具中查看任务进度"
+                        } else {
+                            "未连接游戏服务器，请恢复画面并检查登录状态"
+                        })
+                        .size(12.0)
+                        .color(palette.text_secondary),
                     );
 
                     ui.add_space(12.0);
@@ -338,16 +423,38 @@ fn draw_zen_headless_dashboard(
 
                     // Live 3-KPI telemetry strip
                     ui.columns(3, |cols| {
-                        let mem_str = format!("{} MB", format_mb(view.telemetry.memory.private_bytes));
+                        let mem_str =
+                            format!("{} MB", format_mb(view.telemetry.memory.private_bytes));
                         let uptime_str = format_duration_secs(view.telemetry.uptime_secs);
                         let runs_str = format!(
                             "{} 胜 / {} 场",
                             view.automation.queue.total_wins, view.automation.queue.total_runs
                         );
 
-                        metric_tile(&mut cols[0], palette, "实时内存", &mem_str, "私有提交", palette.success);
-                        metric_tile(&mut cols[1], palette, "已运行时长", &uptime_str, "稳定挂机", palette.accent);
-                        metric_tile(&mut cols[2], palette, "刷关统计", &runs_str, "队列累计", palette.warning);
+                        metric_tile(
+                            &mut cols[0],
+                            palette,
+                            "实时内存",
+                            &mem_str,
+                            "私有提交",
+                            palette.success,
+                        );
+                        metric_tile(
+                            &mut cols[1],
+                            palette,
+                            "已运行时长",
+                            &uptime_str,
+                            "客户端",
+                            palette.accent,
+                        );
+                        metric_tile(
+                            &mut cols[2],
+                            palette,
+                            "刷关统计",
+                            &runs_str,
+                            "队列累计",
+                            palette.warning,
+                        );
                     });
 
                     ui.add_space(14.0);
@@ -378,7 +485,10 @@ fn draw_zen_headless_dashboard(
     });
 }
 
-fn compute_zen_progress(palette: &ThemePalette, view: &UiViewData<'_>) -> (f32, String, String, Color32) {
+fn compute_zen_progress(
+    palette: &ThemePalette,
+    view: &UiViewData<'_>,
+) -> (f32, String, String, Color32) {
     let q = &view.automation.queue;
     if q.state == QueueRunState::Running || q.state == QueueRunState::Paused {
         let frac = if q.target_repeat > 0 {
@@ -386,10 +496,7 @@ fn compute_zen_progress(palette: &ThemePalette, view: &UiViewData<'_>) -> (f32, 
         } else {
             0.0
         };
-        let stage = q
-            .current_stage_name
-            .as_deref()
-            .unwrap_or("刷关队列执行中");
+        let stage = q.current_stage_name.as_deref().unwrap_or("刷关队列执行中");
         return (
             frac,
             format!("{}/{} 次", q.current_repeat, q.target_repeat),
@@ -412,8 +519,10 @@ fn compute_zen_progress(palette: &ThemePalette, view: &UiViewData<'_>) -> (f32, 
                 "一键日常已暂停".to_owned()
             } else if d.active {
                 "一键日常正在后台执行".to_owned()
-            } else {
+            } else if d.completed == d.total && d.failed == 0 {
                 "一键日常已完成".to_owned()
+            } else {
+                format!("日常已停止，成功 {} 项，失败 {} 项", d.completed, d.failed)
             },
             palette.success,
         );
@@ -427,109 +536,249 @@ fn compute_zen_progress(palette: &ThemePalette, view: &UiViewData<'_>) -> (f32, 
     )
 }
 
-fn draw_standby_stage(
+/// No game assets are required before the first successful load. Paint a static sky
+/// and layered ridges, keeping the center clear for the current action and status.
+fn draw_sky(painter: &Painter, area: Rect, accent: Color32) {
+    let at = |x: f32, y: f32| area.min + area.size() * Vec2::new(x, y);
+    let mut sky = Mesh::default();
+    for (y, color) in [
+        (0.0, Color32::from_rgb(6, 13, 35)),
+        (0.48, Color32::from_rgb(21, 48, 91)),
+        (0.82, Color32::from_rgb(43, 100, 147)),
+        (1.0, Color32::from_rgb(95, 156, 184)),
+    ] {
+        let i = sky.vertices.len() as u32;
+        sky.colored_vertex(at(0.0, y), color);
+        sky.colored_vertex(at(1.0, y), color);
+        if i > 0 {
+            sky.add_triangle(i - 2, i - 1, i);
+            sky.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(sky);
+    // Deterministic positions avoid flicker and never require an animation timer.
+    for i in 1..=88 {
+        let x = (i * 71 % 97) as f32 / 97.0;
+        let y = ((i * i * 13 + i * 5) % 83) as f32 / 100.0;
+        if (x - 0.5).abs() < 0.22 && y > 0.12 {
+            continue;
+        }
+        let star = at(x, y);
+        painter.circle_filled(
+            star,
+            0.6 + 0.3 * (i % 4) as f32,
+            Color32::from_white_alpha(105),
+        );
+        if i % 9 == 0 {
+            for d in [Vec2::new(4.0, 0.0), Vec2::new(0.0, 6.0)] {
+                painter.line_segment(
+                    [star - d, star + d],
+                    Stroke::new(1.0, accent.gamma_multiply(0.7)),
+                );
+            }
+        }
+    }
+    for (layer, color) in [
+        Color32::from_rgb(27, 63, 107),
+        Color32::from_rgb(17, 41, 78),
+        Color32::from_rgb(9, 24, 52),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut ridge = Mesh::default();
+        for i in 0..=20 {
+            let x = i as f32 / 20.0;
+            let noise = ((i * 17 + layer * 11 + i * layer * 7) % 13) as f32 / 120.0;
+            let y = 0.90 - (x - 0.5).abs() * 0.50 - noise + layer as f32 * 0.085;
+            let j = ridge.vertices.len() as u32;
+            ridge.colored_vertex(at(x, y.min(1.0)), color);
+            ridge.colored_vertex(at(x, 1.0), color);
+            if j > 0 {
+                ridge.add_triangle(j - 2, j, j - 1);
+                ridge.add_triangle(j, j + 1, j - 1);
+            }
+        }
+        painter.add(ridge);
+    }
+}
+
+fn draw_compass(painter: &Painter, center: Pos2, accent: Color32) {
+    let line = Stroke::new(1.0, accent.gamma_multiply(0.6));
+    painter.circle_filled(center, 47.0, accent.gamma_multiply(0.08));
+    painter.circle_stroke(center, 47.0, line);
+    painter.circle_stroke(center, 39.0, line);
+    for i in 0..16 {
+        let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 16.0);
+        painter.line_segment([center + dir * 44.0, center + dir * 47.0], line);
+        if i % 2 == 0 {
+            let length = if i % 4 == 0 { 35.0 } else { 21.0 };
+            let side = dir.rot90() * 8.0;
+            painter.add(Shape::convex_polygon(
+                vec![center + dir * length, center + side, center - side],
+                accent,
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.circle_filled(center, 6.0, Color32::from_rgb(13, 34, 70));
+    painter.circle_filled(center, 3.0, Color32::WHITE);
+}
+
+fn draw_welcome(
     ui: &mut Ui,
-    stage_rect: Rect,
+    area: Rect,
     palette: &ThemePalette,
-    _state: &mut UiState,
     view: &UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let painter = ui.painter();
-    painter.rect(
-        stage_rect,
-        CornerRadius::same(10),
-        Color32::from_rgb(0x09, 0x0F, 0x1D),
-        Stroke::new(1.0, palette.border),
-        StrokeKind::Inside,
+    let painter = ui.painter_at(area);
+    draw_sky(&painter, area, palette.accent);
+    let center = area.center();
+    let compact = area.height() < 420.0;
+    let title_y = if compact { -64.0 } else { -12.0 };
+    if !compact {
+        draw_compass(&painter, center - Vec2::new(0.0, 106.0), palette.accent);
+    }
+    let (title, description, retry) = match view.stage_load {
+        StageLoad::Failed => (
+            "游戏加载失败",
+            "请检查网络连接，或在日志中查看错误详情",
+            Some(("重新加载", UiAction::ReloadMovie)),
+        ),
+        StageLoad::Stopped => (
+            "游戏已停止",
+            "启动游戏后可继续登录",
+            Some(("启动游戏", UiAction::StartEngine)),
+        ),
+        _ => match view.login_phase {
+            LoginPhase::Requested => ("奥奇传说", "通过百田、QQ 或微信登录，完成后返回游戏", None),
+            LoginPhase::InProgress => ("等待登录", view.login_status_text, None),
+            LoginPhase::Cancelled => ("登录已取消", "可以重新打开登录窗口，或重新加载游戏", None),
+            LoginPhase::Failed => ("登录未完成", "请检查默认浏览器及网络连接后重试", None),
+            LoginPhase::Idle => (
+                "奥奇传说",
+                "正在加载游戏资源…",
+                Some(("重新加载", UiAction::ReloadMovie)),
+            ),
+        },
+    };
+    let title_center = center + Vec2::new(0.0, title_y);
+    painter.text(
+        title_center,
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(32.0),
+        Color32::WHITE,
     );
+    painter.text(
+        title_center + Vec2::new(0.0, 44.0),
+        Align2::CENTER_CENTER,
+        description,
+        FontId::proportional(14.0),
+        Color32::from_rgb(208, 228, 255),
+    );
+    let buttons = title_center + Vec2::new(0.0, 100.0);
+    if let Some((label, action)) = retry {
+        if welcome_button(
+            ui,
+            buttons,
+            154.0,
+            label,
+            palette,
+            view.stage_load != StageLoad::Loading,
+        ) {
+            actions.push(action);
+        }
+    } else {
+        draw_login_buttons(ui, buttons, palette, view, actions);
+    }
+}
 
-    let card_w = stage_rect.width().min(460.0).max(240.0);
-    let card_h = stage_rect.height().min(290.0).max(200.0);
-    let box_rect = Rect::from_center_size(stage_rect.center(), Vec2::new(card_w, card_h));
+fn draw_login_buttons(
+    ui: &mut Ui,
+    center: Pos2,
+    palette: &ThemePalette,
+    view: &UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    if view.login_phase == LoginPhase::InProgress {
+        if welcome_button(ui, center, 154.0, "取消登录", palette, false) {
+            actions.push(UiAction::CancelWebLogin);
+        }
+        return;
+    }
+    let cancelled = view.login_phase == LoginPhase::Cancelled;
+    let retry = cancelled || view.login_phase == LoginPhase::Failed;
+    let label = if retry {
+        "重新登录"
+    } else {
+        "打开官方登录"
+    };
+    if welcome_button(
+        ui,
+        center - Vec2::new(60.0, 0.0),
+        154.0,
+        label,
+        palette,
+        true,
+    ) {
+        actions.push(UiAction::OpenWebLogin(
+            view.pending_login_url.map(str::to_owned),
+        ));
+    }
+    let label = if cancelled {
+        "重新加载"
+    } else {
+        "取消登录"
+    };
+    if welcome_button(
+        ui,
+        center + Vec2::new(83.0, 0.0),
+        108.0,
+        label,
+        palette,
+        false,
+    ) {
+        actions.push(if cancelled {
+            UiAction::ReloadMovie
+        } else {
+            UiAction::CancelWebLogin
+        });
+    }
+}
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(box_rect), |ui| {
-        Frame::new()
-            .fill(palette.card_bg)
-            .stroke(Stroke::new(1.0, palette.border_strong))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let state_color = match view.telemetry.state {
-                        EngineState::Running => palette.success,
-                        EngineState::Starting | EngineState::Restarting => palette.warning,
-                        EngineState::Failed => palette.danger,
-                        EngineState::Stopped => palette.text_secondary,
-                    };
-                    status_pill(
-                        ui,
-                        state_color,
-                        &format!("引擎状态：{}", view.telemetry.state.label_zh()),
-                    );
-
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("奥奇传说 · 纯 Rust 轻量化客户端")
-                            .size(17.0)
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(view.hardware.summary_zh())
-                            .size(11.5)
-                            .color(palette.text_secondary),
-                    );
-
-                    if !view.telemetry.gpu_adapter_name.is_empty() {
-                        ui.label(
-                            RichText::new(format!(
-                                "图形后端：{} · {}",
-                                view.telemetry.gpu_backend, view.telemetry.gpu_adapter_name
-                            ))
-                            .size(11.0)
-                            .color(palette.text_muted),
-                        );
-                    }
-
-                    if !view.telemetry.last_message.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&view.telemetry.last_message)
-                                .size(11.5)
-                                .color(palette.accent),
-                        );
-                    }
-                    if let Some(err) = view.telemetry.last_error.as_deref() {
-                        ui.label(RichText::new(err).size(11.5).color(palette.danger));
-                    }
-
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        let start_label = match view.telemetry.state {
-                            EngineState::Running => "重载游戏画面",
-                            _ => "启动纯 Rust 引擎",
-                        };
-                        if primary_button(ui, palette, start_label).clicked() {
-                            if view.telemetry.state == EngineState::Running {
-                                actions.push(UiAction::ReloadMovie);
-                            } else {
-                                actions.push(UiAction::StartEngine);
-                            }
-                        }
-
-                        if secondary_button(ui, palette, "一键官方登录").clicked() {
-                            actions.push(UiAction::OpenWebLogin(None));
-                        }
-
-                        if secondary_button(ui, palette, "重启引擎").clicked() {
-                            actions.push(UiAction::RestartEngine);
-                        }
-                    });
-                });
-            });
-    });
+fn welcome_button(
+    ui: &mut Ui,
+    center: Pos2,
+    width: f32,
+    label: &str,
+    palette: &ThemePalette,
+    primary: bool,
+) -> bool {
+    let fill = if primary {
+        palette.accent
+    } else {
+        Color32::from_rgb(17, 40, 74)
+    };
+    let border = if primary {
+        palette.accent_hover
+    } else {
+        Color32::from_rgb(88, 132, 183)
+    };
+    let text = if primary {
+        palette.on_accent
+    } else {
+        Color32::WHITE
+    };
+    ui.put(
+        Rect::from_center_size(center, Vec2::new(width, 38.0)),
+        Button::new(RichText::new(label).size(14.0).strong().color(text))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(8),
+    )
+    .clicked()
 }
 
 fn draw_toast_overlay(
@@ -567,74 +816,4 @@ fn draw_toast_overlay(
                 });
             });
     });
-}
-
-fn draw_web_login_banner(
-    ui: &mut Ui,
-    area: Rect,
-    palette: &ThemePalette,
-    login_url: &str,
-    status_text: &str,
-    actions: &mut Vec<UiAction>,
-) -> Rect {
-    let banner_w = (area.width() - 28.0).clamp(260.0, 680.0);
-    let banner_h = 84.0;
-    let banner_rect = Rect::from_center_size(
-        Pos2::new(area.center().x, area.max.y - banner_h * 0.5 - 14.0),
-        Vec2::new(banner_w, banner_h),
-    );
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(banner_rect), |ui| {
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(
-                palette.card_bg.r(),
-                palette.card_bg.g(),
-                palette.card_bg.b(),
-                244,
-            ))
-            .stroke(Stroke::new(1.4, palette.accent))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        status_pill(ui, palette.accent, "官方登录请求");
-                        ui.label(
-                            RichText::new(
-                                "官方登录窗口已触发 · 点击一键完成百田/QQ/微信登录（登完自动销毁浏览器释放内存）",
-                            )
-                            .size(12.0)
-                            .strong()
-                            .color(palette.text_primary),
-                        );
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let caption = if !status_text.trim().is_empty() {
-                            status_text.to_owned()
-                        } else {
-                            format!("目标地址：{login_url}")
-                        };
-                        ui.label(
-                            RichText::new(caption)
-                                .size(11.0)
-                                .color(palette.text_secondary),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(ui, palette, "取消登录").clicked() {
-                                actions.push(UiAction::CancelWebLogin);
-                            }
-                            if primary_button(ui, palette, "一键打开官方登录").clicked() {
-                                actions.push(UiAction::OpenWebLogin(Some(login_url.to_owned())));
-                            }
-                        });
-                    });
-                });
-            });
-    });
-
-    banner_rect
 }

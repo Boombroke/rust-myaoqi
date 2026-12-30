@@ -142,6 +142,30 @@ pub fn encode_xt_json(ext: &str, cmd: &str, room_id: i32, params: &serde_json::V
 
 /// Map known Aoqi command prefixes to official extension names.
 pub fn infer_extension_from_cmd(cmd: &str) -> &'static str {
+    // Direct AMF3/JSON responses carry only _cmd. Commands sharing a numeric
+    // family may belong to different extensions, so match those exactly.
+    match cmd {
+        "1015_2A" | "1015_2B" | "1015_2_M" | "1015_5_2" | "1015_5_3" => return "LeagueExtension",
+        "1015_5_1" => return "DonateExtension",
+        "1015_4A" => return "LeagueTaskExtension",
+        "129_0" | "ride_list" | "ride_charge" => return "RideExtension",
+        "buyStarGift" => return "GiftBagExtension",
+        "queryWheel" | "spinWheel" => return "LuckGodExtension",
+        "queryTreasure" | "exploreTreasure" => return "TreasureExtension",
+        "trove_open" | "golden_egg_free" | "guest_gift_claim" => return "TimelinessActExtension",
+        "trove_challenge" => return "ChallengeExtensionV2",
+        "furnace_refine" => return "FurnaceExtension",
+        "2_2_10" | "2_2_11" => return "PJXExtension",
+        "league_members" => return "LeagueExtension",
+        "rank_match_start" => return "RankArenaExtension",
+        "star_hunt_start" => return "StarGodExtension",
+        "beast_list" | "beast_hunt_5" | "beast_hunt_50" | "beast_convert" => {
+            return "SourceBeastExtension"
+        }
+        "buy_clothes" => return "ClothesExtension",
+        "query_player_info" => return "UserExtension",
+        _ => {}
+    }
     if cmd.starts_with("2_") {
         "UserExtension"
     } else if cmd.starts_with("3_") {
@@ -171,13 +195,51 @@ pub fn infer_extension_from_cmd(cmd: &str) -> &'static str {
     } else if cmd.starts_with("1024_") {
         "ChallengeExtensionV2"
     } else {
-        "GenericExtension"
+        // Reuse the catalog instead of duplicating its command names. Unknown
+        // extensions stay unmatched and cannot complete a pending request.
+        for shop in crate::ExchangeShopId::ALL {
+            let (ext, query, buy) = shop.xt_extension_and_query();
+            if cmd == query || cmd == buy {
+                return ext;
+            }
+        }
+        crate::SPIRIT_ACTIVITY_CATALOG
+            .iter()
+            .chain(crate::WEEKLY_ACTIVITY_CATALOG)
+            .chain(crate::PAST_ACTIVITY_CATALOG)
+            .find(|entry| entry.cmd == cmd)
+            .map_or("GenericExtension", |entry| entry.ext)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_replies_resolve_known_clashing_prefixes_and_catalog_commands() {
+        assert_eq!(infer_extension_from_cmd("2_2_10"), "PJXExtension");
+        assert_eq!(infer_extension_from_cmd("2_1_10"), "UserExtension");
+        assert_eq!(infer_extension_from_cmd("1015_5_1"), "DonateExtension");
+        assert_eq!(infer_extension_from_cmd("1015_5_2"), "LeagueExtension");
+        assert_eq!(infer_extension_from_cmd("1015_5_100"), "GenericExtension");
+        assert_eq!(
+            infer_extension_from_cmd("ride_list_other"),
+            "GenericExtension"
+        );
+        for shop in crate::ExchangeShopId::ALL {
+            let (ext, query, buy) = shop.xt_extension_and_query();
+            assert_eq!(infer_extension_from_cmd(query), ext);
+            assert_eq!(infer_extension_from_cmd(buy), ext);
+        }
+        for entry in crate::SPIRIT_ACTIVITY_CATALOG
+            .iter()
+            .chain(crate::WEEKLY_ACTIVITY_CATALOG)
+            .chain(crate::PAST_ACTIVITY_CATALOG)
+        {
+            assert_eq!(infer_extension_from_cmd(entry.cmd), entry.ext);
+        }
+    }
 
     #[test]
     fn parses_smartfox_percent_xt_frame() {

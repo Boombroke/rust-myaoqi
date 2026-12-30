@@ -337,6 +337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -378,6 +379,7 @@ name = "aoqi-win32"
 version = "2.0.0"
 dependencies = [
  "aoqi-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

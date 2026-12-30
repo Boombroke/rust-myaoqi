@@ -77,6 +77,26 @@ pub struct TaskItem {
     pub cur_step_id: Option<i64>,
 }
 
+impl TaskItem {
+    pub fn story_id(&self) -> Option<i64> {
+        self.task_id.or_else(|| self.id.parse().ok()).filter(|id| *id > 0)
+    }
+
+    pub fn can_advance_story(&self) -> bool {
+        self.story_id().is_some() && matches!(self.state, Some(0 | 1))
+    }
+}
+
+/// Counts server-observed step changes, not requests written to the socket.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoryRunSnapshot {
+    pub active: bool,
+    pub total: usize,
+    pub confirmed: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailItem {
     pub mail_id: String,
@@ -94,6 +114,9 @@ pub struct WorldSnapshot {
     pub tasks: Vec<TaskItem>,
     pub mails: Vec<MailItem>,
     pub materials: BTreeMap<String, u64>,
+    pub shop_offers: Vec<ShopOffer>,
+    pub queried_player: Option<(String, String)>,
+    pub rides: BTreeMap<u32, u32>,
     pub material_changes: Vec<ResourceChangeEntry>,
     pub alliance_members: Vec<AllianceMemberPower>,
     pub cultivation_results: Vec<CultivationCheckEntry>,
@@ -145,6 +168,8 @@ pub struct AutomationStatusSnapshot {
     pub last_error: Option<String>,
     pub recent: Vec<CommandLogEntry>,
     pub daily: DailyRunSnapshot,
+    #[serde(default)]
+    pub story: StoryRunSnapshot,
     pub queue: QueueRuntimeSnapshot,
 }
 
@@ -165,6 +190,8 @@ pub struct TelemetrySnapshot {
     pub frame_time_p95_ms: f32,
     pub frame_time_p99_ms: f32,
     pub ram_slope_mb_per_min: f32,
+    #[serde(default)]
+    pub ram_slope_samples: u32,
     pub gpu_textures: u64,
     pub gpu_texture_bytes: u64,
     pub gc_heap_bytes: u64,
@@ -261,5 +288,22 @@ pub fn format_duration_secs(total: u64) -> String {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShopOffer {
+    pub shop: crate::ExchangeShopId,
+    pub item_id: u32,
+    pub price: u32,
+    pub remaining: u32,
+    pub observed_ms: u64,
+}
+
+impl ShopOffer {
+    pub fn matches(&self, item: &crate::ShopCatalogItem, count: u32, now: u64) -> bool {
+        self.shop == item.shop && self.item_id == item.id && self.price == item.price
+            && count > 0 && count <= self.remaining.min(item.limit)
+            && now.checked_sub(self.observed_ms).is_some_and(|age| age <= 30_000)
     }
 }

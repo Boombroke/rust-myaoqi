@@ -22,7 +22,7 @@ use egui::{
 use crate::state::{UiAction, UiState, UiViewData};
 use crate::tabs;
 use crate::theme::ThemePalette;
-use crate::widgets::{primary_button, secondary_button, status_pill};
+use crate::widgets::{compact_name, primary_button, secondary_button, status_pill};
 
 /// Renders the full 8-tab MyPura Control Center filling the entire detached
 /// standalone OS window (`奥奇传说 · 辅助控制台`).
@@ -155,7 +155,7 @@ fn draw_control_panel_body(
     // 3. Sticky Footer Bar (pinned identically across all 8 tabs)
     ui.separator();
     ui.horizontal(|ui| {
-        let (player_badge, badge_color) = if view.world.player.logged_in {
+        let (player_badge, badge_color) = if view.world.player.logged_in && view.automation.socket_connected {
             let name = view
                 .world
                 .player
@@ -163,11 +163,18 @@ fn draw_control_panel_body(
                 .as_deref()
                 .or(view.world.player.duoduo_id.as_deref())
                 .unwrap_or("已登录");
-            (format!("角色：{name}"), palette.success)
+            (format!("角色 {}", compact_name(name)), palette.success)
+        } else if view.world.player.logged_in {
+            ("连接已断开".to_owned(), palette.warning)
+        } else if view.automation.socket_connected {
+            ("等待角色信息".to_owned(), palette.text_secondary)
         } else {
             ("未登录".to_owned(), palette.text_muted)
         };
-        status_pill(ui, badge_color, &player_badge);
+        let badge = status_pill(ui, badge_color, &player_badge);
+        if let Some(name) = &view.world.player.nickname {
+            badge.on_hover_text(name);
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if primary_button(ui, palette, "保存配置").clicked() {
@@ -193,7 +200,7 @@ fn tab_live_indicator(
             Some(palette.warning)
         }
         PanelTab::Activity
-            if state.ranked_script_active || state.star_hunt_active || state.red_packet_listening =>
+            if state.red_packet_listening =>
         {
             Some(palette.secondary_accent)
         }
@@ -232,12 +239,12 @@ fn draw_mypura_eight_tab_grid(
                         let fill = if selected {
                             palette.accent
                         } else {
-                            palette.card_elevated_bg
+                            palette.canvas_bg
                         };
                         let stroke = if selected {
                             Stroke::new(1.0, palette.accent_hover)
                         } else {
-                            Stroke::new(1.0, palette.border)
+                            Stroke::NONE
                         };
                         let text_color = if selected {
                             palette.on_accent
@@ -245,10 +252,10 @@ fn draw_mypura_eight_tab_grid(
                             palette.text_primary
                         };
                         let resp = ui.add_sized(
-                            Vec2::new(cell_w, 26.0),
+                            Vec2::new(cell_w, 29.0),
                             Button::new(
                                 RichText::new(tab.label_zh())
-                                    .size(12.0)
+                                    .size(13.5)
                                     .strong()
                                     .color(text_color),
                             )

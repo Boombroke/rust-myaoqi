@@ -139,23 +139,19 @@ pub fn evaluate_stage_stop_condition(
         QueueStopCondition::OnWin => {
             if won {
                 (true, Some("胜利即停触发".to_owned()))
-            } else if stage.repeat > 0 && completed_repeat >= stage.repeat && !stage.stop_on_win {
-                (true, Some(format!("达到上限 {} 次", completed_repeat)))
             } else {
                 (false, None)
             }
         }
         QueueStopCondition::AliveExpr => {
             let expr = stage.condition_expr.trim().to_ascii_lowercase();
-            if expr.is_empty() || expr == "all_alive" || expr.contains("全活") {
-                let matched = summary
-                    .map(|s| s.win_flag == Some(1) && s.total_damage_dealt_b == 0)
-                    .unwrap_or(won);
-                if matched {
+            let team = summary.and_then(|s| s.survival_a).filter(|t| t.total > 0);
+            if matches!(expr.as_str(), "" | "all_alive" | "全活") {
+                if team.is_some_and(|t| t.alive == t.total) {
                     return (true, Some("命中全活存活条件".to_owned()));
                 }
-            } else if expr == "all_dead" || expr.contains("全死") {
-                if !won {
+            } else if matches!(expr.as_str(), "all_dead" | "全死") {
+                if team.is_some_and(|t| t.alive == 0) {
                     return (true, Some("命中全死存活条件".to_owned()));
                 }
             } else if let Some(rest) = expr.strip_prefix("rounds<=") {
@@ -169,7 +165,7 @@ pub fn evaluate_stage_stop_condition(
         }
         QueueStopCondition::TraitExpr => {
             if let Some(s) = summary {
-                if eval_trait_expr(&stage.condition_expr, s) {
+                if eval_trait_expr(&stage.condition_expr, Some(s)) == Some(true) {
                     return (true, Some(format!("命中特征条件：{}", stage.condition_expr)));
                 }
             }
@@ -180,52 +176,50 @@ pub fn evaluate_stage_stop_condition(
             if !needle.is_empty()
                 && observed_drops
                     .iter()
-                    .any(|d| d.eq_ignore_ascii_case(needle) || d.contains(needle))
+                    .any(|d| {
+                        d.eq_ignore_ascii_case(needle) || d.rsplit_once(['x', '×']).is_some_and(|(name, qty)| {
+                            name.trim().eq_ignore_ascii_case(needle)
+                                && qty.trim().parse::<u64>().is_ok_and(|n| n > 0)
+                        })
+                    })
             {
-                return (true, Some(format!("已获得目标物品：{needle}")));
+                return (true, Some(format!("目标库存增加：{needle}")));
             }
             (false, None)
         }
     }
 }
 
-fn eval_trait_expr(raw: &str, s: &BattleSummary) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed.replace("&&", ",").replace(';', ",");
-    let mut any_clause = false;
+// With no summary this is a syntax check. Unknown inputs must never silently
+// become "condition not met, send one more challenge".
+fn eval_trait_expr(raw: &str, summary: Option<&BattleSummary>) -> Option<bool> {
+    let normalized = raw.trim().replace("&&", ",").replace(';', ",");
+    let mut matched = true;
     for clause in normalized.split(',') {
         let c = clause.trim().to_ascii_lowercase();
-        if c.is_empty() {
-            continue;
-        }
-        any_clause = true;
-        let ok = if let Some(v) = c.strip_prefix("damage>=").and_then(|x| x.trim().parse::<i64>().ok()) {
-            s.total_damage_dealt_a >= v
-        } else if let Some(v) = c.strip_prefix("damage>").and_then(|x| x.trim().parse::<i64>().ok()) {
-            s.total_damage_dealt_a > v
-        } else if let Some(v) = c.strip_prefix("crit>=").and_then(|x| x.trim().parse::<u32>().ok()) {
-            s.crit_hits >= v
-        } else if let Some(v) = c.strip_prefix("block>=").and_then(|x| x.trim().parse::<u32>().ok()) {
-            s.block_hits >= v
-        } else if let Some(v) = c.strip_prefix("rounds<=").and_then(|x| x.trim().parse::<usize>().ok()) {
-            s.rounds <= v
-        } else if let Some(v) = c.strip_prefix("rounds>=").and_then(|x| x.trim().parse::<usize>().ok()) {
-            s.rounds >= v
-        } else if c == "win==1" || c == "win" {
-            s.win_flag == Some(1)
-        } else if c == "win==0" || c == "lose" {
-            s.win_flag == Some(0)
+        let number = |prefix| c.strip_prefix(prefix).and_then(|x| x.trim().parse::<u64>().ok());
+        matched &= if let Some(v) = number("damage>=") {
+            summary.is_none_or(|s| s.total_damage_dealt_a as u64 >= v)
+        } else if let Some(v) = number("damage>") {
+            summary.is_none_or(|s| s.total_damage_dealt_a as u64 > v)
+        } else if let Some(v) = number("crit>=") {
+            summary.is_none_or(|s| u64::from(s.crit_hits) >= v)
+        } else if let Some(v) = number("block>=") {
+            summary.is_none_or(|s| u64::from(s.block_hits) >= v)
+        } else if let Some(v) = number("rounds<=") {
+            summary.is_none_or(|s| s.rounds as u64 <= v)
+        } else if let Some(v) = number("rounds>=") {
+            summary.is_none_or(|s| s.rounds as u64 >= v)
+        } else if matches!(c.as_str(), "win==1" | "win" | "win==0" | "lose") {
+            match summary {
+                Some(s) => s.victory_a? == matches!(c.as_str(), "win==1" | "win"),
+                None => true,
+            }
         } else {
-            false
+            return None;
         };
-        if !ok {
-            return false;
-        }
     }
-    any_clause
+    Some(matched)
 }
 
 /// Build an official `UserExtension` Xt command for post-battle automatic pet
@@ -307,6 +301,8 @@ pub struct QueueCheckpoint {
     pub consecutive_failures: u32,
     pub saved_at_ms: u64,
     pub last_message: String,
+    #[serde(default)]
+    pub last_battle_id: Option<u64>,
 }
 
 /// Multi-stage grind queue scheduler with atomic checkpoint recovery.
@@ -323,6 +319,8 @@ pub struct QueueScheduler {
     in_flight: bool,
     last_message: String,
     recovered_from_checkpoint: bool,
+    inventory_before: Option<(u64, u64)>,
+    last_battle_id: Option<u64>,
 }
 
 impl Default for QueueScheduler {
@@ -346,6 +344,8 @@ impl QueueScheduler {
             in_flight: false,
             last_message: String::new(),
             recovered_from_checkpoint: false,
+            inventory_before: None,
+            last_battle_id: None,
         }
     }
 
@@ -398,6 +398,8 @@ impl QueueScheduler {
                 ckpt.last_message
             },
             recovered_from_checkpoint: true,
+            inventory_before: None,
+            last_battle_id: ckpt.last_battle_id,
         };
 
         // Ensure restored cursor points to a valid runnable stage if still running.
@@ -420,6 +422,8 @@ impl QueueScheduler {
     /// Start executing a fresh [`QueueConfig`], persisting an initial checkpoint.
     pub fn start(&mut self, cfg: QueueConfig) {
         self.config = cfg;
+        self.inventory_before = None;
+        self.last_battle_id = None;
         self.current_stage_index = 0;
         self.current_repeat = 0;
         self.total_runs = 0;
@@ -446,8 +450,11 @@ impl QueueScheduler {
     pub fn pause(&mut self) {
         if self.state == QueueRunState::Running {
             self.state = QueueRunState::Paused;
-            self.in_flight = false;
-            self.last_message = "刷关队列已暂停".to_owned();
+            self.last_message = if self.in_flight {
+                "队列已暂停，等待当前挑战结算".to_owned()
+            } else {
+                "刷关队列已暂停".to_owned()
+            };
             let _ = self.persist_checkpoint();
         }
     }
@@ -455,6 +462,11 @@ impl QueueScheduler {
     /// Resume a paused or anomaly-paused (`Failed`) queue.
     pub fn resume(&mut self) {
         if matches!(self.state, QueueRunState::Paused | QueueRunState::Failed) {
+            if self.current_stage().is_some_and(|s| s.effective_stop_condition() != QueueStopCondition::Unlimited
+                && self.current_repeat >= s.repeat) {
+                self.last_message = "已达次数上限，请停止并核对配置".into();
+                return;
+            }
             if self.state == QueueRunState::Failed {
                 self.consecutive_failures = 0;
             }
@@ -496,6 +508,13 @@ impl QueueScheduler {
     /// Emit the next [`QueueDirective`] if the queue is running and idle between
     /// battles, atomically persisting the checkpoint before returning.
     pub fn step(&mut self) -> Option<QueueDirective> {
+        self.step_with_inventory(|_| None)
+    }
+
+    pub(crate) fn step_with_inventory(
+        &mut self,
+        balance: impl FnOnce(&str) -> Option<(u64, u64)>,
+    ) -> Option<QueueDirective> {
         if self.state != QueueRunState::Running || self.in_flight {
             return None;
         }
@@ -511,6 +530,29 @@ impl QueueScheduler {
         }
 
         let stage = self.config.stages.get(self.current_stage_index)?.clone();
+        self.inventory_before = None;
+        let expr = stage.condition_expr.trim();
+        let valid = match stage.effective_stop_condition() {
+            QueueStopCondition::OnDropItem => {
+                self.inventory_before = balance(expr);
+                if expr.is_empty() || self.inventory_before.is_none() {
+                    self.suspend("目标库存未同步，请先在游戏中查看背包，并核对资源名称");
+                    return None;
+                }
+                true
+            }
+            QueueStopCondition::AliveExpr => {
+                let expr = expr.to_ascii_lowercase();
+                matches!(expr.as_str(), "" | "all_alive" | "全活" | "all_dead" | "全死")
+                    || expr.strip_prefix("rounds<=").is_some_and(|s| s.trim().parse::<usize>().is_ok())
+            }
+            QueueStopCondition::TraitExpr => eval_trait_expr(expr, None).is_some(),
+            _ => true,
+        };
+        if !valid {
+            self.suspend("停机条件无法识别，请停止并修正表达式");
+            return None;
+        }
         let backoff_mult = 1u64 << self.consecutive_failures.min(4);
         let effective_cooldown = stage.cooldown_ms.saturating_mul(backoff_mult);
 
@@ -534,44 +576,94 @@ impl QueueScheduler {
         self.last_message = format!(
             "执行 [{}] 第 {}/{} 次 ({})",
             stage.name,
-            self.current_repeat + 1,
+            self.current_repeat.saturating_add(1),
             stage.repeat,
             stage.action.label_zh()
         );
-        let _ = self.persist_checkpoint();
+        if self.persist_checkpoint().is_err() {
+            self.suspend("断点写入失败，未发送挑战");
+            return None;
+        }
         Some(directive)
     }
 
     /// Record the outcome of a completed stage battle/run step (simple boolean path).
     pub fn on_battle_result(&mut self, won: bool) {
-        self.on_battle_outcome_inner(None, won, &[]);
+        self.on_battle_outcome_inner(None, Some(won), &[]);
     }
 
     /// Record the outcome of a completed stage battle with full [`BattleSummary`]
     /// and observed drop items so smart MyPura stop conditions (`存活条件` /
     /// `特征条件` / `获得物品` / `不限次数` / `胜利即停`) evaluate accurately.
     pub fn on_battle_summary(&mut self, summary: &BattleSummary, observed_drops: &[String]) {
-        let won = summary.win_flag == Some(1);
-        self.on_battle_outcome_inner(Some(summary), won, observed_drops);
+        self.on_battle_outcome_inner(Some(summary), summary.victory_a, observed_drops);
+    }
+
+    pub(crate) fn settle_with_inventory(
+        &mut self,
+        summary: &BattleSummary,
+        balance: impl FnOnce(&str) -> Option<(u64, u64)>,
+    ) {
+        let paused = self.state == QueueRunState::Paused;
+        if !self.in_flight || !(paused || self.state == QueueRunState::Running) {
+            return;
+        }
+        if paused {
+            self.state = QueueRunState::Running;
+        }
+        if summary.battle_id == 0 || summary.total_actions == 0
+            || self.last_battle_id == Some(summary.battle_id) {
+            self.suspend("战报不完整或重复，无法确认本场结算");
+            return;
+        }
+        self.last_battle_id = Some(summary.battle_id);
+        let mut increased = Vec::new();
+        if let Some(stage) = self.current_stage() {
+            if stage.effective_stop_condition() == QueueStopCondition::OnDropItem {
+                let key = stage.condition_expr.trim();
+                let change = self.inventory_before.zip(balance(key));
+                match change {
+                    Some(((start, old), (end, new))) if end > start => {
+                        if new > old {
+                            increased.push(key.to_owned());
+                        }
+                    }
+                    _ => {
+                        self.count_battle(summary.victory_a);
+                        self.suspend("未收到目标物品的最新库存，已暂停，请核对背包后再决定是否继续");
+                        return;
+                    }
+                }
+            }
+        }
+        self.on_battle_summary(summary, &increased);
+        if paused && self.state == QueueRunState::Running {
+            self.pause();
+        }
+    }
+
+    fn count_battle(&mut self, victory: Option<bool>) {
+        self.in_flight = false;
+        self.consecutive_failures = 0;
+        self.total_runs = self.total_runs.saturating_add(1);
+        self.current_repeat = self.current_repeat.saturating_add(1);
+        if victory == Some(true) {
+            self.total_wins = self.total_wins.saturating_add(1);
+        }
     }
 
     fn on_battle_outcome_inner(
         &mut self,
         summary: Option<&BattleSummary>,
-        won: bool,
+        victory: Option<bool>,
         observed_drops: &[String],
     ) {
-        if self.state != QueueRunState::Running {
+        if self.state != QueueRunState::Running || !self.in_flight {
             return;
         }
 
-        self.in_flight = false;
-        self.consecutive_failures = 0;
-        self.total_runs = self.total_runs.saturating_add(1);
-        self.current_repeat = self.current_repeat.saturating_add(1);
-        if won {
-            self.total_wins = self.total_wins.saturating_add(1);
-        }
+        let won = victory == Some(true);
+        self.count_battle(victory);
 
         let Some(stage) = self.config.stages.get(self.current_stage_index).cloned() else {
             self.state = QueueRunState::Completed;
@@ -579,6 +671,18 @@ impl QueueScheduler {
             return;
         };
 
+        let expr = stage.condition_expr.trim().to_ascii_lowercase();
+        let evidence_missing = match stage.effective_stop_condition() {
+            QueueStopCondition::AliveExpr if expr.starts_with("rounds<=") => summary.is_none(),
+            QueueStopCondition::AliveExpr => summary.and_then(|s| s.survival_a).is_none(),
+            QueueStopCondition::OnWin => victory.is_none(),
+            QueueStopCondition::TraitExpr => summary.is_none() || eval_trait_expr(&expr, summary).is_none(),
+            _ => false,
+        };
+        if evidence_missing {
+            self.suspend("战报缺少停机条件所需的信息，请核对战报");
+            return;
+        }
         let (stage_done, reason) = evaluate_stage_stop_condition(
             &stage,
             summary,
@@ -604,15 +708,31 @@ impl QueueScheduler {
                 return;
             }
         } else {
+            if stage.effective_stop_condition() != QueueStopCondition::Unlimited
+                && self.current_repeat >= stage.repeat {
+                self.suspend("已达次数上限，未命中停机条件，请停止并核对配置");
+                return;
+            }
             self.last_message = format!(
                 "阶段 [{}] 进度 {}/{} ({})",
                 stage.name,
                 self.current_repeat,
                 stage.repeat,
-                if won { "胜利" } else { "未胜" }
+                match victory { Some(true) => "A 方胜利", Some(false) => "B 方胜利", None => "胜负未知" }
             );
         }
 
+        let _ = self.persist_checkpoint();
+    }
+
+    /// Fail closed without retrying a request whose effects are unknown.
+    pub fn suspend(&mut self, reason: &str) {
+        if self.state != QueueRunState::Running && !(self.state == QueueRunState::Paused && self.in_flight) {
+            return;
+        }
+        self.state = QueueRunState::Failed;
+        self.in_flight = false;
+        self.last_message = format!("已暂停 · {reason}");
         let _ = self.persist_checkpoint();
     }
 
@@ -683,6 +803,7 @@ impl QueueScheduler {
             consecutive_failures: self.consecutive_failures,
             saved_at_ms: unix_millis(),
             last_message: self.last_message.clone(),
+            last_battle_id: self.last_battle_id,
         }
     }
 
@@ -730,13 +851,7 @@ impl QueueScheduler {
 
     fn advance_to_enabled_stage(&mut self) -> bool {
         while let Some(stage) = self.config.stages.get(self.current_stage_index) {
-            let unlimited = matches!(
-                stage.effective_stop_condition(),
-                QueueStopCondition::Unlimited
-                    | QueueStopCondition::AliveExpr
-                    | QueueStopCondition::TraitExpr
-                    | QueueStopCondition::OnDropItem
-            );
+            let unlimited = stage.effective_stop_condition() == QueueStopCondition::Unlimited;
             if stage.enabled && (unlimited || (stage.repeat > 0 && self.current_repeat < stage.repeat)) {
                 return true;
             }

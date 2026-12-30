@@ -10,9 +10,13 @@ use aoqi_protocol::{
 };
 use aoqi_telemetry::{LogEntry, LogLevel};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFile { Replay, MyPuraSettings, LegacyIni, Poster, Background, FormationLibrary }
+
 /// Strongly typed user interaction intents emitted by `aoqi-ui` each frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
+    Browse(LocalFile),
     // --- Engine, Performance & Display (设置) ---
     ApplyPreset(PerformancePreset),
     AutoTuneForHardware,
@@ -48,6 +52,7 @@ pub enum UiAction {
     // --- Login & Accounts (设置 -> 账号) ---
     OpenWebLogin(Option<String>),
     CancelWebLogin,
+    RespondToExternalPage { id: u64, accept: bool },
     ClearSavedSession,
     SwitchAccount(String),
     AddAccount {
@@ -63,11 +68,7 @@ pub enum UiAction {
     RefreshResources,
     ExportResourceLogsCsv,
     ClearResourceLogs,
-    StartCultivationCheck {
-        scope: u8,
-        shenyun_only: bool,
-        accept_zhansheng: bool,
-    },
+    StartCultivationCheck(u32),
     RefreshShop(ExchangeShopId),
     ExchangeShopItem {
         shop: ExchangeShopId,
@@ -93,6 +94,7 @@ pub enum UiAction {
 
     // --- Grind, Queue & Replays (刷关) ---
     StartQueue,
+    StartSingleQueue(usize),
     PauseQueue,
     ResumeQueue,
     CancelQueue,
@@ -131,15 +133,15 @@ pub enum UiAction {
         cmd: String,
     },
     EnqueueActivityStage {
+        id: String,
         name: String,
         ext: String,
         cmd: String,
     },
     RunGoldenEgg,
     ClaimGuestGiftBag(String),
-    ToggleRankedScript(bool),
-    ToggleStarHunt {
-        start: bool,
+    RequestRankedMatch,
+    RequestStarHunt {
         gold_limit: u64,
         stop_id: u32,
     },
@@ -150,7 +152,7 @@ pub enum UiAction {
     ParseFormationCode(String),
     CopyFormationCode(FormationSpec),
     ApplyFormation(String),
-    ApplyFormationChain(String),
+    ApplyPreview { spec: FormationSpec, chain: bool },
     AddFormation(FormationSpec),
     RemoveFormation(String),
     ExportFormations,
@@ -162,6 +164,7 @@ pub enum UiAction {
     // --- Story Tasks (剧情) ---
     RefreshStoryTasks,
     RunStoryTasks(Vec<i64>),
+    CancelStoryTasks,
     AdvanceStoryTaskStep(i64),
 
     // --- Other: Model Transmog, Ride, Beast, Past/Clothes, Alliance Power (其它) ---
@@ -202,6 +205,25 @@ pub enum UiAction {
     ToggleFullscreen1080p,
 }
 
+/// Status of the current root movie. A texture alone does not establish readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLoad {
+    Loading,
+    Ready,
+    Failed,
+    Stopped,
+}
+
+/// UI transitions are driven by login events, independent of localized status text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPhase {
+    Idle,
+    Requested,
+    InProgress,
+    Cancelled,
+    Failed,
+}
+
 /// Borrowed data bundle supplied by the host app (`aoqi-client` / `aoqi-launcher`)
 /// on every UI frame.
 pub struct UiViewData<'a> {
@@ -216,7 +238,10 @@ pub struct UiViewData<'a> {
     pub recent_ei_calls: &'a [ExternalInterfaceLogEntry],
     pub recent_packets: &'a [XtPacket],
     pub stage_texture: Option<egui::TextureId>,
+    pub stage_load: StageLoad,
+    pub login_phase: LoginPhase,
     pub pending_login_url: Option<&'a str>,
+    pub external_page: Option<ExternalPagePrompt<'a>>,
     pub login_status_text: &'a str,
     pub saved_replays: &'a [BattleSummary],
     pub formations: &'a [FormationSpec],
@@ -385,6 +410,14 @@ impl StoryFilter {
     }
 }
 
+/// Display only the validated origin. The client retains the URL with its query.
+#[derive(Clone, Copy)]
+pub struct ExternalPagePrompt<'a> {
+    pub id: u64,
+    pub label: &'static str,
+    pub origin: &'a str,
+}
+
 /// Transient UI-only interaction state across all 8 MyPura tabs.
 #[derive(Debug, Clone)]
 pub struct UiState {
@@ -408,14 +441,12 @@ pub struct UiState {
     // Tab 2: Resources (资源)
     pub resource_category: ResourceCategory,
     pub resource_search: String,
-    pub cultivation_scope: u8,
-    pub cultivation_shenyun_only: bool,
-    pub cultivation_accept_zhansheng: bool,
+    pub cultivation_target: u32,
     pub selected_shop: ExchangeShopId,
     pub shop_buy_count: u32,
 
     // Tab 3: Daily (日常)
-    pub daily_confirm_donate_pending: bool,
+    pub daily_confirmation: Option<aoqi_protocol::DailyPresetConfig>,
 
     // Tab 4: Grind / Queue (刷关)
     pub record_mode: PacketRecordMode,
@@ -429,16 +460,18 @@ pub struct UiState {
     pub new_stage_formation: String,
     pub show_add_stage_form: bool,
     pub queue_risk_prompt_open: bool,
+    pub single_stage_index: usize,
+    pub confirm_single_stage: Option<usize>,
+    pub confirm_stage_reset: Option<u8>,
 
     // Tab 5: Activity (活动)
     pub activity_spirit_search: String,
     pub activity_weekly_search: String,
     pub gift_share_url_input: String,
-    pub ranked_script_active: bool,
-    pub star_hunt_active: bool,
     pub star_hunt_gold_limit: u64,
     pub star_hunt_stop_id: u32,
     pub red_packet_listening: bool,
+    pub red_packet_count: u32,
 
     // Tab 6: Lineup / Battle / Replays (阵容)
     pub formation_code_input: String,
@@ -466,6 +499,7 @@ pub struct UiState {
     pub story_search: String,
     pub story_filter: StoryFilter,
     pub story_selected_ids: Vec<i64>,
+    pub story_page: usize,
 
     // Tab 8: Other (其它)
     pub new_model_src_id: u32,
@@ -523,18 +557,16 @@ impl UiState {
 
             resource_category: ResourceCategory::All,
             resource_search: String::new(),
-            cultivation_scope: 0,
-            cultivation_shenyun_only: true,
-            cultivation_accept_zhansheng: true,
+            cultivation_target: 55_000,
             selected_shop: ExchangeShopId::Alliance,
             shop_buy_count: 1,
 
-            daily_confirm_donate_pending: false,
+            daily_confirmation: None,
 
             record_mode: PacketRecordMode::Idle,
             new_stage_name: "新刷关阶段".to_owned(),
             new_stage_action: GrindAction::Run,
-            new_stage_target: "boss_stage".to_owned(),
+            new_stage_target: String::new(),
             new_stage_repeat: 5,
             new_stage_max_failures: 3,
             new_stage_cooldown_ms: 800,
@@ -542,15 +574,17 @@ impl UiState {
             new_stage_formation: String::new(),
             show_add_stage_form: false,
             queue_risk_prompt_open: false,
+            single_stage_index: 0,
+            confirm_single_stage: None,
+            confirm_stage_reset: None,
 
             activity_spirit_search: String::new(),
             activity_weekly_search: String::new(),
             gift_share_url_input: String::new(),
-            ranked_script_active: false,
-            star_hunt_active: false,
             star_hunt_gold_limit: 500_000,
             star_hunt_stop_id: 0,
             red_packet_listening: false,
+            red_packet_count: 0,
 
             formation_code_input: String::new(),
             parsed_formation_preview: None,
@@ -576,6 +610,7 @@ impl UiState {
             story_search: String::new(),
             story_filter: StoryFilter::All,
             story_selected_ids: Vec::new(),
+            story_page: 0,
 
             new_model_src_id: 0,
             new_model_dst_id: 0,

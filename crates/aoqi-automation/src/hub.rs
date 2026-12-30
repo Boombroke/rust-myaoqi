@@ -68,6 +68,9 @@ struct HubInner {
     last_packet_heartbeat_ms: Option<u64>,
 
     daily: DailyEngine,
+    story: crate::story::StoryRun,
+    tasks_synced: bool,
+    login_daily_checked: bool,
     queue: QueueScheduler,
     world: WorldStateStore,
     replays: ReplayStore,
@@ -113,6 +116,9 @@ impl AutomationHub {
             recent: VecDeque::with_capacity(RECENT_COMMAND_CAP),
             last_packet_heartbeat_ms: None,
             daily: DailyEngine::new(),
+            story: crate::story::StoryRun::default(),
+            tasks_synced: false,
+            login_daily_checked: false,
             queue: QueueScheduler::in_data_dir(data_dir),
             world: WorldStateStore::new(),
             replays: ReplayStore::new(replays_dir.as_ref()),
@@ -159,6 +165,15 @@ impl AutomationHub {
             g.bridge_ready = bridge_ready;
             g.socket_connected = socket_connected;
             g.services_ready = services_ready;
+            if !socket_connected && (g.tasks_synced || g.daily.active() || g.story.snapshot.active) {
+                g.tasks_synced = false;
+                if g.daily.active() {
+                    g.daily.cancel();
+                }
+                if g.story.snapshot.active {
+                    g.story.stop("连接断开，进度未确认。请重新同步。".into());
+                }
+            }
         }
     }
 
@@ -220,6 +235,7 @@ impl AutomationHub {
     ) -> Option<(String, String, Value)> {
         let g = self.inner.lock().ok()?;
         let spec = g.formations.get(formation_name)?;
+        aoqi_protocol::validate_lineup(&spec.slots).ok()?;
         Some(build_formation_apply_xt(spec))
     }
 
@@ -420,7 +436,9 @@ impl AutomationHub {
     }
 
     pub fn step_queue(&self) -> Option<QueueDirective> {
-        self.inner.lock().ok()?.queue.step()
+        let mut g = self.inner.lock().ok()?;
+        let HubInner { queue, world, .. } = &mut *g;
+        queue.step_with_inventory(|key| world.inventory_sample(key))
     }
 
     pub fn on_queue_battle_result(&self, won: bool) {
@@ -429,9 +447,16 @@ impl AutomationHub {
         }
     }
 
-    pub fn on_queue_battle_summary(&self, summary: &BattleSummary, observed_drops: &[String]) {
+    pub fn settle_queue_battle(&self, summary: &BattleSummary) {
         if let Ok(mut g) = self.inner.lock() {
-            g.queue.on_battle_summary(summary, observed_drops);
+            let HubInner { queue, world, .. } = &mut *g;
+            queue.settle_with_inventory(summary, |key| world.inventory_sample(key));
+        }
+    }
+
+    pub fn suspend_queue(&self, reason: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.suspend(reason);
         }
     }
 
@@ -528,21 +553,44 @@ impl AutomationHub {
     /// Feed an observed [`XtPacket`] into `WorldStateStore` and `DailyEngine`,
     /// and auto-save matched `1019_1_0` battle replays when enabled.
     pub fn observe_packet(&self, pkt: &XtPacket) -> WorldUpdateKind {
+        if pkt.direction != aoqi_protocol::PacketDirection::Inbound {
+            return WorldUpdateKind::Ignored;
+        }
         let mut auto_save_event: Option<(u64, PathBuf)> = None;
 
         let kind = {
             let Ok(mut g) = self.inner.lock() else {
                 return WorldUpdateKind::Ignored;
             };
+            g.story.observe(pkt);
+            let _ = g.daily.on_packet(pkt);
+            if pkt.ext == "TaskExtension" && crate::world::unwrap_payload_object(&pkt.params)
+                .is_some_and(crate::daily::is_rejected)
+            {
+                return WorldUpdateKind::Ignored;
+            }
             let kind = g.world.observe_packet(pkt);
+            if pkt.ext == "TaskExtension" && pkt.cmd == "6_0" && kind == WorldUpdateKind::Tasks
+                && crate::world::unwrap_payload_object(&pkt.params).is_some_and(|obj| {
+                    ["tasks", "tl", "list", "data"].iter().any(|k| obj.get(*k).is_some_and(Value::is_array))
+                })
+            {
+                g.tasks_synced = !g.world.tasks().is_empty();
+                if !g.tasks_synced {
+                    if g.story.snapshot.active {
+                        g.story.stop("任务列表已失效，请重新同步。".into());
+                    }
+                    if g.daily.active() {
+                        g.daily.cancel();
+                    }
+                }
+            }
             if pkt.timestamp_ms > 0 {
                 g.last_packet_heartbeat_ms = Some(
                     g.last_packet_heartbeat_ms
                         .map_or(pkt.timestamp_ms, |prev| prev.max(pkt.timestamp_ms)),
                 );
             }
-            let _ = g.daily.on_packet(pkt);
-
             if kind == WorldUpdateKind::Battle {
                 if let Some(summary) = g.world.snapshot().last_battle {
                     let matcher = StrategyMatcher::new(g.strategy.clone())
@@ -671,8 +719,10 @@ impl AutomationHub {
             .inner
             .lock()
             .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
-        let inserted = g.formations.add(spec);
-        g.formations.save()?;
+        let mut next = g.formations.clone();
+        let inserted = next.add(spec);
+        next.save()?;
+        g.formations = next;
         Ok(inserted)
     }
 
@@ -681,9 +731,11 @@ impl AutomationHub {
             .inner
             .lock()
             .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
-        let removed = g.formations.remove(name);
+        let mut next = g.formations.clone();
+        let removed = next.remove(name);
         if removed.is_some() {
-            g.formations.save()?;
+            next.save()?;
+            g.formations = next;
         }
         Ok(removed)
     }
@@ -693,8 +745,10 @@ impl AutomationHub {
             .inner
             .lock()
             .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
-        let count = g.formations.import_json(raw_json)?;
-        g.formations.save()?;
+        let mut next = g.formations.clone();
+        let count = next.import_json(raw_json)?;
+        next.save()?;
+        g.formations = next;
         Ok(count)
     }
 
@@ -731,11 +785,16 @@ impl AutomationHub {
             last_error: g.last_error.clone(),
             recent: g.recent.iter().cloned().collect(),
             daily: g.daily.snapshot(),
+            story: g.story.snapshot.clone(),
             queue: g.queue.snapshot(),
         }
     }
 
     /// Produce the current read-only [`WorldSnapshot`].
+    pub fn take_shop_offer(&self, item: &aoqi_protocol::ShopCatalogItem, count:u32, now:u64) -> bool {
+        self.inner.lock().is_ok_and(|mut g| g.world.take_shop_offer(item,count,now))
+    }
+
     pub fn world_snapshot(&self) -> WorldSnapshot {
         self.inner
             .lock()
@@ -751,5 +810,92 @@ impl AutomationHub {
     /// Produce the latest parsed [`SignInInfo`], if observed.
     pub fn sign_in_info(&self) -> Option<SignInInfo> {
         self.inner.lock().ok()?.world.sign_in_info().cloned()
+    }
+}
+
+impl AutomationHub {
+    pub fn start_story(&self, ids: Vec<i64>) -> Result<usize, &'static str> {
+        let mut guard = self.inner.lock().map_err(|_| "无法读取任务进度")?;
+        let g = &mut *guard;
+        if !g.socket_connected || !g.tasks_synced {
+            return Err("请先进入服务器并刷新剧情列表。");
+        }
+        if g.daily.active() {
+            return Err("日常进行中，请先停止或等待结束。");
+        }
+        if g.queue_is_busy() {
+            return Err("刷关尚未结束，请先停止队列。");
+        }
+        g.story.start(ids, g.world.tasks())
+    }
+
+    pub fn stop_story(&self, reason: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.story.stop(reason);
+        }
+    }
+
+    pub fn next_story_step(&self, now: std::time::Instant) -> Option<i64> {
+        let mut guard = self.inner.lock().ok()?;
+        let g = &mut *guard;
+        if !g.socket_connected || !g.tasks_synced || !g.story.snapshot.active {
+            return None;
+        }
+        g.story.poll(now, aoqi_telemetry::unix_millis(), g.world.tasks())
+    }
+
+    /// Only allow the opt-in free sign-in after the first inbound task list.
+    /// Reconnecting or refreshing the list cannot re-run an unattended job.
+    pub fn auto_daily_on_login(&self, preset: &DailyPresetConfig) -> bool {
+        let Ok(mut g) = self.inner.lock() else { return false };
+        if !g.socket_connected || !g.tasks_synced || g.login_daily_checked {
+            return false;
+        }
+        g.login_daily_checked = true;
+        if !preset.auto_run_on_login || !preset.items.contains(&DailyItemId::Sign)
+            || !g.enabled || g.daily.active() || g.story.snapshot.active
+            || g.queue_is_busy()
+        {
+            return false;
+        }
+        let mut safe = preset.clone();
+        safe.items = vec![DailyItemId::Sign];
+        g.daily.start(safe);
+        true
+    }
+
+    pub fn start_live_daily(&self, preset: DailyPresetConfig) -> Result<(), &'static str> {
+        let mut g = self.inner.lock().map_err(|_| "无法读取日常进度")?;
+        if !g.socket_connected || !g.tasks_synced {
+            return Err("请先进入服务器并在剧情页刷新任务。");
+        }
+        if !g.enabled || g.daily.active() || g.story.snapshot.active {
+            return Err("当前无法启动，请先停止正在执行的日常或剧情。");
+        }
+        if g.queue_is_busy() {
+            return Err("刷关尚未结束，请先停止队列。");
+        }
+        preset.validate_run()?;
+        g.login_daily_checked = true;
+        g.daily.start(preset);
+        Ok(())
+    }
+
+    pub fn arm_daily_reply(&self) -> Option<u64> {
+        self.inner.lock().ok()?.daily.arm_reply(aoqi_telemetry::unix_millis())
+    }
+
+    pub fn fail_live_daily(&self, reason: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.stop_unconfirmed(reason.into());
+        }
+    }
+}
+
+impl HubInner {
+    fn queue_is_busy(&self) -> bool {
+        use aoqi_protocol::QueueRunState::{Paused, Running};
+        // A paused queue may still have a pending settlement.
+        matches!(self.queue.snapshot().state, Running | Paused)
     }
 }

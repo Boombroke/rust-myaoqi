@@ -71,7 +71,7 @@ impl QueueStopCondition {
             Self::OnWin => "胜利即停",
             Self::AliveExpr => "存活条件",
             Self::TraitExpr => "特征条件",
-            Self::OnDropItem => "获得物品",
+            Self::OnDropItem => "目标库存增加",
         }
     }
 }
@@ -187,19 +187,25 @@ pub struct QueueConfig {
     pub suicide_pet_id: u32,
 }
 
+impl QueueConfig {
+    /// Isolate a selected stage without mutating the editable multi-stage list.
+    pub fn single_stage(&self, index: usize) -> Option<Self> {
+        let mut stage = self.stages.get(index)?.clone();
+        stage.enabled = true;
+        Some(Self { stages: vec![stage], ..self.clone() })
+    }
+}
+
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
-            stages: vec![
-                QueueStage::new("每日竞技场扫荡", GrindAction::Run, "ArenaExtension/16_24_A"),
-                QueueStage::new("活动副本刷取", GrindAction::Preset, "ChallengeExtensionV2/1024_1"),
-            ],
+            stages: vec![QueueStage::new("我的挑战", GrindAction::Run, "")],
             headless: false,
             notify: true,
             speak: false,
             warned: false,
             auto_ride_charge: false,
-            hospital_heal: true,
+            hospital_heal: false,
             suicide_interval_ms: 800,
             suicide_pet_id: 0,
         }

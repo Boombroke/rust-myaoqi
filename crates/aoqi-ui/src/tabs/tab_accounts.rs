@@ -1,4 +1,4 @@
-//! Tab 1 — 设置 (1:1 aligned with MyPura 2.0.1:
+//! Tab 1 — 设置 (MyPura 2.0.1:
 //! 「画面与帧率」多显卡自适应 720P-4K / 30-120FPS · 「战斗设置」· 「进化设置」· 「窗口与其它设置」· 「缓存与账号管理」).
 
 use aoqi_protocol::{
@@ -10,12 +10,37 @@ use egui::{
     Vec2,
 };
 
-use crate::state::{UiAction, UiState, UiViewData};
+use crate::state::{LocalFile, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
     card, danger_button, primary_button, secondary_button, section_label, status_pill, tag_badge,
     toggle_row,
 };
+
+/// Ctrl is intentional: normal scrolling must never change game speed.
+fn wheel_step(ui: &Ui, control: &egui::Response, enabled: bool) -> i32 {
+    if !enabled || !control.hovered() {
+        return 0;
+    }
+    ui.input(|input| {
+        input.events.iter().filter_map(|event| match event {
+            egui::Event::MouseWheel { delta, modifiers, .. }
+                if modifiers.ctrl && delta.y.abs() > 0.0 => Some(delta.y.signum() as i32),
+            _ => None,
+        }).sum::<i32>().clamp(-1, 1)
+    })
+}
+
+fn scale_slider(ui: &mut Ui, value: &mut u32, wheel: bool) {
+    let response = ui.add(Slider::new(value, 50..=300).suffix("%").step_by(5.0));
+    let step = wheel_step(ui, &response, wheel);
+    if step != 0 {
+        *value = value.saturating_add_signed(5 * step).clamp(50, 300);
+    }
+    if wheel {
+        response.on_hover_text("按住 Ctrl 滚动鼠标，每次调整 5%");
+    }
+}
 
 pub fn draw(
     ui: &mut Ui,
@@ -163,7 +188,7 @@ pub fn draw(
             ui,
             palette,
             "挂机自动化智能省电降帧",
-            Some("运行日常/刷关时切后台自动降帧省电，低配机零卡顿且不影响刷关速度"),
+            Some("日常或刷关运行时，切到后台会降低画面刷新频率以节省电量"),
             &mut view.settings.performance.automation_eco_throttle,
         ) {
             actions.push(UiAction::SetAutomationEcoThrottle(
@@ -204,7 +229,7 @@ pub fn draw(
 
     ui.add_space(6.0);
 
-    // 2. 战斗设置 (Exact MyPura 2.0.1 copy)
+    // 2. 战斗设置
     card(ui, palette, Some("战斗设置"), None, |ui| {
         ui.columns(3, |cols| {
             for (idx, mode) in BattleMode::ALL.iter().copied().enumerate() {
@@ -227,12 +252,14 @@ pub fn draw(
         ui.add_space(4.0);
         ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(90.0, 180.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("超级变速倍率").size(11.0).color(palette.text_secondary));
-            if ui
-                .add(Slider::new(&mut view.settings.performance.speed, 1..=10).suffix("x"))
-                .changed()
-            {
-                actions.push(UiAction::SetSpeed(view.settings.performance.speed));
+            ui.label(RichText::new("游戏倍速").size(12.5).color(palette.text_secondary));
+            let speed = &mut view.settings.performance.speed;
+            let before = *speed;
+            let response = ui.add(Slider::new(speed, 1..=10).suffix("x"));
+            let step = wheel_step(ui, &response, view.settings.game.wheel_adjust_controls);
+            *speed = (i32::from(*speed) + step).clamp(1, 10) as u8;
+            if *speed != before {
+                actions.push(UiAction::SetSpeed(*speed));
             }
         });
 
@@ -244,104 +271,75 @@ pub fn draw(
             Some("*手动和刷关战斗自动回血请在此设置"),
             &mut g.auto_recovery,
         );
-        toggle_row(
-            ui,
-            palette,
-            "完整战斗特效",
-            None,
-            &mut g.full_battle_effects,
-        );
+        ui.collapsing("旧版外观配置 · 仅本地保存", |ui| {
+            ui.weak("这些旧版选项可导入和编辑，尚不能替换游戏内的卡面、段位和背景。");
+            let sel_w = (ui.available_width() - 106.0).clamp(110.0, 220.0);
+            Grid::new("aoqi_settings_cosmetics_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(6.0, 4.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("自定义荣誉卡面").size(11.0).color(palette.text_secondary));
+                    let cur_card = CARD_SURFACE_PRESETS
+                        .iter()
+                        .find(|&&(id, _)| id == g.card_surface)
+                        .map(|&(_, n)| n)
+                        .unwrap_or("维持原样");
+                    ComboBox::from_id_salt("set_card_surface")
+                        .width(sel_w)
+                        .selected_text(cur_card)
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in CARD_SURFACE_PRESETS {
+                                ui.selectable_value(&mut g.card_surface, id, label);
+                            }
+                        });
+                    ui.end_row();
 
-        let sel_w = (ui.available_width() - 106.0).clamp(110.0, 220.0);
-        Grid::new("aoqi_settings_cosmetics_grid")
-            .num_columns(2)
-            .spacing(Vec2::new(6.0, 4.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("自定义荣誉卡面").size(11.0).color(palette.text_secondary));
-                let cur_card = CARD_SURFACE_PRESETS
-                    .iter()
-                    .find(|&&(id, _)| id == g.card_surface)
-                    .map(|&(_, n)| n)
-                    .unwrap_or("维持原样");
-                ComboBox::from_id_salt("set_card_surface")
-                    .width(sel_w)
-                    .selected_text(cur_card)
-                    .show_ui(ui, |ui| {
-                        for &(id, label) in CARD_SURFACE_PRESETS {
-                            ui.selectable_value(&mut g.card_surface, id, label);
+                    ui.label(RichText::new("自定义形象卡").size(11.0).color(palette.text_secondary));
+                    let cur_skin = USER_SKIN_PRESETS
+                        .iter()
+                        .find(|&&(id, _)| id == g.user_skin)
+                        .map(|&(_, n)| n)
+                        .unwrap_or("维持原样");
+                    ComboBox::from_id_salt("set_user_skin")
+                        .width(sel_w)
+                        .selected_text(cur_skin)
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in USER_SKIN_PRESETS {
+                                ui.selectable_value(&mut g.user_skin, id, label);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(RichText::new("自定义段位").size(11.0).color(palette.text_secondary));
+                    ui.add(DragValue::new(&mut g.ranking).range(0..=9999));
+                    ui.end_row();
+
+                    ui.label(RichText::new("自定义战前海报").size(11.0).color(palette.text_secondary));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut g.poster_path)
+                            .desired_width(sel_w - 66.0).hint_text("图片路径"));
+                        if secondary_button(ui, palette, "浏览").clicked() {
+                            actions.push(UiAction::Browse(LocalFile::Poster));
                         }
                     });
-                ui.end_row();
+                    ui.end_row();
 
-                ui.label(RichText::new("自定义形象卡").size(11.0).color(palette.text_secondary));
-                let cur_skin = USER_SKIN_PRESETS
-                    .iter()
-                    .find(|&&(id, _)| id == g.user_skin)
-                    .map(|&(_, n)| n)
-                    .unwrap_or("维持原样");
-                ComboBox::from_id_salt("set_user_skin")
-                    .width(sel_w)
-                    .selected_text(cur_skin)
-                    .show_ui(ui, |ui| {
-                        for &(id, label) in USER_SKIN_PRESETS {
-                            ui.selectable_value(&mut g.user_skin, id, label);
+                    ui.label(RichText::new("自定义战斗背景").size(11.0).color(palette.text_secondary));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut g.background_path)
+                            .desired_width(sel_w - 66.0).hint_text("图片路径"));
+                        if secondary_button(ui, palette, "浏览").clicked() {
+                            actions.push(UiAction::Browse(LocalFile::Background));
                         }
                     });
-                ui.end_row();
-
-                ui.label(RichText::new("自定义段位").size(11.0).color(palette.text_secondary));
-                ui.add(DragValue::new(&mut g.ranking).range(0..=9999));
-                ui.end_row();
-
-                ui.label(RichText::new("自定义战前海报").size(11.0).color(palette.text_secondary));
-                ui.add(
-                    egui::TextEdit::singleline(&mut g.poster_path)
-                        .desired_width(sel_w)
-                        .hint_text("建议 960×560 图片路径"),
-                );
-                ui.end_row();
-
-                ui.label(RichText::new("自定义战斗背景").size(11.0).color(palette.text_secondary));
-                ui.add(
-                    egui::TextEdit::singleline(&mut g.background_path)
-                        .desired_width(sel_w)
-                        .hint_text("可选本地背景图路径"),
-                );
-                ui.end_row();
-            });
+                    ui.end_row();
+                });
+        });
     });
 
     ui.add_space(6.0);
 
-    // 3. 进化设置 (Exact MyPura 2.0.1 copy)
-    card(ui, palette, Some("进化设置"), None, |ui| {
-        let g = &mut view.settings.game;
-        toggle_row(
-            ui,
-            palette,
-            "自动回溯原位",
-            Some("*精灵选择继承进化时保持背包顺序"),
-            &mut g.restore,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "自动设置精英",
-            Some("*精灵选择领取或进化时自动设置为精英"),
-            &mut g.auto_elite,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "继承后同步背包码",
-            Some("*精灵选择继承进化时同步更新背包码"),
-            &mut g.sync_evolved_packages,
-        );
-    });
-
-    ui.add_space(6.0);
-
-    // 4. 外观、窗口与其它设置 (Exact MyPura 2.0.1 copy)
+    // 4. 外观、窗口与其它设置
     card(ui, palette, Some("外观与其它设置"), None, |ui| {
         ui.columns(3, |cols| {
             for (idx, t) in ThemeKind::ALL.iter().copied().enumerate() {
@@ -381,20 +379,25 @@ pub fn draw(
 
         ui.add_space(5.0);
         ui.spacing_mut().slider_width = (ui.available_width() - 170.0).clamp(80.0, 170.0);
+        let wheel = view.settings.game.wheel_adjust_controls;
         Grid::new("aoqi_settings_scale_grid")
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("游戏窗口缩放比例").size(11.0).color(palette.text_secondary));
-                ui.add(Slider::new(&mut view.settings.game.window_scale, 50..=200).suffix("%"));
+                ui.label(RichText::new("游戏窗口缩放").size(12.5).color(palette.text_secondary));
+                scale_slider(ui, &mut view.settings.game.window_scale, wheel);
                 ui.end_row();
-                ui.label(RichText::new("功能窗口缩放比例").size(11.0).color(palette.text_secondary));
-                ui.add(
-                    Slider::new(&mut view.settings.game.function_window_scale, 50..=200)
-                        .suffix("%"),
-                );
+                ui.label(RichText::new("辅助窗口缩放").size(12.5).color(palette.text_secondary));
+                scale_slider(ui, &mut view.settings.game.function_window_scale, wheel);
                 ui.end_row();
             });
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, palette, "恢复 100%").clicked() {
+                view.settings.game.window_scale = 100;
+                view.settings.game.function_window_scale = 100;
+            }
+            ui.label(RichText::new("松开滑块生效，自动适配屏幕大小").size(12.0).color(palette.text_secondary));
+        });
 
         ui.add_space(3.0);
         if toggle_row(ui, palette, "游戏窗口置顶", None, &mut view.settings.game.topmost) {
@@ -404,29 +407,15 @@ pub fn draw(
         toggle_row(
             ui,
             palette,
-            "滚轮调整控件",
-            Some("兼容 Pro 滚轮操作"),
+            "Ctrl + 滚轮调整倍速与窗口缩放",
+            Some("指向滑块，按住 Ctrl 滚动鼠标。普通滚动只翻页"),
             &mut view.settings.game.wheel_adjust_controls,
         );
         toggle_row(
             ui,
             palette,
-            "稀有源兽提醒",
-            Some("*执行日常期间获得稀有源兽将会通知"),
-            &mut view.settings.game.rare_reminder,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "背包 H5 宠物模型",
-            Some("即时切换，缺少资源时使用原模型"),
-            &mut view.settings.game.backpack_hd,
-        );
-        toggle_row(
-            ui,
-            palette,
-            "截图时隐藏登录器所有窗口",
-            None,
+            "截图只保留游戏画面",
+            Some("关闭时保存含工具栏的完整游戏窗口。两种模式均不截取桌面或独立辅助窗口"),
             &mut view.settings.display.hide_launcher_windows_on_capture,
         );
         toggle_row(
@@ -454,16 +443,20 @@ pub fn draw(
                 view.settings.performance.background_sleep,
             ));
         }
-        toggle_row(ui, palette, "桌宠", None, &mut view.settings.display.pet_enabled);
-        if view.settings.display.pet_enabled {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("桌宠缩放").size(11.0).color(palette.text_secondary));
-                ui.add(
-                    Slider::new(&mut view.settings.display.pet_scale_percent, 50..=200)
-                        .suffix("%"),
-                );
-            });
-        }
+        ui.collapsing("查看未启用的旧版配置", |ui| {
+            ui.weak("以下值仅用于迁移，当前不会触发游戏内操作。");
+            let g = &view.settings.game;
+            for (label, value) in [
+                ("继承进化后回位", g.restore),
+                ("进化后设置精英", g.auto_elite),
+                ("同步背包码", g.sync_evolved_packages),
+                ("稀有源兽提醒", g.rare_reminder),
+                ("背包 H5 模型", g.backpack_hd),
+                ("桌宠", view.settings.display.pet_enabled),
+            ] {
+                ui.label(format!("{label} · 旧配置{}", if value { "已勾选" } else { "未勾选" }));
+            }
+        });
     });
 
     ui.add_space(6.0);
@@ -593,7 +586,6 @@ pub fn draw(
                     ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
                         if !is_active && primary_button(ui, palette, "切换账号").clicked() {
-                            view.settings.active_account_id = acc.id.clone();
                             actions.push(UiAction::SwitchAccount(acc.id.clone()));
                         }
                         if secondary_button(ui, palette, "独立多开启动").clicked() {
@@ -611,9 +603,12 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.mypura_import_path)
-                    .desired_width((ui.available_width() - 72.0).max(110.0))
+                    .desired_width((ui.available_width() - 116.0).max(110.0))
                     .hint_text("MyPura settings.json 路径"),
             );
+            if secondary_button(ui, palette, "浏览").clicked() {
+                actions.push(UiAction::Browse(LocalFile::MyPuraSettings));
+            }
             if secondary_button(ui, palette, "导入").clicked() {
                 let p = state.mypura_import_path.trim();
                 if !p.is_empty() {
@@ -624,9 +619,12 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.legacy_ini_import_path)
-                    .desired_width((ui.available_width() - 72.0).max(110.0))
+                    .desired_width((ui.available_width() - 116.0).max(110.0))
                     .hint_text("旧版 config.ini 路径"),
             );
+            if secondary_button(ui, palette, "浏览").clicked() {
+                actions.push(UiAction::Browse(LocalFile::LegacyIni));
+            }
             if secondary_button(ui, palette, "导入").clicked() {
                 let p = state.legacy_ini_import_path.trim();
                 if !p.is_empty() {
@@ -660,9 +658,48 @@ fn segmented_option_button(
     };
     ui.add_sized(
         Vec2::new(ui.available_width(), 24.0),
-        Button::new(RichText::new(label).size(11.0).strong().color(text_color))
+        Button::new(RichText::new(label).size(12.0).strong().color(text_color))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(5)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_wheel_ignores_normal_scroll_and_disabled_controls() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut value = 100;
+        let point = egui::pos2(32.0, 12.0);
+        for (enabled, ctrl, direction, expected) in [
+            (true, false, 1.0, 100),
+            (false, true, 1.0, 100),
+            (true, true, 1.0, 105),
+            (true, true, -1.0, 100),
+        ] {
+            let modifiers = egui::Modifiers { ctrl, ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(330.0, 160.0))),
+                events: vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, direction),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers,
+                    }
+                ],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| scale_slider(ui, &mut value, enabled))
+                .textures_delta
+                .clear();
+            assert_eq!(value, expected);
+        }
+    }
 }

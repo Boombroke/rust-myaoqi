@@ -173,6 +173,8 @@ pub struct SharedUiState {
     pub mouse_visible: Arc<AtomicBool>,
     pub clipboard: Arc<Mutex<String>>,
     pub last_download_error: Arc<Mutex<Option<String>>>,
+    /// The GPU target may already exist while the movie has not been fetched yet.
+    pub(crate) root_movie_loaded: Arc<AtomicBool>,
 }
 
 impl Default for SharedUiState {
@@ -182,6 +184,7 @@ impl Default for SharedUiState {
             mouse_visible: Arc::new(AtomicBool::new(true)),
             clipboard: Arc::new(Mutex::new(String::new())),
             last_download_error: Arc::new(Mutex::new(None)),
+            root_movie_loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 }

@@ -17,6 +17,7 @@ pub mod daily;
 pub mod error;
 pub mod hub;
 pub mod queue;
+mod story;
 pub mod world;
 
 pub use battle_analyzer::{
@@ -228,6 +229,9 @@ mod tests {
         assert_eq!(summary.total_damage_dealt_a, 3_757_030);
         assert_eq!(summary.total_damage_dealt_b, 35_521_300);
         assert_eq!(summary.turn_log.len(), 56);
+        assert_eq!(summary.survival_a, Some(aoqi_protocol::TeamSurvival { alive: 0, total: 7 }));
+        assert_eq!(summary.survival_b, Some(aoqi_protocol::TeamSurvival { alive: 7, total: 8 }));
+        assert_eq!(summary.victory_a, Some(false));
     }
 
     #[test]
@@ -252,6 +256,9 @@ mod tests {
         assert_eq!(summary.total_damage_dealt_a, 50_517_906);
         assert_eq!(summary.total_damage_dealt_b, 53_536_540);
         assert_eq!(summary.turn_log.len(), 70);
+        assert_eq!(summary.survival_a, Some(aoqi_protocol::TeamSurvival { alive: 0, total: 7 }));
+        assert_eq!(summary.survival_b, Some(aoqi_protocol::TeamSurvival { alive: 8, total: 8 }));
+        assert_eq!(summary.victory_a, Some(false));
     }
 
     // -------------------------------------------------------------------------
@@ -332,6 +339,14 @@ mod tests {
         assert_eq!(reloaded.load().expect("reload"), 1);
         assert_eq!(reloaded.get("破阵一队").unwrap().notes, "更新后的备注");
 
+        // A bad last entry must not change the earlier entry on a partial import.
+        let mut changed = f1.clone();
+        changed.notes.clear();
+        let mut invalid = f1.clone();
+        invalid.slots[1].slot_index = 0;
+        assert!(reloaded.import_json(&serde_json::to_string(&[changed, invalid]).unwrap()).is_err());
+        assert_eq!(reloaded.export_json().unwrap(), exported);
+
         // Import single JSON object + remove.
         let single_json = serde_json::to_string(&FormationSpec {
             name: "竞技速攻".to_owned(),
@@ -356,7 +371,7 @@ mod tests {
 
     #[test]
     fn strategy_matcher_evaluates_exclusions_win_only_activity_and_autosave() {
-        let summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        let mut summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap();
 
         // Matching win + activity filter + auto_save enabled.
         let cfg = StrategyConfig {
@@ -367,6 +382,8 @@ mod tests {
             auto_save_matched_replays: true,
         };
         let matcher = StrategyMatcher::new(cfg.clone()).win_only(true);
+        assert!(!matcher.evaluate(&summary).matched, "no final HP in fixture");
+        summary.victory_a = Some(true);
         let res = matcher.evaluate(&summary);
         assert!(res.matched);
         assert!(res.should_save_replay);
@@ -394,9 +411,9 @@ mod tests {
         assert!(no_save_res.matched);
         assert!(!no_save_res.should_save_replay);
 
-        // Win-only rejects loss (`win_flag = Some(0)`).
+        // Win-only rejects a confirmed loss.
         let mut lost = summary.clone();
-        lost.win_flag = Some(0);
+        lost.victory_a = Some(false);
         let win_only = StrategyMatcher::new(StrategyConfig::default()).win_only(true);
         assert!(!win_only.evaluate(&lost).matched);
     }
@@ -418,6 +435,7 @@ mod tests {
         assert_eq!(initial.total, 19);
 
         let mut executed_items = Vec::new();
+        let mut expected_ext = String::new();
         let mut guard = 0usize;
         while let Some((item, action)) = engine.next_action() {
             guard += 1;
@@ -430,8 +448,12 @@ mod tests {
 
             match action {
                 DailyStepAction::WaitEvent { expected_cmd, .. } => {
-                    let pkt = make_xt("TestExt", &expected_cmd, json!({"ok": true}), 1000);
+                    let pkt = make_xt(&expected_ext, &expected_cmd, json!({"ok": true}), 1000);
                     assert!(engine.on_packet(&pkt));
+                }
+                DailyStepAction::SendXt { ext, .. } => {
+                    expected_ext = ext;
+                    engine.on_action_result(true, "sent".to_owned());
                 }
                 _ => engine.on_action_result(true, "ok".to_owned()),
             }
@@ -553,6 +575,140 @@ mod tests {
     // -------------------------------------------------------------------------
     // 4. QueueScheduler & Crash-Safe Checkpoint Persistence Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn survival_uses_last_hp_after_resurrection_not_damage_or_flag() {
+        use aoqi_protocol::{QueueStopCondition, TeamSurvival};
+        let mut fixture = json!({
+            "_cmd": "1019_1_0",
+            "br": {"bi": 1, "win": 0, "or": {"team":[
+                {"id":0,"players":[{"cts":[{"id":10},{"id":11}]}]},
+                {"id":1,"players":[{"cts":[{"id":10}]}]}
+            ]},"fr":[{"rl":[
+                {"cti":1,"cci":10,"cn":{"ahp":1},"trl":[
+                    {"tti":0,"tci":10,"tn":{"ahp":0,"att_hps":"-999"}},
+                    {"tti":0,"tci":11,"tn":{"ahp":1}}
+                ]},
+                {"cti":0,"cci":10,"cn":{"ahp":10},"trl":[
+                    {"tti":1,"tci":10,"tn":{"ahp":0}}
+                ]}
+            ]}]}
+        });
+        let mut stage = QueueStage::new("存活", GrindAction::Run, "test");
+        stage.stop_condition = QueueStopCondition::AliveExpr;
+        stage.condition_expr = "全活".into();
+        let s = analyze_battle_json(&fixture.to_string()).unwrap();
+        assert_eq!(s.survival_a, Some(TeamSurvival { alive: 2, total: 2 }));
+        assert_eq!(s.victory_a, Some(true));
+        assert_eq!(s.total_damage_dealt_b, 999);
+        assert!(evaluate_stage_stop_condition(&stage, Some(&s), true, &[], 1).0);
+        fixture["br"]["fr"][0]["rl"][1]["cn"] = json!({});
+        let missing = analyze_battle_json(&fixture.to_string()).unwrap();
+        assert!(missing.survival_a.is_none());
+        assert_eq!(missing.victory_a, None);
+        stage.condition_expr = "全死".into();
+        assert!(!evaluate_stage_stop_condition(&stage, Some(&missing), false, &[], 1).0);
+        let mut q = QueueScheduler::in_memory();
+        q.start(QueueConfig { stages: vec![stage], ..Default::default() });
+        q.step().unwrap();
+        q.on_battle_summary(&missing, &[]);
+        assert_eq!(q.snapshot().state, QueueRunState::Failed);
+        assert!(q.step().is_none());
+    }
+
+    #[test]
+    fn live_queue_requires_new_inbound_inventory_for_exact_target() {
+        use aoqi_protocol::QueueStopCondition;
+        let dir = temp_test_dir("queue_live_inventory");
+        let hub = AutomationHub::new(&dir, dir.join("replays"), Logger::in_memory());
+        let mut stage = QueueStage::new("获取物品", GrindAction::Run, "test");
+        stage.stop_condition = QueueStopCondition::OnDropItem;
+        stage.condition_expr = "宝石".into();
+        let cfg = QueueConfig { stages: vec![stage], ..Default::default() };
+        let mut summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        let inv = |qty| make_xt("UserExtension","2_1_10",json!({"inventory":{"宝石":qty}}), 123);
+        hub.start_queue(cfg.clone());
+        assert!(hub.step_queue().is_none(), "must not send without a baseline");
+        assert_eq!(hub.queue_snapshot().state, QueueRunState::Failed);
+        hub.observe_packet(&inv(10));
+        hub.resume_queue();
+        hub.step_queue().unwrap();
+        let mut outgoing = inv(11);
+        outgoing.direction = PacketDirection::Outbound;
+        hub.observe_packet(&outgoing);
+        hub.observe_packet(&make_xt("UserExtension","2_1_10", json!({"inventory":{"超级宝石":10}}), 124));
+        hub.settle_queue_battle(&summary);
+        assert_eq!(hub.queue_snapshot().state, QueueRunState::Failed);
+        assert!(hub.step_queue().is_none());
+        hub.start_queue(cfg);
+        hub.step_queue().unwrap();
+        hub.observe_packet(&inv(10));
+        hub.settle_queue_battle(&summary);
+        assert_eq!(hub.queue_snapshot().state, QueueRunState::Running);
+        hub.step_queue().unwrap();
+        hub.observe_packet(&inv(11));
+        summary.battle_id += 1;
+        hub.settle_queue_battle(&summary);
+        assert_eq!(hub.queue_snapshot().state, QueueRunState::Completed);
+        assert_eq!(hub.queue_snapshot().total_runs, 2);
+        assert!(hub.step_queue().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_conditions_and_duplicate_battles_fail_closed() {
+        use aoqi_protocol::QueueStopCondition;
+        let mut stage = QueueStage::new("队列", GrindAction::Run, "test");
+        stage.stop_condition = QueueStopCondition::TraitExpr;
+        stage.condition_expr = "damage>100 && bad_type".into();
+        let mut q = QueueScheduler::in_memory();
+        q.start(QueueConfig { stages: vec![stage.clone()], ..Default::default() });
+        assert!(q.step().is_none());
+        assert_eq!(q.snapshot().state, QueueRunState::Failed);
+        stage.condition_expr = "rounds>=8".into();
+        stage.repeat = 2;
+        q.start(QueueConfig { stages: vec![stage.clone()], ..Default::default() });
+        let summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        for _ in 0..2 {
+            q.step().unwrap();
+            q.settle_with_inventory(&summary, |_| None);
+        }
+        assert_eq!(q.snapshot().state, QueueRunState::Failed);
+        assert_eq!(q.snapshot().total_runs, 1);
+        stage.repeat = 1;
+        q.start(QueueConfig { stages: vec![stage], ..Default::default() });
+        q.step().unwrap();
+        q.settle_with_inventory(&summary, |_| None);
+        assert_eq!(q.snapshot().state, QueueRunState::Failed);
+        assert!(q.step().is_none());
+        q.resume();
+        assert_eq!(q.snapshot().state, QueueRunState::Failed, "resume cannot bypass cap");
+    }
+
+    #[test]
+    fn selected_stage_is_isolated_and_pausing_preserves_the_pending_settlement() {
+        let mut cfg = QueueConfig::default();
+        let mut selected = QueueStage::new("只运行这关", GrindAction::Run, "B");
+        selected.enabled = false;
+        selected.repeat = 2;
+        cfg.stages.push(selected);
+        let single = cfg.single_stage(1).unwrap();
+        assert!(cfg.single_stage(2).is_none());
+        assert_eq!(single.stages.len(), 1);
+        assert!(!cfg.stages[1].enabled);
+        let mut q = QueueScheduler::in_memory();
+        q.start(single);
+        assert_eq!(q.step().unwrap().target_code, "B");
+        q.pause();
+        q.resume();
+        assert!(q.step().is_none(), "must not resend a pending challenge");
+        q.pause();
+        q.settle_with_inventory(&analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap(), |_| None);
+        assert_eq!(q.snapshot().state, QueueRunState::Paused);
+        assert_eq!(q.snapshot().total_runs, 1);
+        q.resume();
+        assert_eq!(q.step().unwrap().repeat_index, 1);
+    }
 
     #[test]
     fn queue_scheduler_runs_stages_respects_stop_on_win_headless_and_triggers() {
@@ -919,8 +1075,17 @@ mod tests {
             },
         );
 
-        let battle_val: serde_json::Value =
+        let mut battle_val: serde_json::Value =
             serde_json::from_str(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        battle_val["br"]["win"] = json!(0);
+        battle_val["br"]["or"] = json!({"team": [
+            {"id":0, "players":[{"cts":[{"id":2523}]}]},
+            {"id":1, "players":[{"cts":[{"id":100001}]}]}
+        ]});
+        let turns = &mut battle_val["br"]["fr"][0]["rl"];
+        turns[1]["cn"] = json!({"ahp": 0});
+        turns[1]["trl"][0]["tti"] = json!(0);
+        turns[1]["trl"][0]["tn"]["ahp"] = json!(123);
         let pkt = make_xt("BattleExtension", "1019_1_0", battle_val, 2000);
         assert_eq!(hub.observe_packet(&pkt), WorldUpdateKind::Battle);
 
@@ -1032,6 +1197,142 @@ mod tests {
         assert_eq!(world.observe_packet(&p3), WorldUpdateKind::Arena);
         assert_eq!(world.arena_info().unwrap().rank, Some(7));
         assert_eq!(world.snapshot().materials.get("arena_score"), Some(&3100));
+    }
+
+    #[test]
+    fn live_daily_only_autoruns_selected_sign_after_sync_once_and_never_retries_writes() {
+        let dir = temp_test_dir("login_daily");
+        let hub = AutomationHub::from_runtime_paths(&RuntimePaths::from_root(&dir), Logger::in_memory());
+        let preset = DailyPresetConfig {
+            items: DailyItemId::ALL.to_vec(),
+            auto_run_on_login: true,
+            ..DailyPresetConfig::default()
+        };
+        let mut list = make_xt("TaskExtension", "6_0", json!({"tl":[{"tid":1,"s":1}]}), 100);
+        assert!(hub.start_live_daily(preset.clone()).is_err());
+        hub.set_connection_state(true, true, true, true);
+        assert!(!hub.auto_daily_on_login(&preset));
+        list.direction = PacketDirection::Outbound;
+        hub.observe_packet(&list);
+        assert!(!hub.auto_daily_on_login(&preset));
+        list.direction = PacketDirection::Inbound;
+        hub.observe_packet(&list);
+        assert!(hub.auto_daily_on_login(&preset));
+        assert_eq!(hub.daily_snapshot().total, 1);
+        assert_eq!(hub.next_daily_action().unwrap().0, DailyItemId::Sign);
+        assert_eq!(hub.arm_daily_reply(), Some(5_000));
+        let mut query = make_xt("LeagueExtension", "1015_2A", json!({"ok":true}), 1);
+        hub.observe_packet(&query);
+        assert!(hub.next_daily_action().is_none(), "stale reply must not wake the job");
+        query.timestamp_ms = aoqi_telemetry::unix_millis();
+        hub.observe_packet(&query);
+        assert!(matches!(hub.next_daily_action(), Some((_, DailyStepAction::SendXt { ref cmd, .. })) if cmd == "1015_2_M"));
+        assert_eq!(hub.arm_daily_reply(), Some(5_000));
+        hub.observe_packet(&make_xt("LeagueExtension", "1015_2_M",
+            json!({"ok":true, "error":"denied"}), aoqi_telemetry::unix_millis()));
+        assert_eq!(hub.daily_snapshot().failed, 1);
+        assert!(hub.next_daily_action().is_none());
+        hub.set_connection_state(false, false, false, false);
+        hub.set_connection_state(true, true, true, true);
+        hub.observe_packet(&list);
+        assert!(!hub.auto_daily_on_login(&preset));
+        let mut invalid = preset.clone();
+        invalid.count = u32::MAX;
+        assert!(hub.start_live_daily(invalid).is_err());
+        hub.start_live_daily(preset).unwrap();
+        hub.next_daily_action().unwrap();
+        hub.arm_daily_reply().unwrap();
+        hub.fail_live_daily("timeout");
+        assert_eq!(hub.daily_snapshot().failed, 1);
+        assert!(!hub.daily_snapshot().active);
+        assert!(hub.next_daily_action().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_daily_requests_have_response_barriers() {
+        for item in DailyItemId::ALL {
+            let steps = build_actions_for_item(item, &DailyPresetConfig::default());
+            for (index, action) in steps.iter().enumerate() {
+                if let DailyStepAction::SendXt { ext, .. } = action {
+                    let Some(DailyStepAction::WaitEvent {expected_cmd, ..}) = steps.get(index + 1) else {
+                        panic!("{item:?} {index} send lacks reply barrier");
+                    };
+                    assert_eq!(aoqi_protocol::infer_extension_from_cmd(expected_cmd), ext,
+                        "direct reply for {item:?} {expected_cmd} must reach the correct extension");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn story_and_daily_wait_for_grind_and_are_not_restarted_by_refresh() {
+        let dir = temp_test_dir("daily_mutual_exclusion");
+        let hub = AutomationHub::from_runtime_paths(&RuntimePaths::from_root(&dir), Logger::in_memory());
+        let preset = DailyPresetConfig { auto_run_on_login: true, ..Default::default() };
+        hub.set_connection_state(true, true, true, true);
+        let list = make_xt("TaskExtension", "6_0", json!({"tl":[{"tid":1, "s":1}]}), 100);
+        hub.observe_packet(&list);
+        hub.start_queue(aoqi_protocol::QueueConfig::default());
+        assert!(!hub.auto_daily_on_login(&preset));
+        for paused in [false, true] {
+            if paused {
+                hub.pause_queue();
+            }
+            assert!(hub.start_live_daily(preset.clone()).is_err());
+            assert!(hub.start_story(vec![1]).is_err());
+        }
+        hub.cancel_queue();
+        hub.observe_packet(&list);
+        assert!(!hub.auto_daily_on_login(&preset));
+        assert!(hub.start_live_daily(preset).is_ok());
+        assert!(hub.start_story(vec![1]).is_err());
+        hub.cancel_daily();
+        assert!(hub.start_story(vec![1]).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_daily_rejects_missing_late_and_contradictory_confirmations() {
+        let mut engine = DailyEngine::new();
+        engine.start(DailyPresetConfig { items: vec![DailyItemId::Sign], ..Default::default() });
+        for (i, cmd) in ["1015_2A", "1015_2_M", "39_0"].iter().enumerate() {
+            let (_, action) = engine.next_action().unwrap();
+            assert!(matches!(action, DailyStepAction::SendXt {cmd: ref c, ..} if c==cmd));
+            let t = 100 + i as u64;
+            let timeout = engine.arm_reply(t).unwrap();
+            let ext = aoqi_protocol::infer_extension_from_cmd(cmd);
+            assert!(!engine.on_packet(&make_xt(ext, cmd, json!({}), t)));
+            assert!(!engine.on_packet(&make_xt(ext, cmd, json!({"ok":true}), t+timeout)));
+            let payload = if i == 2 { json!({"ok":true, "signed":false}) } else { json!({"ok":true}) };
+            assert!(engine.on_packet(&make_xt(ext, cmd, payload, t)));
+        }
+        assert!(!engine.snapshot().active);
+        assert_eq!(engine.snapshot().failed, 1);
+        assert_eq!(engine.snapshot().completed, 0);
+    }
+
+    #[test]
+    fn live_story_ack_is_not_a_task_update_and_disconnect_stops_the_batch() {
+        let dir = temp_test_dir("story_live");
+        let hub = AutomationHub::from_runtime_paths(&RuntimePaths::from_root(&dir), Logger::in_memory());
+        hub.set_connection_state(true, true, true, true);
+        let before_sync = hub.start_story(vec![1, 2]);
+        assert!(before_sync.is_err());
+        let list = make_xt("TaskExtension", "6_0", json!({"tl":[{"tid":1,"s":1,"t":1},{"tid":2,"s":0}]}), 100);
+        hub.observe_packet(&list);
+        hub.start_story(vec![1, 2]).unwrap();
+        assert_eq!(hub.next_story_step(std::time::Instant::now()), Some(1));
+        hub.observe_packet(&make_xt("TaskExtension", "6_2", json!({"task_id":1,"ok":true}), aoqi_telemetry::unix_millis()));
+        assert_eq!(hub.world_snapshot().tasks[0].cur_step_id, Some(1));
+        assert_eq!(hub.status_snapshot().story.confirmed, 0);
+        hub.observe_packet(&make_xt("TaskExtension", "6_4", json!({"tid":1,"s":1,"t":2}), aoqi_telemetry::unix_millis()));
+        assert_eq!(hub.status_snapshot().story.confirmed, 1);
+        assert!(hub.start_live_daily(DailyPresetConfig::default()).is_err());
+        hub.set_connection_state(false, false, false, false);
+        assert!(hub.next_story_step(std::time::Instant::now()).is_none());
+        assert!(!hub.status_snapshot().story.active);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1239,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_engine_on_packet_supports_exact_and_prefix_wait_matching_with_rich_zh_progress() {
+    fn daily_engine_accepts_only_matching_inbound_confirmations() {
         let mut engine = DailyEngine::new();
         let mut preset = DailyPresetConfig::default();
         preset.items = vec![DailyItemId::Sign];
@@ -1252,7 +1553,7 @@ mod tests {
         assert!(msg1.contains("LeagueExtension/1015_2A"), "got: {msg1}");
         engine.on_action_result(true, "sent".to_owned());
 
-        // Step 2: WaitEvent expected_cmd="1015_2A" -> match via prefix ("1015_2A_ack")!
+        // Step 2: only the corresponding reply can advance the plan.
         let (_, act2) = engine.next_action().expect("step 2");
         assert!(matches!(
             act2,
@@ -1262,12 +1563,20 @@ mod tests {
         let unrelated = make_xt("MailBoxExtension", "62_1", json!({}), 100);
         assert!(!engine.on_packet(&unrelated));
 
-        // Prefix-matching packet completes the WaitEvent and records ext/cmd!
-        let prefix_pkt = make_xt("LeagueExtension", "1015_2A_ack", json!({"signed": false}), 110);
-        assert!(engine.on_packet(&prefix_pkt));
+        let prefix_pkt = make_xt("LeagueExtension", "1015_2A_ack", json!({"ok": true}), 110);
+        assert!(!engine.on_packet(&prefix_pkt));
+        let wrong = make_xt("OtherExtension", "1015_2A", json!({"ok": true}), 110);
+        assert!(!engine.on_packet(&wrong));
+        let empty = make_xt("LeagueExtension", "1015_2A", json!({}), 110);
+        assert!(!engine.on_packet(&empty));
+        let mut pkt = make_xt("LeagueExtension", "1015_2A", json!({"leagueId": 123}), 110);
+        pkt.direction = PacketDirection::Outbound;
+        assert!(!engine.on_packet(&pkt));
+        pkt.direction = PacketDirection::Inbound;
+        assert!(engine.on_packet(&pkt));
         let msg2 = &engine.snapshot().items[0].message;
-        assert!(msg2.contains("LeagueExtension/1015_2A_ack"), "got: {msg2}");
-        assert!(msg2.contains("前缀匹配"), "got: {msg2}");
+        assert!(msg2.contains("LeagueExtension/1015_2A"), "got: {msg2}");
+        assert!(msg2.contains("精确匹配"), "got: {msg2}");
 
         // Step 3: SendXt LeagueExtension/1015_2_M
         let _ = engine.next_action().expect("step 3");
@@ -1607,6 +1916,9 @@ mod tests {
             crit_hits: 4,
             block_hits: 1,
             win_flag: Some(1),
+            victory_a: Some(true),
+            survival_a: Some(aoqi_protocol::TeamSurvival { alive: 5, total: 5 }),
+            survival_b: Some(aoqi_protocol::TeamSurvival { alive: 0, total: 1 }),
             buff_pool_count: 12,
             turn_log: Vec::new(),
         };

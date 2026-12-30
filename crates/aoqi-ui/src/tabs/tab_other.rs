@@ -22,19 +22,14 @@ pub fn draw(
     actions: &mut Vec<UiAction>,
 ) {
     // 1. 改模系统 (战斗改模 / 背包改模 / 同步改模通灵兽 / MYMODEL 改模码)
-    card(ui, palette, Some("改模系统"), None, |ui| {
+    card(ui, palette, Some("本地外观替换"), None, |ui| {
         let g = &mut view.settings.game;
         ui.horizontal_wrapped(|ui| {
-            toggle_row(ui, palette, "战斗改模", None, &mut g.model_battle);
-            toggle_row(ui, palette, "背包改模", None, &mut g.model_bag);
+            toggle_row(ui, palette, "战斗动作", None, &mut g.model_battle);
+            toggle_row(ui, palette, "精灵小图标", None, &mut g.model_bag);
         });
-        toggle_row(
-            ui,
-            palette,
-            "同步改模通灵兽",
-            Some("同步后，本体和通灵兽将使用同一形象"),
-            &mut g.sync_transmog_spirit,
-        );
+        ui.label(RichText::new("保存配置后在下次加载时应用。仅替换本账号已缓存的同版本资源，缺失时保留原样。")
+            .size(11.5).color(palette.text_secondary));
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -103,7 +98,7 @@ pub fn draw(
                     for_bag: state.model_rules_for_bag,
                     overwrite: state.model_import_overwrite,
                 });
-                state.model_code_input.clear();
+
             }
         });
         ui.checkbox(
@@ -155,6 +150,9 @@ pub fn draw(
                 actions.push(UiAction::RefreshRides);
             }
         });
+        if let Some(remaining)=view.world.rides.get(&state.ride_selected_id) {
+            ui.label(format!("最近同步的剩余次数 {remaining}"));
+        }
         ui.label(
             RichText::new("使用经验池和卡牌，最多补至 500 次")
                 .size(10.0)
@@ -325,7 +323,7 @@ pub fn draw(
                         ui.label(RichText::new("成员名称").size(10.5).strong().color(palette.text_secondary));
                         ui.label(RichText::new("灵初总战力").size(10.5).strong().color(palette.text_secondary));
                         ui.end_row();
-                        for m in filtered.into_iter().take(25) {
+                        for m in filtered.into_iter() {
                             ui.label(RichText::new(format!("#{}", m.rank)).size(11.0).color(palette.accent));
                             ui.add(egui::Label::new(RichText::new(&m.name).size(11.0).color(palette.text_primary)).truncate());
                             ui.label(RichText::new(format!("{}", m.total_power)).size(11.0).strong().color(palette.secondary_accent));
@@ -350,6 +348,9 @@ pub fn draw(
                 actions.push(UiAction::QueryLuckyDid(state.lucky_did_input.trim().to_owned()));
             }
         });
+        if let Some((did,name))=&view.world.queried_player {
+            if did == state.lucky_did_input.trim() { ui.label(format!("{name}  ·  {did}")); }
+        }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if secondary_button(

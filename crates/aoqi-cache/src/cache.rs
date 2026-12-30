@@ -97,9 +97,53 @@ impl Drop for CacheState {
 #[derive(Clone, Debug)]
 pub struct AssetCache {
     inner: Arc<Mutex<CacheState>>,
+    visuals: Arc<Mutex<VisualRules>>,
+}
+
+#[derive(Default, Debug)]
+struct VisualRules {
+    battle: HashMap<u32, u32>,
+    icons: HashMap<u32, u32>,
+}
+
+impl VisualRules {
+    // Restrict replacements to same-origin, same-version visual assets.
+    fn candidate(&self, url: &str) -> Option<String> {
+        let rest = url.strip_prefix("http://aoqi.100bt.com/play/")
+            .or_else(|| url.strip_prefix("https://aoqi.100bt.com/play/"))?;
+        let (file, rules) = if let Some(file) = rest.strip_prefix("battleaction/action") {
+            (file, &self.battle)
+        } else {
+            (rest.strip_prefix("peticon/split/tinypeticon")?, &self.icons)
+        };
+        let (id, version) = file.strip_suffix(".swf")?.split_once('~')?;
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let source = id.parse::<u32>().ok()?;
+        let target = *rules.get(&source)?;
+        if source == 0 || target == 0 || source == target { return None; }
+        let prefix = url.strip_suffix(file)?;
+        Some(format!("{prefix}{target}~{version}.swf"))
+    }
 }
 
 impl AssetCache {
+    pub fn set_visual_rules(&self, battle: impl Iterator<Item=(u32,u32)>, icons: impl Iterator<Item=(u32,u32)>) {
+        let rules = VisualRules { battle: battle.collect(), icons: icons.collect() };
+        *self.visuals.lock().unwrap_or_else(|e| e.into_inner()) = rules;
+    }
+
+    pub fn get_display_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        let candidate = self.visuals.lock().unwrap_or_else(|e| e.into_inner()).candidate(url);
+        if let Some(other) = candidate {
+            if let Some(data) = self.get_bytes(&other) {
+                if data.len() >= 8 && matches!(&data[..3], b"FWS" | b"CWS" | b"ZWS") {
+                    return Some(data);
+                }
+            }
+        }
+        self.get_bytes(url)
+    }
+
     /// Opens (or creates) an `AssetCache` rooted at `dir` with the specified byte budget.
     ///
     /// On open, existing index metadata is verified against files in `dir/blobs/`,
@@ -213,6 +257,7 @@ impl AssetCache {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(state)),
+            visuals: Default::default(),
         })
     }
 
@@ -743,4 +788,31 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+    #[test]
+    fn visual_lookup_is_opt_in_versioned_and_never_overwrites_source() {
+        let dir = std::env::temp_dir().join(format!("aoqi-cosmetics-{}",std::process::id()));
+        let cache = AssetCache::open(dir.clone(), 1024 * 1024).unwrap();
+        let source = "http://aoqi.100bt.com/play/battleaction/action7219~2000.swf";
+        let target = source.replace("7219", "7215");
+        let icon = "http://aoqi.100bt.com/play/peticon/split/tinypeticon7219~2000.swf";
+        cache.put_bytes(source, b"original").unwrap();
+        cache.put_bytes(&target, b"CWS\x0a\x08\0\0\0").unwrap();
+        assert_eq!(cache.get_display_bytes(source).unwrap(), b"original");
+        cache.set_visual_rules([(7219,7215)].into_iter(), [(7219,7000)].into_iter());
+        assert_eq!(cache.clone().get_display_bytes(source), cache.get_bytes(&target));
+        assert_eq!(cache.get_bytes(source).unwrap(), b"original");
+        assert_eq!(cache.get_display_bytes(icon), None);
+        assert_eq!(cache.get_display_bytes(&source.replace("2000","2001")), None);
+        cache.put_bytes(&icon.replace("7219","7000"), b"FWS\x0b\x08\0\0\0").unwrap();
+        assert_eq!(cache.get_display_bytes(icon).unwrap()[0], b'F');
+        cache.put_bytes(&target, b"invalid data").unwrap();
+        assert_eq!(cache.get_display_bytes(source).unwrap(), b"original");
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

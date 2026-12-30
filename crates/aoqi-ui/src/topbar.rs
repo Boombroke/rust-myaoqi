@@ -1,4 +1,4 @@
-//! Slim 46px unified top capsule toolbar.
+//! Adaptive 38-point game toolbar.
 
 use aoqi_protocol::{format_mb, PerformancePreset};
 use egui::{
@@ -8,7 +8,7 @@ use egui::{
 
 use crate::state::{UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
-use crate::widgets::{preset_chip_compact, status_pill};
+use crate::widgets::{compact_name, preset_chip_compact, status_pill};
 
 /// Fixed logical height of the slim immersive top toolbar.
 pub const TOPBAR_HEIGHT: f32 = 38.0;
@@ -33,7 +33,11 @@ pub fn draw_topbar(
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let is_wide = avail_w >= 1320.0;
-            let is_medium = avail_w >= 1140.0;
+            // Width here excludes both 10-point panel margins. Keep the core
+            // actions accessible even at the supported minimum window width.
+            let is_medium = avail_w >= 920.0;
+            let show_theme_name = avail_w >= 1040.0;
+            let show_account = is_wide || (avail_w >= 1100.0 && !state.dev_mode);
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = if is_wide { 6.0 } else { 4.0 };
@@ -52,15 +56,15 @@ pub fn draw_topbar(
                 );
 
                 // 2. Active account pill (auto-compacts on narrow windows to prevent collisions)
-                if is_medium {
+                if show_account {
                     let (acc_label, acc_logged) = active_account_display(view);
                     let acc_color = if acc_logged {
                         palette.success
                     } else {
                         palette.text_secondary
                     };
-                    status_pill(ui, acc_color, &acc_label)
-                        .on_hover_text("当前活跃账号配置（可在「战斗与设置 → 账号与外观」中切换或独立多开）");
+                    status_pill(ui, acc_color, &compact_name(&acc_label))
+                        .on_hover_text(format!("{acc_label}\n在辅助工具的「设置」中切换账号或独立多开"));
                     draw_vertical_divider(ui, palette);
                 }
 
@@ -144,7 +148,7 @@ pub fn draw_topbar(
 
                     // Theme cycler button with live accent color swatch dot
                     let cur_theme = view.settings.display.theme;
-                    let theme_label = if is_medium {
+                    let theme_label = if show_theme_name {
                         format!("   {}", cur_theme.label_zh())
                     } else {
                         "   ".to_owned()
@@ -155,13 +159,13 @@ pub fn draw_topbar(
                         &theme_label,
                         false,
                         palette.secondary_accent,
-                        if is_medium { 44.0 } else { 28.0 },
+                        if show_theme_name { 44.0 } else { 28.0 },
                     )
                     .on_hover_text(format!(
                         "当前主题：{} · 点击切换 星蓝鎏金 / 晴空琉璃 / 深海星夜",
                         cur_theme.label_zh()
                     ));
-                    let swatch_x = if is_medium {
+                    let swatch_x = if show_theme_name {
                         theme_resp.rect.min.x + 11.0
                     } else {
                         theme_resp.rect.center().x
@@ -179,7 +183,11 @@ pub fn draw_topbar(
 
                     // Screenshot button
                     if toolbar_chip_button(ui, palette, "截图", false, palette.accent, chip_min_w)
-                        .on_hover_text("截取当前游戏画面并保存")
+                        .on_hover_text(if view.settings.display.hide_launcher_windows_on_capture {
+                            "仅保存游戏画面到日志目录的 screenshots 文件夹"
+                        } else {
+                            "保存主窗口和工具栏到日志目录的 screenshots 文件夹"
+                        })
                         .clicked()
                     {
                         actions.push(UiAction::CaptureScreenshot);
@@ -197,7 +205,7 @@ pub fn draw_topbar(
                             palette.warning,
                             chip_min_w,
                         )
-                        .on_hover_text("切换 0-FPS 无窗口挂机模式，零 GPU 占用全速后台运行")
+                        .on_hover_text("暂停或恢复游戏画面渲染，后台任务仍可执行")
                         .clicked()
                     {
                         let next = !is_headless;
@@ -214,7 +222,7 @@ pub fn draw_topbar(
                         palette.warning,
                         chip_min_w,
                     )
-                    .on_hover_text("消除游戏内异常卡住的加载圈 (mmo.common.Loading.reset)")
+                    .on_hover_text("尝试关闭卡住的游戏加载提示")
                     .clicked()
                     {
                         actions.push(UiAction::ClearLoadingSpinner);
@@ -268,7 +276,7 @@ pub fn draw_topbar(
                     }
 
                     // Live RAM & FPS micro-metrics capsule (developer mode only)
-                    if state.dev_mode {
+                    if state.dev_mode && ui.available_width() >= 124.0 {
                         draw_telemetry_pill(ui, palette, view, is_wide, is_medium);
                     }
                 });
@@ -474,13 +482,13 @@ fn draw_telemetry_pill(
     };
 
     let tooltip = format!(
-        "私有内存: {} MB (软限 {} MB / 硬限 {} MB)\n工作集: {} MB · 内存斜率: {:+.1} MB/min ({})\n渲染帧率: {:.1} FPS · SWF 帧率: {:.1} FPS\n帧耗时: Avg {:.1} / P95 {:.1} / P99 {:.1} ms\n输出分辨率: {}\nGPU 纹理: {} 张 ({} MB)\n状态: {}",
+        "私有内存 {} MB (软限 {} MB / 硬限 {} MB)\n工作集 {} MB · 内存斜率 {}\n合成帧率 {:.1} FPS · SWF 重绘 {:.1} FPS\n最近 120 帧内的引擎耗时 Avg {:.1} / P95 {:.1} / P99 {:.1} ms\n输出分辨率 {}\nGPU 纹理 {} 张 ({} MB)\n状态 {}",
         mem_str,
         view.settings.memory.soft_limit_mb,
         view.settings.memory.hard_limit_mb,
         format_mb(t.memory.working_set_bytes),
-        t.ram_slope_mb_per_min,
-        slope_tag,
+        if t.ram_slope_samples < 10 { "采样中".to_owned() }
+        else { format!("{:+.1} MB/min ({slope_tag})", t.ram_slope_mb_per_min) },
         t.fps,
         t.swf_fps,
         t.frame_time_avg_ms,
@@ -540,11 +548,11 @@ fn toolbar_chip_button(
     };
 
     ui.add(
-        Button::new(RichText::new(label).size(11.5).color(text_color))
+        Button::new(RichText::new(label).size(12.5).color(text_color))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(7))
-            .min_size(Vec2::new(min_width, 23.0)),
+            .min_size(Vec2::new(min_width, 25.0)),
     )
 }
 
@@ -556,7 +564,7 @@ fn active_account_display(view: &UiViewData<'_>) -> (String, bool) {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        return (nick.to_owned(), true);
+        return (nick.to_owned(), view.world.player.logged_in && view.automation.socket_connected);
     }
     if let Some(acc) = view
         .settings
@@ -566,7 +574,7 @@ fn active_account_display(view: &UiViewData<'_>) -> (String, bool) {
     {
         return (
             acc.display_name.clone(),
-            acc.has_saved_session || view.world.player.logged_in,
+            view.world.player.logged_in && view.automation.socket_connected,
         );
     }
     ("默认账号".to_owned(), view.world.player.logged_in)

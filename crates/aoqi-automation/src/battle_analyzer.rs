@@ -1,12 +1,13 @@
 //! Battle replay parser, replay archive store, formation library, and
 //! MyPura-parity strategy matcher for official Aoqi `1019_1_0` battle packets.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use aoqi_protocol::{
-    BattleSummary, BattleTurnLine, FormationSpec, RawBattlePacket, StrategyConfig,
+    BattleSummary, BattleTurnLine, FormationSpec, RawBattlePacket, StrategyConfig, TeamSurvival,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,9 +71,9 @@ pub fn analyze_battle_json(raw_json: &str) -> Result<BattleSummary, AutomationEr
     };
 
     let pkt: RawBattlePacket = serde_json::from_value(packet_value)?;
-    if pkt.br.is_none() && !pkt.cmd.starts_with("1019_") {
+    if pkt.br.is_none() || (!pkt.cmd.is_empty() && !pkt.cmd.starts_with("1019_")) {
         return Err(AutomationError::InvalidBattlePayload(format!(
-            "missing battle record `br` and unrecognized command `{}`",
+            "missing battle record `br` or unrecognized command `{}`",
             pkt.cmd
         )));
     }
@@ -201,6 +202,15 @@ pub fn analyze_battle_packet(pkt: &RawBattlePacket) -> BattleSummary {
         }
     }
 
+    let survival_a = br.and_then(|record| team_survival(record, 0));
+    let survival_b = br.and_then(|record| team_survival(record, 1));
+    // 222.json and 233.json both contain br.win=1 with no survivors on
+    // team 0. Never read br.win as a player-relative success boolean.
+    let victory_a = match (survival_a, survival_b, win_flag) {
+        (Some(a), Some(b), Some(0)) if a.alive > 0 && b.alive == 0 => Some(true),
+        (Some(a), Some(b), Some(1)) if a.alive == 0 && b.alive > 0 => Some(false),
+        _ => None,
+    };
     BattleSummary {
         battle_id,
         cmd,
@@ -214,9 +224,53 @@ pub fn analyze_battle_packet(pkt: &RawBattlePacket) -> BattleSummary {
         crit_hits,
         block_hits,
         win_flag,
+        victory_a,
+        survival_a,
+        survival_b,
         buff_pool_count,
         turn_log,
     }
+}
+
+fn team_survival(record: &aoqi_protocol::RawBattleRecord, side: i32) -> Option<TeamSurvival> {
+    let teams = record.extra.get("or")?.get("team")?.as_array()?;
+    let mut roster = BTreeMap::new();
+    for team in teams.iter().filter(|t| t.get("id").and_then(Value::as_i64) == Some(i64::from(side))) {
+        for player in team.get("players")?.as_array()? {
+            for unit in player.get("cts")?.as_array()? {
+                let id = unit.get("id")?.as_i64()?;
+                if roster.insert(id, None).is_some() {
+                    // A duplicate id would conflate two units on the same side.
+                    return None;
+                }
+            }
+        }
+    }
+    if roster.is_empty() {
+        return None;
+    }
+    // Initial cts.hp is not a final observation. Process updates in order so
+    // resurrection and subsequent deaths replace earlier HP for the same unit.
+    for action in record.fr.iter().flat_map(|frame| &frame.rl) {
+        if action.cti == Some(side) {
+            if let Some(hp) = action.cci.and_then(|id| roster.get_mut(&id)) {
+                *hp = action.extra.get("cn").and_then(|n| n.get("ahp")).and_then(Value::as_i64);
+            }
+        }
+        for target in &action.trl {
+            if target.tti == Some(side) {
+                if let Some(hp) = target.tci.and_then(|id| roster.get_mut(&id)) {
+                    *hp = target.tn.as_ref().and_then(|node| node.ahp);
+                }
+            }
+        }
+    }
+    let mut alive = 0;
+    for hp in roster.values() {
+        let hp = (*hp).filter(|hp| *hp >= 0)?;
+        alive += usize::from(hp > 0);
+    }
+    Some(TeamSurvival { alive, total: roster.len() })
 }
 
 fn extract_frame_players(br: Option<&aoqi_protocol::RawBattleRecord>) -> (String, String) {
@@ -556,6 +610,15 @@ impl FormationLibrary {
             }
         };
 
+        // Validate the whole batch before merging. Empty local drafts are allowed.
+        for spec in &specs {
+            if spec.name.trim().is_empty() {
+                return Err(AutomationError::InvalidConfig("阵型名称不能为空".into()));
+            }
+            if !spec.slots.is_empty() {
+                aoqi_protocol::validate_lineup(&spec.slots).map_err(AutomationError::InvalidConfig)?;
+            }
+        }
         let count = specs.len();
         for spec in specs {
             self.add(spec);
@@ -572,7 +635,7 @@ impl FormationLibrary {
 /// Optional match criteria evaluated alongside [`StrategyConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyCriteria {
-    /// Require `summary.win_flag == Some(1)`.
+    /// Require a confirmed team A victory.
     pub win_only: bool,
     /// When non-empty, require `summary.activity_id` to match one of these IDs.
     pub activity_ids: Vec<i64>,
@@ -666,7 +729,7 @@ impl StrategyMatcher {
                     lower == "win_only" || lower == "win" || lower == "victory"
                 })
                 .unwrap_or(false);
-        if win_only && summary.win_flag != Some(1) {
+        if win_only && summary.victory_a != Some(true) {
             reasons.push(format!(
                 "win-only filter rejected win_flag={:?}",
                 summary.win_flag

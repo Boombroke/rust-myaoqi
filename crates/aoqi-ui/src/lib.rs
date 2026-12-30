@@ -12,11 +12,9 @@
 //! - [`state`]: Unidirectional [`UiState`], borrowed [`UiViewData`], strongly
 //!   typed [`UiAction`] commands, and [`UiFrameOutput`] (with pixel-accurate
 //!   `stage_rect` and `stage_hovered`).
-//! - [`topbar`]: Slim 46px unified top capsule toolbar.
-//! - [`stage`]: Central `960:560` Flash stage viewport, Zen 0-FPS headless
-//!   dashboard, floating toast, and non-blocking Web Login glass banner.
-//! - [`sidebar`] & [`tabs`]: 6 modular control center tabs achieving 100%
-//!   MyPura 2.0.1 feature parity plus low-spec turbo controls.
+//! - [`topbar`]: 38-point toolbar with adaptive layout.
+//! - [`stage`]: Flash viewport, loading and login states, and paused rendering dashboard.
+//! - [`sidebar`] & [`tabs`]: Eight control center tabs plus developer tools.
 
 pub mod fonts;
 pub mod sidebar;
@@ -32,7 +30,7 @@ pub use stage::{
     compute_stage_rect, compute_stage_rect_with_padding, format_stage_enhance_badge,
     snap_rect_to_physical_pixels, STAGE_ASPECT_RATIO,
 };
-pub use state::{DiagnosticsSubTab, UiAction, UiFrameOutput, UiState, UiViewData};
+pub use state::{DiagnosticsSubTab, ExternalPagePrompt, LoginPhase, StageLoad, UiAction, UiFrameOutput, UiState, UiViewData};
 pub use theme::{apply_theme, ThemePalette};
 pub use topbar::TOPBAR_HEIGHT;
 
@@ -216,7 +214,10 @@ mod tests {
         saved_replays: Vec<BattleSummary>,
         formations: Vec<FormationSpec>,
         stage_texture: Option<TextureId>,
+        stage_load: StageLoad,
+        login_phase: LoginPhase,
         pending_login_url: Option<String>,
+        external_page: Option<ExternalPagePrompt<'static>>,
         login_status_text: String,
         toast_message: Option<String>,
     }
@@ -256,6 +257,7 @@ mod tests {
                 frame_time_p95_ms: 17.8,
                 frame_time_p99_ms: 19.2,
                 ram_slope_mb_per_min: 0.4,
+                ram_slope_samples: 20,
                 gpu_textures: 186,
                 gpu_texture_bytes: 48 * 1024 * 1024,
                 gc_heap_bytes: 64 * 1024 * 1024,
@@ -277,6 +279,7 @@ mod tests {
             let summary = analyze_battle_json(SAMPLE_REPLAY_JSON).expect("parse sample replay");
 
             let automation = AutomationStatusSnapshot {
+                story: Default::default(),
                 enabled: true,
                 connected: true,
                 bridge_ready: true,
@@ -437,7 +440,10 @@ mod tests {
                 saved_replays: vec![summary],
                 formations,
                 stage_texture: None,
+                stage_load: StageLoad::Ready,
+                login_phase: LoginPhase::Idle,
                 pending_login_url: None,
+                external_page: None,
                 login_status_text: String::new(),
                 toast_message: Some("配置已自动同步".to_owned()),
             }
@@ -467,7 +473,10 @@ mod tests {
                     recent_ei_calls: &self.recent_ei_calls,
                     recent_packets: &self.recent_packets,
                     stage_texture: self.stage_texture,
+                    stage_load: self.stage_load,
+                    login_phase: self.login_phase,
                     pending_login_url: pending,
+                    external_page: self.external_page,
                     login_status_text: login_status,
                     saved_replays: &self.saved_replays,
                     formations: &self.formations,
@@ -564,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_tab_renders_all_12_items_and_progress_cleanly() {
+    fn daily_tab_renders_items_and_progress_cleanly() {
         let ctx = Context::default();
         let mut app = AoqiUiApp::new();
         let mut fx = TestFixture::rich();
@@ -603,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_tab_renders_profiles_importers_and_pet_controls() {
+    fn accounts_tab_renders_profiles_importers_and_legacy_preferences() {
         let ctx = Context::default();
         let mut app = AoqiUiApp::new();
         let mut fx = TestFixture::rich();
@@ -666,37 +675,87 @@ mod tests {
     }
 
     #[test]
-    fn pending_web_login_banner_emits_open_and_cancel_actions() {
+    fn login_screen_blocks_white_texture_and_routes_browser_actions() {
         let ctx = Context::default();
         let mut app = AoqiUiApp::new();
         let mut fx = TestFixture::rich();
         fx.settings.display.sidebar_collapsed = true;
+        fx.world.player.logged_in = false;
+        fx.stage_texture = Some(TextureId::User(5));
+        fx.login_phase = LoginPhase::Requested;
         fx.pending_login_url = Some("https://aoqi.100bt.com/login/web".to_owned());
-        fx.login_status_text = "等待扫码登录...".to_owned();
-
-        // Warm-up frame
-        let _ = fx.run_frame(&ctx, &mut app, default_input(1200.0, 760.0));
-
-        // Scan the bottom banner button row to verify clicking triggers OpenWebLogin or CancelWebLogin
-        let mut saw_open = false;
-        let mut saw_cancel = false;
-        for x in (680..940).step_by(14) {
-            let out = fx.run_frame(
-                &ctx,
-                &mut app,
-                click_at(Pos2::new(x as f32, 718.0), 1200.0, 760.0),
-            );
-            for act in out.actions {
-                if matches!(act, UiAction::OpenWebLogin(Some(_))) {
-                    saw_open = true;
-                }
-                if act == UiAction::CancelWebLogin {
-                    saw_cancel = true;
-                }
-            }
+        let open = UiAction::OpenWebLogin(fx.pending_login_url.clone());
+        for (phase, dx, expected) in [
+            (LoginPhase::Requested, -60.0, open.clone()),
+            (LoginPhase::Requested, 83.0, UiAction::CancelWebLogin),
+            (LoginPhase::InProgress, 0.0, UiAction::CancelWebLogin),
+            (LoginPhase::Failed, -60.0, open.clone()),
+            (LoginPhase::Cancelled, -60.0, open),
+            (LoginPhase::Cancelled, 83.0, UiAction::ReloadMovie),
+        ] {
+            fx.login_phase = phase;
+            let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));
+            let stage = out.stage_rect.unwrap();
+            assert!(out.stage_overlay_rects.iter().any(|rect| rect.contains(stage.center())));
+            let point = stage.center() + Vec2::new(dx, 88.0);
+            let out = fx.run_frame(&ctx, &mut app, click_at(point, 1152.0, 710.0));
+            assert_eq!(out.actions, vec![expected], "{phase:?}");
+            assert!(!out.stage_hovered);
         }
-        assert!(saw_open, "expected OpenWebLogin action from floating login banner");
-        assert!(saw_cancel, "expected CancelWebLogin action from floating login banner");
+
+        // Re-authentication must not replace a running game with the full welcome view.
+        fx.world.player.logged_in = true;
+        fx.login_phase = LoginPhase::Requested;
+        let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));
+        assert!(!out.stage_overlay_rects.iter().any(|r| r.contains(out.stage_rect.unwrap().center())));
+        fx.login_phase = LoginPhase::Idle;
+        let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));
+        assert!(out.stage_overlay_rects.is_empty());
+    }
+
+    #[test]
+    fn external_link_banner_waits_for_user_and_only_blocks_its_own_area() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.sidebar_collapsed = true;
+        fx.stage_texture = Some(TextureId::User(8));
+        fx.external_page = Some(ExternalPagePrompt {
+            origin: "https://pay.100bt.com", label: "充值页面", id: 9,
+        });
+        for (dx, accept) in [(46.0, false), (150.0, true)] {
+            let out = fx.run_frame(&ctx, &mut app, default_input(960.0, 598.0));
+            assert!(out.actions.is_empty());
+            assert_eq!(out.stage_overlay_rects.len(), 1);
+            let banner = out.stage_overlay_rects[0];
+            assert!(!banner.contains(out.stage_rect.unwrap().center()));
+            let input = click_at(banner.right_center() - Vec2::new(dx, 0.0), 960.0, 598.0);
+            let out = fx.run_frame(&ctx, &mut app, input);
+            assert_eq!(out.actions, vec![UiAction::RespondToExternalPage { id: 9, accept }]);
+            assert!(!out.stage_hovered);
+        }
+    }
+
+    #[test]
+    fn load_and_failure_screens_offer_real_retry_even_with_allocated_texture() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.sidebar_collapsed = true;
+        fx.stage_texture = Some(TextureId::User(8));
+        for (state, action) in [
+            (StageLoad::Loading, UiAction::ReloadMovie),
+            (StageLoad::Failed, UiAction::ReloadMovie),
+            (StageLoad::Stopped, UiAction::StartEngine),
+        ] {
+            fx.stage_load = state;
+            let out = fx.run_frame(&ctx, &mut app, default_input(960.0, 598.0));
+            let stage = out.stage_rect.unwrap();
+            let point = stage.center() + Vec2::new(0.0, 88.0);
+            assert!(out.stage_overlay_rects.iter().any(|r| r.contains(point)));
+            let out = fx.run_frame(&ctx, &mut app, click_at(point, 960.0, 598.0));
+            assert_eq!(out.actions, vec![action], "{state:?}");
+        }
     }
 
     #[test]
@@ -730,6 +789,35 @@ mod tests {
         };
         let out2 = fx.run_frame(&ctx, &mut app, hover_input);
         assert!(out2.stage_hovered, "pointer over live Flash texture must report stage_hovered=true");
+    }
+
+    #[test]
+    fn default_and_minimum_width_keep_all_core_toolbar_actions_reachable() {
+        for (w, h) in [(1152.0, 710.0), (960.0, 598.0)] {
+            let ctx = Context::default();
+            install_cjk_fonts(&ctx, &fontdb::Database::new());
+            let mut app = AoqiUiApp::new();
+            app.state.detached_control_window = true;
+            let mut fx = TestFixture::rich();
+            fx.stage_texture = Some(TextureId::User(8));
+            fx.world.player.nickname = Some("一二三四五六七八九十".repeat(12));
+            fx.run_frame(&ctx, &mut app, default_input(w, h));
+            let mut actions = Vec::new();
+            for x in ((w as usize - 550)..(w as usize)).step_by(17) {
+                let out = fx.run_frame(&ctx, &mut app, click_at(Pos2::new(x as f32, 19.0), w, h));
+                actions.extend(out.actions);
+                assert!(ctx.globally_used_rect().width() <= w + 1.0);
+            }
+            assert!(actions.contains(&UiAction::ReloadMovie));
+            assert!(actions.contains(&UiAction::ClearLoadingSpinner));
+            assert!(actions.contains(&UiAction::CaptureScreenshot));
+            assert!(actions.contains(&UiAction::ToggleFullscreen1080p));
+            assert!(actions.contains(&UiAction::ToggleSidebar));
+            assert!(actions.iter().any(|a| matches!(a, UiAction::SetTopmost(_))));
+            assert!(actions.iter().any(|a| matches!(a, UiAction::SetHeadlessRenderPause(_))));
+            assert!(actions.iter().any(|a| matches!(a, UiAction::SetMuted(_))));
+            assert!(actions.iter().any(|a| matches!(a, UiAction::SetTheme(_))));
+        }
     }
 
     #[test]
@@ -1122,6 +1210,95 @@ mod tests {
         }
     }
 
+    fn tool_frame(
+        tool_ctx: &Context,
+        fx: &mut TestFixture,
+        app: &mut AoqiUiApp,
+        input: RawInput,
+    ) -> (egui::FullOutput, Vec<UiAction>) {
+        let mut actions = Vec::new();
+        let pending = fx.pending_login_url.as_deref();
+        let toast = fx.toast_message.as_deref();
+        let login_status = fx.login_status_text.as_str();
+        let mut full_output = tool_ctx.run_ui(input, |ui| {
+            let mut view = UiViewData {
+                settings: &mut fx.settings,
+                hardware: &fx.hardware,
+                telemetry: &fx.telemetry,
+                ram_series: &fx.ram_series,
+                fps_series: &fx.fps_series,
+                automation: &fx.automation,
+                world: &fx.world,
+                recent_logs: &fx.recent_logs,
+                recent_ei_calls: &fx.recent_ei_calls,
+                recent_packets: &fx.recent_packets,
+                stage_texture: None,
+                stage_load: fx.stage_load,
+                login_phase: fx.login_phase,
+                pending_login_url: pending,
+                external_page: fx.external_page,
+                login_status_text: login_status,
+                saved_replays: &fx.saved_replays,
+                formations: &fx.formations,
+                toast_message: toast,
+            };
+            actions = app.draw_control_window(tool_ctx, ui, &mut view);
+        });
+        full_output.textures_delta.clear();
+        (full_output, actions)
+    }
+
+    #[test]
+    fn detached_controls_dispatch_the_intended_action_on_all_eight_tabs() {
+        for (tab, label) in [
+            (PanelTab::Accounts, "按配置自动优化"),
+            (PanelTab::Resources, "刷新"),
+            (PanelTab::Daily, "设为预选"),
+            (PanelTab::Queue, "恢复断点"),
+            (PanelTab::Activity, "加入刷关队列"),
+            (PanelTab::Battle, "应用此阵型"),
+            (PanelTab::Story, "刷新"),
+            (PanelTab::Other, "刷新灵骑"),
+        ] {
+            let ctx = Context::default();
+            let mut app = AoqiUiApp::new();
+            let mut fx = TestFixture::rich();
+            fx.settings.display.panel_tab = tab;
+            fx.automation = AutomationStatusSnapshot { socket_connected: true, ..Default::default() };
+            app.state.detached_control_window = true;
+            let preview = fx.formations[0].clone();
+            app.state.parsed_formation_preview = Some(preview.clone());
+            let (w, h) = (424., 710.);
+            let _ = tool_frame(&ctx, &mut fx, &mut app, default_input(w, h));
+            let (out, _) = tool_frame(&ctx, &mut fx, &mut app, default_input(w, h));
+            let point = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let pos = text.visual_bounding_rect().center();
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("{tab:?} missing visible button {label}"));
+            let (_, actions) = tool_frame(&ctx, &mut fx, &mut app, click_at(point, w, h));
+            assert_eq!(actions.len(), 1, "{tab:?} {label} {actions:?}");
+            let expected = match tab {
+                PanelTab::Accounts => UiAction::AutoTuneForHardware,
+                PanelTab::Resources => UiAction::RefreshResources,
+                PanelTab::Daily => UiAction::SaveDailyPreset,
+                PanelTab::Queue => UiAction::RecoverQueueCheckpoint,
+                PanelTab::Activity => {
+                    assert!(matches!(&actions[0], UiAction::EnqueueActivityStage { id, ext, cmd, .. }
+                        if !id.is_empty() && !ext.is_empty() && !cmd.is_empty()));
+                    continue;
+                }
+                PanelTab::Battle => UiAction::ApplyPreview { spec: preview, chain: false },
+                PanelTab::Story => UiAction::RefreshStoryTasks,
+                PanelTab::Other => UiAction::RefreshRides,
+                _ => unreachable!(),
+            };
+            assert_eq!(actions[0], expected);
+        }
+    }
+
     #[test]
     fn detached_game_window_is_borderless_edge_to_edge_and_all_eight_tabs_never_deform() {
         use crate::state::{
@@ -1154,30 +1331,7 @@ mod tests {
         for (tool_w, tool_h) in [(424.0_f32, 710.0_f32), (396.0_f32, 620.0_f32)] {
             let tool_ctx = Context::default();
             let run_tool = |fx: &mut TestFixture, app: &mut AoqiUiApp| -> f32 {
-                let pending = fx.pending_login_url.as_deref();
-                let toast = fx.toast_message.as_deref();
-                let login_status = fx.login_status_text.as_str();
-                let mut full_output = tool_ctx.run_ui(default_input(tool_w, tool_h), |ui| {
-                    let mut view = UiViewData {
-                        settings: &mut fx.settings,
-                        hardware: &fx.hardware,
-                        telemetry: &fx.telemetry,
-                        ram_series: &fx.ram_series,
-                        fps_series: &fx.fps_series,
-                        automation: &fx.automation,
-                        world: &fx.world,
-                        recent_logs: &fx.recent_logs,
-                        recent_ei_calls: &fx.recent_ei_calls,
-                        recent_packets: &fx.recent_packets,
-                        stage_texture: None,
-                        pending_login_url: pending,
-                        login_status_text: login_status,
-                        saved_replays: &fx.saved_replays,
-                        formations: &fx.formations,
-                        toast_message: toast,
-                    };
-                    let _ = app.draw_control_window(&tool_ctx, ui, &mut view);
-                });
+                let (mut full_output, _) = tool_frame(&tool_ctx, fx, app, default_input(tool_w, tool_h));
                 let _ = tool_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                 full_output.textures_delta.clear();
                 tool_ctx.globally_used_rect().width()

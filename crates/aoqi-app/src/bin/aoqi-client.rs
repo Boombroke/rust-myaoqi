@@ -447,6 +447,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("aoqi-client fatal error: {err:#}");
+            if !std::env::args_os().any(|a| a == "--smoke-screenshot") {
+                aoqi_win32::show_error("奥奇传说 · 启动失败", &format!("{err:#}"));
+            }
             ExitCode::FAILURE
         }
     }

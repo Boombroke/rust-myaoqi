@@ -17,6 +17,16 @@ fn main() {
     let res_obj = out_dir.join("aoqi_res.o");
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
+    // Deeply nested AVM2 calls have large unoptimized Rust frames. Reserve
+    // virtual stack space for the winit thread without committing it upfront.
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        match target_env.as_str() {
+            "gnu" => println!("cargo:rustc-link-arg-bins=-Wl,--stack,33554432"),
+            "msvc" => println!("cargo:rustc-link-arg-bins=/STACK:33554432"),
+            _ => {}
+        }
+    }
+
     // Prefer windres next to CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER / workspace winlibs, then PATH.
     let windres = find_tool(&manifest_dir, "windres.exe", "windres");
     let status = Command::new(&windres)

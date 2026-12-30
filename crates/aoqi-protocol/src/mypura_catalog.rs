@@ -451,6 +451,31 @@ pub struct CultivationCheckEntry {
     pub gap_text: String,
 }
 
+impl CultivationCheckEntry {
+    pub fn compare(slot: &FormationSlot, target: u32) -> Self {
+        let (status, gap_text) = match slot.power {
+            0 => ("待同步", "暂无单只战力数据".to_owned()),
+            p if p >= target => ("达标", format!("{p} / {target}")),
+            p => ("未达标", format!("{p} / {target} · 还差 {}", target - p)),
+        };
+        Self {
+            pet_id: slot.pet_id,
+            pet_name: slot.pet_name.clone(),
+            tier_label: status.to_owned(),
+            power: slot.power,
+            gap_text,
+        }
+    }
+}
+
+#[test]
+fn cultivation_uses_only_reported_power_and_the_requested_target() {
+    let spec = decode_formation_code("1:12:40000,2:14:0").unwrap();
+    assert_eq!(CultivationCheckEntry::compare(&spec.slots[0], 40000).tier_label, "达标");
+    assert!(CultivationCheckEntry::compare(&spec.slots[0], 45000).gap_text.ends_with("还差 5000"));
+    assert_eq!(CultivationCheckEntry::compare(&spec.slots[1], 45000).tier_label, "待同步");
+}
+
 /// Saved local bag preset code (`阵容 -> 背包码管理`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BagCodePreset {
@@ -567,9 +592,7 @@ pub fn decode_formation_code(raw: &str) -> Result<FormationSpec, String> {
     }
     if trimmed.starts_with('{') {
         if let Ok(spec) = serde_json::from_str::<FormationSpec>(trimmed) {
-            if spec.slots.is_empty() {
-                return Err("阵型中没有已确认精灵。".to_owned());
-            }
+            validate_lineup(&spec.slots)?;
             return Ok(spec);
         }
     }
@@ -603,7 +626,7 @@ pub fn decode_formation_code(raw: &str) -> Result<FormationSpec, String> {
 
 fn parse_slot_triples(raw: &str) -> Result<Vec<FormationSlot>, String> {
     let mut slots = Vec::new();
-    for (idx, token) in raw.split([',', ';', ' ', '\n', '\r']).enumerate() {
+    for token in raw.split([',', ';', ' ', '\n', '\r']) {
         let t = token.trim();
         if t.is_empty() {
             continue;
@@ -614,7 +637,7 @@ fn parse_slot_triples(raw: &str) -> Result<Vec<FormationSlot>, String> {
                 let pid: u32 = segs[0]
                     .parse()
                     .map_err(|_| format!("阵型编码无效：{t}"))?;
-                (((idx % 9) + 1) as u8, pid, 0)
+                ((slots.len() + 1) as u8, pid, 0)
             }
             2 => {
                 let s: u8 = segs[0]
@@ -623,7 +646,7 @@ fn parse_slot_triples(raw: &str) -> Result<Vec<FormationSlot>, String> {
                 let pid: u32 = segs[1]
                     .parse()
                     .map_err(|_| format!("精灵编号无效：{t}"))?;
-                (s.clamp(1, 9), pid, 0)
+                (s, pid, 0)
             }
             3 => {
                 let s: u8 = segs[0]
@@ -632,12 +655,13 @@ fn parse_slot_triples(raw: &str) -> Result<Vec<FormationSlot>, String> {
                 let pid: u32 = segs[1]
                     .parse()
                     .map_err(|_| format!("精灵编号无效：{t}"))?;
-                let pwr: u32 = segs[2].parse().unwrap_or(0);
-                (s.clamp(1, 9), pid, pwr)
+                let pwr: u32 = segs[2].parse().map_err(|_| format!("战力无效：{t}"))?;
+                (s, pid, pwr)
             }
             _ => return Err(format!("阵型编码格式无效：{t}")),
         };
-        if pet_id > 0 {
+        if pet_id == 0 || slots.len() == 9 { return Err("请检查精灵编号与站位数量".into()); }
+        {
             slots.push(FormationSlot {
                 slot_index,
                 pet_id,
@@ -649,7 +673,22 @@ fn parse_slot_triples(raw: &str) -> Result<Vec<FormationSlot>, String> {
     if slots.is_empty() {
         return Err("阵型编码无效或未包含任何有效精灵编号。".to_owned());
     }
+    validate_lineup(&slots)?;
     Ok(slots)
+}
+
+/// Native formation snapshots can start at 0. Community codes often start at 1.
+/// Preserve transmitted indices and refuse collisions instead of silently clamping.
+pub fn validate_lineup(slots: &[FormationSlot]) -> Result<(), String> {
+    if slots.is_empty() || slots.len() > 9 { return Err("请设置 1 到 9 个站位".into()); }
+    let max = if slots.iter().any(|s| s.slot_index == 0) {8} else {9};
+    let mut seen = [false; 10];
+    for slot in slots {
+        if slot.pet_id == 0 || slot.slot_index > max || std::mem::replace(&mut seen[usize::from(slot.slot_index)],true) {
+            return Err(format!("精灵编号无效或站位重复、越界：{}",slot.slot_index));
+        }
+    }
+    Ok(())
 }
 
 /// Exact MyPura 2.0.1 fair-play guard for Ranked script (`活动 -> 排位脚本`).
@@ -679,8 +718,34 @@ pub fn validate_gift_share_url(url: &str) -> Result<String, &'static str> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err("分享链接格式无效。");
     }
-    if !trimmed.contains("100bt.com") {
+    let parsed = url::Url::parse(trimmed).map_err(|_| "分享链接格式无效。")?;
+    let host = parsed.domain().unwrap_or_default();
+    if !(host == "100bt.com" || host.ends_with(".100bt.com"))
+        || !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some()
+    {
         return Err("请使用奥奇官网活动生成的分享链接。");
     }
     Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    #[test]
+    fn lineup_round_trip_keeps_slot_zero_and_rejects_collisions() {
+        let spec = decode_formation_code("0:26:3300, 1:18:2400").unwrap();
+        let copy = decode_formation_code(&encode_formation_code(&spec)).unwrap();
+        assert_eq!(spec.slots, copy.slots);
+        for invalid in ["0:26,9:18","1:26,1:18","10:31","3:2:x","1:0","1,2,3,4,5,6,7,8,9,10"] {
+            assert!(decode_formation_code(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn share_links_require_the_actual_official_host() {
+        assert!(validate_gift_share_url("https://aoqi.100bt.com/a").is_ok());
+        for bad in ["https://100bt.com.example.org", "https://example.org/#100bt.com","https://user@100bt.com","http://not100bt.com/"] {
+            assert!(validate_gift_share_url(bad).is_err());
+        }
+    }
 }

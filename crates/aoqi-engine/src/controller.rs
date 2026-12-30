@@ -1330,12 +1330,8 @@ impl AoqiFlashEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self
-            .ui_state
-            .last_download_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-
+        // Keep the previous movie's load status intact if building the next player fails.
+        let next_ui_state = SharedUiState::default();
         let new_pool = LocalPool::new();
         let mut internal_cfg = self.cfg.clone();
         internal_cfg.width = self.low_spec.internal_width.max(1);
@@ -1352,13 +1348,14 @@ impl AoqiFlashEngine {
             self.cache.clone(),
             Arc::clone(&self.patch_manifest),
             self.sockets.clone(),
-            self.ui_state.clone(),
+            next_ui_state.clone(),
             Arc::clone(&self.font_db),
             Arc::clone(&self.registered_callbacks),
             self.logger.clone(),
         )?;
 
         self.local_pool = new_pool;
+        self.ui_state = next_ui_state;
         self.player = new_player;
         self.has_rendered_first_frame = false;
         if let Some(post) = self.postprocess.as_mut() {
@@ -1677,6 +1674,11 @@ impl AoqiFlashEngine {
         self.ui_state.last_download_error()
     }
 
+    /// True after parsing this movie's SWF header, independent of target allocation.
+    pub fn root_movie_loaded(&self) -> bool {
+        self.ui_state.root_movie_loaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn has_active_socket(&self) -> bool {
         self.sockets.has_active_socket()
     }
@@ -1748,6 +1750,7 @@ fn build_player(
         Box::new(MemoryStorageBackend::new())
     };
 
+    let root_loaded = Arc::clone(&ui_state.root_movie_loaded);
     let ui_backend = AoqiUiBackend::new(font_db, ui_state, logger.clone());
     let ext_provider =
         AoqiExternalInterfaceProvider::new(bridge, logger.clone(), registered_callbacks);
@@ -1822,6 +1825,7 @@ fn build_player(
         )
         .map_err(|e| anyhow!("invalid inline SWF bytes: {e}"))?;
         builder = builder.with_movie(movie);
+        root_loaded.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     let player = builder.build();
@@ -1849,6 +1853,7 @@ fn build_player(
                 swf_url,
                 Vec::new(),
                 Box::new(move |header| {
+                    root_loaded.store(true, std::sync::atomic::Ordering::Relaxed);
                     meta_logger.log_src(
                         LogLevel::Info,
                         "engine",
@@ -2286,10 +2291,24 @@ mod tests {
             HostAction::OpenWebLogin { kind, .. } if kind == "web"
         ));
 
-        // Reload movie from disk URL and tick cleanly.
-        engine.reload_movie(Some(swf_url));
-        let after = engine.tick_and_render(50.0, false);
-        assert!(after.avm_ticked);
+        // A failed load must not inherit the previous movie's ready state, and
+        // retrying with a valid local SWF must clear the previous load error.
+        assert!(engine.root_movie_loaded());
+        let invalid = dir.0.join("invalid.swf");
+        std::fs::write(&invalid, b"not a Flash movie").unwrap();
+        let invalid_url = Url::from_file_path(&invalid).unwrap().to_string();
+        let mut load = |url| {
+            engine.try_reload_movie(Some(url)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !engine.root_movie_loaded() && engine.last_download_error().is_none() {
+                assert!(std::time::Instant::now() < deadline, "root movie load timed out");
+                assert!(engine.tick_and_render(50.0, false).avm_ticked);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (engine.root_movie_loaded(), engine.last_download_error().is_some())
+        };
+        assert_eq!(load(invalid_url), (false, true));
+        assert_eq!(load(swf_url), (true, false));
         assert!(engine.last_download_error().is_none());
     }
 
