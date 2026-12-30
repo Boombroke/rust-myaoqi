@@ -1,0 +1,982 @@
+﻿//! World-class, ultra-lightweight, zero-tofu `egui 0.38.1` UI for the pure-Rust
+//! Aoqi Legend suite (`aoqi-client` & `aoqi-launcher`).
+//!
+//! Architecture:
+//! - [`fonts`]: Crisp Windows CJK font installation (`Microsoft YaHei UI` /
+//!   `SimHei` / `SimSun` / `Noto Sans CJK SC`) via `fontdb` + direct system fallback.
+//! - [`theme`]: 3 curated themes (`ObsidianDark`, `DaylightSilk`, `MidnightNeon`)
+//!   with unified semantic color tokens and `egui::Style` configuration.
+//! - [`widgets`]: Reusable rounded cards, glowing status pills, KPI tiles,
+//!   custom `Painter` area+line sparklines with dashed soft/hard limits,
+//!   segmented preset chips, rounded progress bars, and circular progress rings.
+//! - [`state`]: Unidirectional [`UiState`], borrowed [`UiViewData`], strongly
+//!   typed [`UiAction`] commands, and [`UiFrameOutput`] (with pixel-accurate
+//!   `stage_rect` and `stage_hovered`).
+//! - [`topbar`]: Slim 46px unified top capsule toolbar.
+//! - [`stage`]: Central `960:560` Flash stage viewport, Zen 0-FPS headless
+//!   dashboard, floating toast, and non-blocking Web Login glass banner.
+//! - [`sidebar`] & [`tabs`]: 6 modular control center tabs achieving 100%
+//!   MyPura 2.0.1 feature parity plus low-spec turbo controls.
+
+pub mod fonts;
+pub mod sidebar;
+pub mod stage;
+pub mod state;
+pub mod tabs;
+pub mod theme;
+pub mod topbar;
+pub mod widgets;
+
+pub use fonts::{build_cjk_font_definitions, install_cjk_fonts, FontInstallReport};
+pub use stage::{
+    compute_stage_rect, compute_stage_rect_with_padding, format_stage_enhance_badge,
+    snap_rect_to_physical_pixels, STAGE_ASPECT_RATIO,
+};
+pub use state::{DiagnosticsSubTab, UiAction, UiFrameOutput, UiState, UiViewData};
+pub use theme::{apply_theme, ThemePalette};
+pub use topbar::TOPBAR_HEIGHT;
+
+use egui::{Context, Ui};
+
+/// Stateful UI coordinator held by `aoqi-client` or `aoqi-launcher`.
+#[derive(Debug, Default)]
+pub struct AoqiUiApp {
+    pub state: UiState,
+}
+
+impl AoqiUiApp {
+    pub fn new() -> Self {
+        Self {
+            state: UiState::new(),
+        }
+    }
+
+    /// Install Windows CJK fonts into `ctx` once during startup.
+    pub fn install_fonts(&self, ctx: &Context, font_db: &fontdb::Database) -> FontInstallReport {
+        install_cjk_fonts(ctx, font_db)
+    }
+
+    /// Render a single frame of the full Aoqi UI inside `ctx.run_ui(...)`.
+    pub fn draw(&mut self, ctx: &Context, ui: &mut Ui, view: &mut UiViewData<'_>) -> UiFrameOutput {
+        draw_aoqi_ui(ctx, ui, &mut self.state, view)
+    }
+}
+
+/// Top-level immediate-mode draw entry point called inside `ctx.run_ui(...)`.
+///
+/// Automatically synchronizes the active [`aoqi_protocol::ThemeKind`] onto
+/// `ctx`, draws the slim topbar, collapsible right sidebar, and central game
+/// stage (always added last per `egui` panel rules), and returns collected
+/// [`UiAction`]s alongside exact stage viewport bounds.
+pub fn draw_aoqi_ui(
+    ctx: &Context,
+    ui: &mut Ui,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+) -> UiFrameOutput {
+    let desired_theme = view.settings.display.theme;
+    let palette = if state.applied_theme != Some(desired_theme) {
+        state.applied_theme = Some(desired_theme);
+        apply_theme(ctx, desired_theme)
+    } else {
+        ThemePalette::for_theme(desired_theme)
+    };
+
+    let mut output = UiFrameOutput::default();
+
+    // Panel order matters in egui: Top -> Right -> Central (always last!).
+    if !state.fullscreen_cinema {
+        topbar::draw_topbar(ui, &palette, state, view, &mut output.actions);
+        sidebar::draw_sidebar(ui, &palette, state, view, &mut output.actions);
+    }
+    stage::draw_stage(ui, &palette, state, view, &mut output);
+
+    // If user switched theme during this frame, apply immediately for next pass.
+    if view.settings.display.theme != desired_theme {
+        state.applied_theme = Some(view.settings.display.theme);
+        let _ = apply_theme(ctx, view.settings.display.theme);
+    }
+
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoqi_automation::analyze_battle_json;
+    use aoqi_config::{AppSettings, HardwareProfile};
+    use aoqi_protocol::{
+        AccountProfileSummary, AutomationStatusSnapshot, BattleSummary, DailyItemId,
+        DailyItemProgress, DailyRunSnapshot, EngineState, ExternalInterfaceLogEntry, FormationSlot,
+        FormationSpec, MemorySample, PacketDirection, PanelTab, PerformancePreset, QueueRunState,
+        QueueRuntimeSnapshot, TaskRunStatus, TelemetrySnapshot, ThemeKind, WorldSnapshot, XtPacket,
+    };
+    use aoqi_telemetry::{LogEntry, LogLevel};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TextureId, Vec2};
+
+    const SAMPLE_REPLAY_JSON: &str = r#"{
+        "_cmd": "1019_1_0",
+        "ai": 4807,
+        "br": {
+            "abs": "200066,6785,200064,30098,500074",
+            "bi": 43274406992,
+            "win": 1,
+            "fr": [
+                {
+                    "bfn": 0,
+                    "isf": true,
+                    "pan": "开心飞蛾",
+                    "pbn": "守关Boss-1",
+                    "rl": [
+                        {
+                            "cci": 2523,
+                            "cpi": 1001,
+                            "cpn": "开心飞蛾",
+                            "cti": 0,
+                            "si": 206562,
+                            "trl": [
+                                {
+                                    "tci": 100001,
+                                    "ishit": true,
+                                    "iscr": true,
+                                    "isbl": false,
+                                    "tn": {
+                                        "att_hps": "-1250000,-850000",
+                                        "att_shps": "-150000"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "cci": 100001,
+                            "cpi": 1,
+                            "cpn": "守关Boss-1",
+                            "cti": 1,
+                            "si": 207534,
+                            "trl": [
+                                {
+                                    "tci": 2523,
+                                    "ishit": true,
+                                    "iscr": false,
+                                    "isbl": true,
+                                    "tn": {
+                                        "att_hps": "-320000",
+                                        "att_shps": "-40000"
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    }"#;
+
+    struct TestFixture {
+        settings: AppSettings,
+        hardware: HardwareProfile,
+        telemetry: TelemetrySnapshot,
+        ram_series: Vec<f32>,
+        fps_series: Vec<f32>,
+        automation: AutomationStatusSnapshot,
+        world: WorldSnapshot,
+        recent_logs: Vec<LogEntry>,
+        recent_ei_calls: Vec<ExternalInterfaceLogEntry>,
+        recent_packets: Vec<XtPacket>,
+        saved_replays: Vec<BattleSummary>,
+        formations: Vec<FormationSpec>,
+        stage_texture: Option<TextureId>,
+        pending_login_url: Option<String>,
+        login_status_text: String,
+        toast_message: Option<String>,
+    }
+
+    impl TestFixture {
+        fn rich() -> Self {
+            let mut settings = AppSettings::default();
+            settings.display.sidebar_collapsed = false;
+            settings.accounts.push(AccountProfileSummary {
+                id: "alt_01".to_owned(),
+                display_name: "日常小号".to_owned(),
+                notes: "土豆机挂机专用".to_owned(),
+                has_saved_session: true,
+                last_used_ms: 1_750_000_000_000,
+                preferred_preset: PerformancePreset::Potato,
+            });
+            settings.strategy.exclusions = vec!["banned_boss".to_owned()];
+
+            let hardware = HardwareProfile::from_specs(8_192, 4);
+            let telemetry = TelemetrySnapshot {
+                timestamp_ms: 1_750_000_001_000,
+                state: EngineState::Running,
+                pid: Some(4321),
+                memory: MemorySample {
+                    private_bytes: 512 * 1024 * 1024,
+                    working_set_bytes: 620 * 1024 * 1024,
+                    peak_private_bytes: 640 * 1024 * 1024,
+                    peak_working_set_bytes: 710 * 1024 * 1024,
+                },
+                uptime_secs: 3725,
+                fps: 60.0,
+                swf_fps: 24.0,
+                target_fps: 60,
+                speed_multiplier: 2,
+                headless_render_paused: false,
+                frame_time_avg_ms: 16.4,
+                frame_time_p95_ms: 17.8,
+                frame_time_p99_ms: 19.2,
+                ram_slope_mb_per_min: 0.4,
+                gpu_textures: 186,
+                gpu_texture_bytes: 48 * 1024 * 1024,
+                gc_heap_bytes: 64 * 1024 * 1024,
+                stage_width: 1920,
+                stage_height: 1080,
+                gpu_adapter_name: "Intel(R) UHD Graphics 620".to_owned(),
+                gpu_backend: "Dx12".to_owned(),
+                cache_hits: 142,
+                cache_misses: 18,
+                cache_bytes: 96 * 1024 * 1024,
+                total_restarts: 1,
+                restarts_in_window: 0,
+                soft_limit_bytes: 1024 * 1024 * 1024,
+                hard_limit_bytes: 1792 * 1024 * 1024,
+                last_message: "引擎运行稳定".to_owned(),
+                last_error: None,
+            };
+
+            let summary = analyze_battle_json(SAMPLE_REPLAY_JSON).expect("parse sample replay");
+
+            let automation = AutomationStatusSnapshot {
+                enabled: true,
+                connected: true,
+                bridge_ready: true,
+                socket_connected: true,
+                services_ready: true,
+                busy: false,
+                queued: 2,
+                completed: 14,
+                failed: 1,
+                current: None,
+                last_command: "daily.sign".to_owned(),
+                last_result: "ok".to_owned(),
+                last_error: None,
+                recent: vec![],
+                daily: DailyRunSnapshot {
+                    active: true,
+                    paused: false,
+                    run_id: Some("run-1".to_owned()),
+                    items: vec![
+                        DailyItemProgress {
+                            item: DailyItemId::Sign,
+                            status: TaskRunStatus::Succeeded,
+                            done_steps: 2,
+                            total_steps: 2,
+                            message: "签到成功".to_owned(),
+                            attempts: 1,
+                        },
+                        DailyItemProgress {
+                            item: DailyItemId::Rewards,
+                            status: TaskRunStatus::Running,
+                            done_steps: 1,
+                            total_steps: 3,
+                            message: "领取活跃箱子".to_owned(),
+                            attempts: 1,
+                        },
+                        DailyItemProgress {
+                            item: DailyItemId::FossilSell,
+                            status: TaskRunStatus::Failed,
+                            done_steps: 0,
+                            total_steps: 2,
+                            message: "网络超时".to_owned(),
+                            attempts: 3,
+                        },
+                    ],
+                    completed: 1,
+                    failed: 1,
+                    total: 12,
+                },
+                queue: QueueRuntimeSnapshot {
+                    state: QueueRunState::Running,
+                    current_stage_index: 0,
+                    current_stage_name: Some("每日竞技场扫荡".to_owned()),
+                    current_repeat: 2,
+                    target_repeat: 5,
+                    total_runs: 7,
+                    total_wins: 6,
+                    consecutive_failures: 0,
+                    headless_active: false,
+                    last_message: "第 3 次挑战进行中".to_owned(),
+                    recovered_from_checkpoint: true,
+                },
+            };
+
+            let mut world = WorldSnapshot::default();
+            world.player.logged_in = true;
+            world.player.nickname = Some("开心飞蛾".to_owned());
+            world.active_daily_points = Some(120);
+            world.last_battle = Some(summary.clone());
+
+            let recent_logs = vec![
+                LogEntry {
+                    timestamp: "12:00:01".to_owned(),
+                    level: LogLevel::Debug,
+                    source: "swf".to_owned(),
+                    message: "loaded start.swf".to_owned(),
+                },
+                LogEntry {
+                    timestamp: "12:00:02".to_owned(),
+                    level: LogLevel::Info,
+                    source: "ipc".to_owned(),
+                    message: "bridge ready".to_owned(),
+                },
+                LogEntry {
+                    timestamp: "12:00:03".to_owned(),
+                    level: LogLevel::Warn,
+                    source: "mem".to_owned(),
+                    message: "trimmed working set".to_owned(),
+                },
+                LogEntry {
+                    timestamp: "12:00:04".to_owned(),
+                    level: LogLevel::Error,
+                    source: "net".to_owned(),
+                    message: "transient socket timeout".to_owned(),
+                },
+            ];
+
+            let recent_ei_calls = vec![
+                ExternalInterfaceLogEntry {
+                    timestamp_ms: 1000,
+                    method: "showWebLogin".to_owned(),
+                    args_summary: r#"["https://aoqi.100bt.com/login"]"#.to_owned(),
+                    result_summary: "true".to_owned(),
+                    handled: true,
+                },
+                ExternalInterfaceLogEntry {
+                    timestamp_ms: 1200,
+                    method: "unknownLegacyHook".to_owned(),
+                    args_summary: "[]".to_owned(),
+                    result_summary: "null".to_owned(),
+                    handled: false,
+                },
+            ];
+
+            let recent_packets = vec![
+                XtPacket {
+                    direction: PacketDirection::Outbound,
+                    ext: "TaskExtension".to_owned(),
+                    cmd: "6_0".to_owned(),
+                    room_id: Some(1),
+                    params: serde_json::json!({}),
+                    raw_preview: r#"{"t":"xt","b":{"x":"TaskExtension","c":"6_0"}}"#.to_owned(),
+                    timestamp_ms: 1000,
+                },
+                XtPacket {
+                    direction: PacketDirection::Inbound,
+                    ext: "BattleExtension".to_owned(),
+                    cmd: "1019_1_0".to_owned(),
+                    room_id: Some(1),
+                    params: serde_json::json!({"_cmd":"1019_1_0"}),
+                    raw_preview: r#"{"_cmd":"1019_1_0","ai":4807}"#.to_owned(),
+                    timestamp_ms: 1500,
+                },
+            ];
+
+            let formations = vec![FormationSpec {
+                name: "破阵一队".to_owned(),
+                tag: "boss".to_owned(),
+                slots: vec![FormationSlot {
+                    slot_index: 0,
+                    pet_id: 2523,
+                    pet_name: "希望".to_owned(),
+                    power: 45_000,
+                }],
+                notes: "高速爆发".to_owned(),
+            }];
+
+            Self {
+                settings,
+                hardware,
+                telemetry,
+                ram_series: vec![280.0, 310.0, 360.0, 420.0, 490.0, 512.0],
+                fps_series: vec![24.0, 25.0, 24.8, 25.0, 25.1, 25.0],
+                automation,
+                world,
+                recent_logs,
+                recent_ei_calls,
+                recent_packets,
+                saved_replays: vec![summary],
+                formations,
+                stage_texture: None,
+                pending_login_url: None,
+                login_status_text: String::new(),
+                toast_message: Some("配置已自动同步".to_owned()),
+            }
+        }
+
+        fn run_frame(
+            &mut self,
+            ctx: &Context,
+            app: &mut AoqiUiApp,
+            raw_input: RawInput,
+        ) -> UiFrameOutput {
+            let mut out = UiFrameOutput::default();
+            let pending = self.pending_login_url.as_deref();
+            let toast = self.toast_message.as_deref();
+            let login_status = self.login_status_text.as_str();
+
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                let mut view = UiViewData {
+                    settings: &mut self.settings,
+                    hardware: &self.hardware,
+                    telemetry: &self.telemetry,
+                    ram_series: &self.ram_series,
+                    fps_series: &self.fps_series,
+                    automation: &self.automation,
+                    world: &self.world,
+                    recent_logs: &self.recent_logs,
+                    recent_ei_calls: &self.recent_ei_calls,
+                    recent_packets: &self.recent_packets,
+                    stage_texture: self.stage_texture,
+                    pending_login_url: pending,
+                    login_status_text: login_status,
+                    saved_replays: &self.saved_replays,
+                    formations: &self.formations,
+                    toast_message: toast,
+                };
+                out = app.draw(ctx, ui, &mut view);
+            });
+            // Exercise full tessellation of every painted widget and acknowledge deltas.
+            let _ = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            full_output.textures_delta.clear();
+            out
+        }
+    }
+
+    fn default_input(w: f32, h: f32) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            ..Default::default()
+        }
+    }
+
+    fn click_at(pos: Pos2, w: f32, h: f32) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn install_cjk_fonts_handles_empty_and_system_fontdb_cleanly() {
+        let ctx = Context::default();
+        let empty_db = fontdb::Database::new();
+        let report = install_cjk_fonts(&ctx, &empty_db);
+        // On Windows hosts, direct fallback finds Microsoft YaHei cleanly; on non-Windows
+        // minimal containers it still succeeds gracefully without panicking.
+        if cfg!(windows) {
+            assert!(
+                report.primary_cjk_loaded,
+                "expected Windows CJK fallback font to load cleanly"
+            );
+            assert!(!report.loaded_fonts.is_empty());
+        }
+    }
+
+    #[test]
+    fn all_three_themes_apply_and_render_without_panics() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+
+        for theme in ThemeKind::ALL {
+            fx.settings.display.theme = theme;
+            let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 820.0));
+            assert_eq!(app.state.applied_theme, Some(theme));
+            assert!(out.stage_rect.is_some());
+            assert_eq!(ThemePalette::for_theme(theme).theme, theme);
+        }
+    }
+
+    #[test]
+    fn dashboard_tab_renders_with_empty_single_and_multi_sparklines() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Dashboard;
+
+        // Multi-point series
+        let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+        assert!(out.stage_rect.unwrap().width() > 300.0);
+
+        // Edge cases: empty & single-point & NaN values must never panic
+        fx.ram_series = vec![];
+        fx.fps_series = vec![f32::NAN];
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+
+        fx.ram_series = vec![400.0];
+        fx.fps_series = vec![30.0];
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+    }
+
+    #[test]
+    fn daily_tab_renders_all_12_items_and_progress_cleanly() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Daily;
+
+        let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+        assert!(out.stage_rect.is_some());
+        assert_eq!(fx.settings.daily_preset.items.len(), 12);
+    }
+
+    #[test]
+    fn queue_tab_renders_stages_options_and_add_form_cleanly() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Queue;
+        app.state.show_add_stage_form = true;
+
+        let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+        assert!(out.stage_rect.is_some());
+    }
+
+    #[test]
+    fn battle_tab_renders_real_replay_inspector_and_formations() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Battle;
+        app.state.show_replay_json_import = true;
+        app.state.show_add_formation_form = true;
+
+        let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+        assert!(out.stage_rect.is_some());
+        assert_eq!(fx.saved_replays[0].battle_id, 43_274_406_992);
+        assert_eq!(fx.saved_replays[0].total_damage_dealt_a, 2_250_000);
+    }
+
+    #[test]
+    fn accounts_tab_renders_profiles_importers_and_pet_controls() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Accounts;
+        fx.settings.display.pet_enabled = true;
+        app.state.show_add_account_form = true;
+
+        let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+        assert!(out.stage_rect.is_some());
+    }
+
+    #[test]
+    fn diagnostics_tab_renders_all_four_subtabs_cleanly() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.panel_tab = PanelTab::Diagnostics;
+
+        for sub in DiagnosticsSubTab::ALL {
+            app.state.diag_sub_tab = sub;
+            let out = fx.run_frame(&ctx, &mut app, default_input(1360.0, 840.0));
+            assert!(out.stage_rect.is_some());
+        }
+    }
+
+    #[test]
+    fn headless_zero_fps_zen_dashboard_renders_and_emits_restore_action() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.apply_preset(PerformancePreset::HeadlessGrind);
+        fx.telemetry.headless_render_paused = true;
+        fx.settings.display.sidebar_collapsed = true;
+
+        // First warm-up pass so layout rects settle
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1280.0, 760.0));
+
+        // Probe the restore button area near the lower portion of the centered Zen card
+        let center_x = 640.0;
+        let mut restored = false;
+        for y in (500..620).step_by(8) {
+            let out = fx.run_frame(
+                &ctx,
+                &mut app,
+                click_at(Pos2::new(center_x, y as f32), 1280.0, 760.0),
+            );
+            if out
+                .actions
+                .contains(&UiAction::SetHeadlessRenderPause(false))
+            {
+                restored = true;
+                break;
+            }
+        }
+        assert!(
+            restored,
+            "clicking '恢复画面渲染' in Zen dashboard must emit SetHeadlessRenderPause(false)"
+        );
+        assert!(!fx.settings.performance.headless_grind_0fps);
+    }
+
+    #[test]
+    fn pending_web_login_banner_emits_open_and_cancel_actions() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.sidebar_collapsed = true;
+        fx.pending_login_url = Some("https://aoqi.100bt.com/login/web".to_owned());
+        fx.login_status_text = "等待扫码登录...".to_owned();
+
+        // Warm-up frame
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1200.0, 760.0));
+
+        // Scan the bottom banner button row to verify clicking triggers OpenWebLogin or CancelWebLogin
+        let mut saw_open = false;
+        let mut saw_cancel = false;
+        for x in (680..940).step_by(14) {
+            let out = fx.run_frame(
+                &ctx,
+                &mut app,
+                click_at(Pos2::new(x as f32, 718.0), 1200.0, 760.0),
+            );
+            for act in out.actions {
+                if matches!(act, UiAction::OpenWebLogin(Some(_))) {
+                    saw_open = true;
+                }
+                if act == UiAction::CancelWebLogin {
+                    saw_cancel = true;
+                }
+            }
+        }
+        assert!(saw_open, "expected OpenWebLogin action from floating login banner");
+        assert!(saw_cancel, "expected CancelWebLogin action from floating login banner");
+    }
+
+    #[test]
+    fn stage_rect_preserves_960x560_aspect_ratio_and_renders_live_texture() {
+        let avail = Rect::from_min_size(Pos2::new(0.0, 46.0), Vec2::new(1000.0, 700.0));
+        let fitted = compute_stage_rect(avail, false);
+        let ratio = fitted.width() / fitted.height();
+        assert!(
+            (ratio - STAGE_ASPECT_RATIO).abs() < 0.01,
+            "expected aspect ~{STAGE_ASPECT_RATIO}, got {ratio}"
+        );
+
+        let filled = compute_stage_rect(avail, true);
+        assert!(filled.width() > 980.0 && filled.height() > 680.0);
+
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.stage_texture = Some(TextureId::Managed(42));
+        fx.settings.display.sidebar_collapsed = true;
+
+        // First frame to allocate stage_rect
+        let out1 = fx.run_frame(&ctx, &mut app, default_input(1200.0, 760.0));
+        let stage_rect = out1.stage_rect.expect("stage_rect must be reported");
+
+        // Second frame with pointer over stage center -> stage_hovered must be true!
+        let hover_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 760.0))),
+            events: vec![Event::PointerMoved(stage_rect.center())],
+            ..Default::default()
+        };
+        let out2 = fx.run_frame(&ctx, &mut app, hover_input);
+        assert!(out2.stage_hovered, "pointer over live Flash texture must report stage_hovered=true");
+    }
+
+    #[test]
+    fn topbar_clicks_emit_preset_screenshot_theme_and_sidebar_actions() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.performance.preset = PerformancePreset::Balanced;
+
+        // Warm-up frame
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1440.0, 820.0));
+
+        let mut saw_preset = false;
+        let mut saw_screenshot = false;
+        let mut saw_theme = false;
+        let mut saw_sidebar = false;
+        let mut saw_fullscreen = false;
+
+        // Sweep clicks across topbar vertical center (y = 23.0)
+        for x in (260..1430).step_by(24) {
+            let out = fx.run_frame(
+                &ctx,
+                &mut app,
+                click_at(Pos2::new(x as f32, 23.0), 1440.0, 820.0),
+            );
+            for act in out.actions {
+                match act {
+                    UiAction::ApplyPreset(_) => saw_preset = true,
+                    UiAction::CaptureScreenshot => saw_screenshot = true,
+                    UiAction::SetTheme(_) => saw_theme = true,
+                    UiAction::ToggleSidebar => saw_sidebar = true,
+                    UiAction::ToggleFullscreen1080p => saw_fullscreen = true,
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(saw_preset, "expected ApplyPreset action from topbar");
+        assert!(saw_screenshot, "expected CaptureScreenshot action from topbar");
+        assert!(saw_theme, "expected SetTheme action from topbar");
+        assert!(saw_sidebar, "expected ToggleSidebar action from topbar");
+        assert!(saw_fullscreen, "expected ToggleFullscreen1080p action from topbar");
+    }
+
+    #[test]
+    fn fullscreen_cinema_hides_chrome_uses_zero_padding_and_exit_chip_restores() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        assert_eq!(compute_stage_rect_with_padding(screen, true, 0.0), screen);
+        let fitted = compute_stage_rect_with_padding(screen, false, 0.0);
+        assert!((fitted.height() - 1080.0).abs() < 0.01);
+        assert!((fitted.width() / fitted.height() - STAGE_ASPECT_RATIO).abs() < 0.01);
+
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.stage_texture = Some(TextureId::Managed(7));
+        app.state.fullscreen_cinema = true;
+        app.state.stage_fill_mode = true;
+
+        // Fullscreen cinema must hide topbar & sidebar so stage fills 100% of 1920x1080
+        let out = fx.run_frame(&ctx, &mut app, default_input(1920.0, 1080.0));
+        let stage_rect = out.stage_rect.expect("stage_rect must be present");
+        assert!((stage_rect.min.x - 0.0).abs() < 0.5);
+        assert!((stage_rect.min.y - 0.0).abs() < 0.5);
+        assert!((stage_rect.width() - 1920.0).abs() < 0.5);
+        assert!((stage_rect.height() - 1080.0).abs() < 0.5);
+
+        // Hover over top-right exit chip ("退出 1080P (F11)") then click to exit fullscreen
+        let exit_pos = Pos2::new(1920.0 - 76.0, 22.0);
+        let hover_out = fx.run_frame(
+            &ctx,
+            &mut app,
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::PointerMoved(exit_pos)],
+                ..Default::default()
+            },
+        );
+        assert!(!hover_out.stage_hovered, "hovering exit chip must not pass hover to Flash stage");
+
+        let click_out = fx.run_frame(&ctx, &mut app, click_at(exit_pos, 1920.0, 1080.0));
+        assert!(
+            click_out.actions.contains(&UiAction::ToggleFullscreen1080p),
+            "clicking exit chip must emit ToggleFullscreen1080p"
+        );
+        assert!(!app.state.fullscreen_cinema);
+    }
+
+    #[test]
+    fn stage_enhance_badge_formats_hd_cas_and_frame_interp_combinations() {
+        assert_eq!(
+            format_stage_enhance_badge(1920, 1080, true, 1, 60).as_deref(),
+            Some("1920×1080 · CAS · 60帧")
+        );
+        assert_eq!(
+            format_stage_enhance_badge(1920, 1080, false, 0, 60).as_deref(),
+            Some("1920×1080")
+        );
+        assert_eq!(
+            format_stage_enhance_badge(960, 560, true, 2, 60).as_deref(),
+            Some("960×560 · CAS · 60帧·高动态")
+        );
+        assert_eq!(format_stage_enhance_badge(960, 560, false, 0, 60), None);
+    }
+
+    #[test]
+    fn dashboard_submetrics_and_enhance_frame_interp_controls_emit_actions() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        app.state.dev_mode = true;
+        fx.settings.display.panel_tab = PanelTab::Dashboard;
+        fx.settings.display.enhance = true;
+        fx.settings.display.frame_interp = 1;
+
+        // Exercise both stable (<= 2.0) and elevated (> 2.0) RAM slope rendering
+        fx.telemetry.ram_slope_mb_per_min = 0.5;
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1440.0, 1400.0));
+        fx.telemetry.ram_slope_mb_per_min = 4.2;
+        let _ = fx.run_frame(&ctx, &mut app, default_input(1440.0, 1400.0));
+
+        // Sweep clicks over the Low-Spec Turbo & Graphics card inside the right sidebar
+        // to toggle CAS enhance and switch frame_interp modes
+        let mut saw_enhance = false;
+        let mut saw_frame_interp = false;
+        for y in (520..1260).step_by(12) {
+            for x in [1150.0_f32, 1240.0, 1340.0] {
+                let out = fx.run_frame(
+                    &ctx,
+                    &mut app,
+                    click_at(Pos2::new(x, y as f32), 1440.0, 1400.0),
+                );
+                for act in out.actions {
+                    match act {
+                        UiAction::SetEnhance(_) => saw_enhance = true,
+                        UiAction::SetFrameInterp(_) => saw_frame_interp = true,
+                        _ => {}
+                    }
+                }
+                if saw_enhance && saw_frame_interp {
+                    break;
+                }
+            }
+            if saw_enhance && saw_frame_interp {
+                break;
+            }
+        }
+        assert!(saw_enhance, "expected SetEnhance action from dashboard CAS toggle");
+        assert!(
+            saw_frame_interp,
+            "expected SetFrameInterp action from dashboard 60fps interp selector"
+        );
+    }
+
+    #[test]
+    fn narrow_window_and_collapsed_sidebar_render_without_overflow_panics() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+
+        for tab in PanelTab::ALL {
+            fx.settings.display.panel_tab = tab;
+            fx.settings.display.sidebar_collapsed = false;
+            let _ = fx.run_frame(&ctx, &mut app, default_input(800.0, 520.0));
+        }
+
+        for w in [980.0_f32, 1180.0, 1280.0, 1440.0] {
+            fx.settings.display.sidebar_collapsed = false;
+            let out = fx.run_frame(&ctx, &mut app, default_input(w, 720.0));
+            assert!(out.stage_rect.is_some());
+        }
+
+        fx.settings.display.sidebar_collapsed = true;
+        let out = fx.run_frame(&ctx, &mut app, default_input(640.0, 420.0));
+        assert!(out.stage_rect.is_some());
+    }
+
+    #[test]
+    fn stage_rect_snaps_to_exact_physical_pixels_across_hidpi_scales() {
+        let raw = Rect::from_min_max(Pos2::new(6.37, 52.83), Pos2::new(974.61, 617.44));
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let snapped = snap_rect_to_physical_pixels(raw, ppp);
+            assert!((snapped.min.x * ppp - (snapped.min.x * ppp).round()).abs() < 1e-4);
+            assert!((snapped.min.y * ppp - (snapped.min.y * ppp).round()).abs() < 1e-4);
+            assert!((snapped.max.x * ppp - (snapped.max.x * ppp).round()).abs() < 1e-4);
+            assert!((snapped.max.y * ppp - (snapped.max.y * ppp).round()).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn all_tabs_stay_within_sidebar_bounds_without_clipping_stage() {
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.sidebar_collapsed = false;
+        let win_w = 1280.0_f32;
+        let win_h = 720.0_f32;
+
+        // 1. Consumer release mode (2 core entries): legacy Dashboard/Diagnostics auto-normalize to Daily
+        app.state.dev_mode = false;
+        fx.settings.display.panel_tab = PanelTab::Dashboard;
+        let _ = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+        assert_eq!(fx.settings.display.panel_tab, PanelTab::Daily);
+        fx.settings.display.panel_tab = PanelTab::Diagnostics;
+        let _ = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+        assert_eq!(fx.settings.display.panel_tab, PanelTab::Daily);
+
+        for tab in [
+            PanelTab::Daily,
+            PanelTab::Queue,
+            PanelTab::Battle,
+            PanelTab::Accounts,
+        ] {
+            fx.settings.display.panel_tab = tab;
+            if tab == PanelTab::Queue {
+                app.state.show_add_stage_form = true;
+            }
+            for _ in 0..3 {
+                let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                let stage = out.stage_rect.expect("stage rect present");
+                assert!(
+                    app.state.sidebar_width <= 381.0,
+                    "consumer tab {tab:?} blew out sidebar width to {}",
+                    app.state.sidebar_width
+                );
+                assert!(
+                    stage.max.x <= win_w - 295.0,
+                    "consumer tab {tab:?} overlapped stage (stage.max.x={}, sidebar_w={})",
+                    stage.max.x,
+                    app.state.sidebar_width
+                );
+            }
+        }
+
+        // 2. Developer mode (all 6 tabs + 4 diagnostic subtabs)
+        app.state.dev_mode = true;
+        for tab in PanelTab::ALL {
+            fx.settings.display.panel_tab = tab;
+            if tab == PanelTab::Queue {
+                app.state.show_add_stage_form = true;
+            }
+            if tab == PanelTab::Diagnostics {
+                for sub in DiagnosticsSubTab::ALL {
+                    app.state.diag_sub_tab = sub;
+                    for _ in 0..3 {
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        let stage = out.stage_rect.expect("stage rect present");
+                        assert!(
+                            app.state.sidebar_width <= 381.0,
+                            "tab {tab:?}/{sub:?} blew out sidebar width to {}",
+                            app.state.sidebar_width
+                        );
+                        assert!(
+                            stage.max.x <= win_w - 295.0,
+                            "tab {tab:?}/{sub:?} overlapped stage (stage.max.x={}, sidebar_w={})",
+                            stage.max.x,
+                            app.state.sidebar_width
+                        );
+                    }
+                }
+            } else {
+                for _ in 0..3 {
+                    let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                    let stage = out.stage_rect.expect("stage rect present");
+                    assert!(
+                        app.state.sidebar_width <= 381.0,
+                        "tab {tab:?} blew out sidebar width to {}",
+                        app.state.sidebar_width
+                    );
+                    assert!(
+                        stage.max.x <= win_w - 295.0,
+                        "tab {tab:?} overlapped stage (stage.max.x={}, sidebar_w={})",
+                        stage.max.x,
+                        app.state.sidebar_width
+                    );
+                }
+            }
+        }
+    }
+}

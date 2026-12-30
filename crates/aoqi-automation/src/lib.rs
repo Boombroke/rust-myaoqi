@@ -1,0 +1,1749 @@
+﻿//! Pure-Rust MyPura-parity automation engine for Aoqi Legend:
+//!
+//! - [`battle_analyzer`]: official `1019_1_0` battle replay analysis, bounded
+//!   [`ReplayStore`], persistent [`FormationLibrary`], and [`StrategyMatcher`].
+//! - [`daily`]: 12-item MyPura daily preset state machine ([`DailyEngine`])
+//!   with idempotency keys, bounded retries, pause/resume, and cancellation.
+//! - [`queue`]: multi-stage grind [`QueueScheduler`] with per-stage backoff,
+//!   0-FPS headless coordination, completion triggers, and atomic crash-safe
+//!   checkpoint recovery.
+//! - [`world`]: read-only live [`WorldStateStore`] consuming observed SmartFox
+//!   `XtPacket` streams.
+//! - [`hub`]: thread-safe [`AutomationHub`] uniting the priority command queue
+//!   and all automation subsystems.
+
+pub mod battle_analyzer;
+pub mod daily;
+pub mod error;
+pub mod hub;
+pub mod queue;
+pub mod world;
+
+pub use battle_analyzer::{
+    analyze_battle_json, analyze_battle_packet, parse_damage_deltas, FormationLibrary,
+    ReplayEntry, ReplayStore, StrategyCriteria, StrategyMatchResult, StrategyMatcher,
+    DEFAULT_MAX_REPLAYS, FORMATIONS_FILE_NAME,
+};
+pub use daily::{build_actions_for_item, DailyEngine, DailyStepAction, MAX_DAILY_STEP_RETRIES};
+pub use error::AutomationError;
+pub use hub::{AutomationHub, MAX_PENDING_COMMANDS_PER_TIER, RECENT_COMMAND_CAP};
+pub use queue::{
+    build_auto_recovery_xt, build_formation_apply_xt, build_restore_xt,
+    evaluate_stage_stop_condition, QueueCheckpoint, QueueDirective, QueueScheduler,
+    QUEUE_CHECKPOINT_FILE_NAME, QUEUE_CHECKPOINT_VERSION,
+};
+pub use world::{
+    ArenaInfo, SignInInfo, WorldStateStore, WorldUpdateKind, MAX_WORLD_MAILS, MAX_WORLD_MATERIALS,
+    MAX_WORLD_TASKS,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    use aoqi_config::RuntimePaths;
+    use aoqi_protocol::{
+        AutomationCommand, CommandPriority, DailyItemId, DailyPresetConfig, FormationSlot,
+        FormationSpec, GrindAction, PacketDirection, QueueConfig, QueueRunState, QueueStage,
+        StrategyConfig, TaskRunStatus, XtPacket,
+    };
+    use aoqi_telemetry::Logger;
+    use serde_json::json;
+
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aoqi_automation_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    /// Embedded official-schema Aoqi `1019_1_0` battle replay fixture covering
+    /// multi-hit `att_hps`, shield damage `att_shps`, positive heals (ignored),
+    /// crits, blocks, comma-separated `abs`, and `br.win`.
+    const EMBEDDED_BATTLE_FIXTURE: &str = r#"{
+        "_cmd": "1019_1_0",
+        "ai": 4807,
+        "br": {
+            "abs": "200066,6785,200064,30098,500074",
+            "bi": 9988776655,
+            "win": 1,
+            "fr": [
+                {
+                    "bfn": 0,
+                    "isf": true,
+                    "pan": "测试玩家A",
+                    "pbn": "守关Boss-1",
+                    "rl": [
+                        {
+                            "cci": 2523,
+                            "cpi": 1001,
+                            "cpn": "测试玩家A",
+                            "cti": 0,
+                            "si": 206562,
+                            "trl": [
+                                {
+                                    "tci": 100001,
+                                    "ishit": true,
+                                    "iscr": true,
+                                    "isbl": false,
+                                    "tn": {
+                                        "att_hps": "-100000,-250000,50000",
+                                        "att_shps": "-50000,0"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "cci": 100001,
+                            "cpi": 1,
+                            "cpn": "守关Boss-1",
+                            "cti": 1,
+                            "si": 207534,
+                            "trl": [
+                                {
+                                    "tci": 2523,
+                                    "ishit": true,
+                                    "iscr": false,
+                                    "isbl": true,
+                                    "tn": {
+                                        "att_hps": "-80000",
+                                        "att_shps": "-20000"
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "bfn": 1,
+                    "isf": false,
+                    "pan": "",
+                    "pbn": "",
+                    "rl": []
+                }
+            ]
+        }
+    }"#;
+
+    fn make_xt(ext: &str, cmd: &str, params: serde_json::Value, ts: u64) -> XtPacket {
+        XtPacket {
+            direction: PacketDirection::Inbound,
+            ext: ext.to_owned(),
+            cmd: cmd.to_owned(),
+            room_id: Some(1),
+            params,
+            raw_preview: String::new(),
+            timestamp_ms: ts,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Battle Analyzer Tests (Embedded Fixture + Real 222.json / 233.json)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn battle_analyzer_parses_embedded_fixture_with_multihit_and_shield_damage() {
+        let summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).expect("parse fixture");
+        assert_eq!(summary.battle_id, 9_988_776_655);
+        assert_eq!(summary.cmd, "1019_1_0");
+        assert_eq!(summary.activity_id, Some(4807));
+        assert_eq!(summary.player_a, "测试玩家A");
+        assert_eq!(summary.player_b, "守关Boss-1");
+        assert_eq!(summary.rounds, 2);
+        assert_eq!(summary.total_actions, 2);
+        // Side A dealt 100k + 250k + 50k shield = 400k (positive +50k heal ignored!)
+        assert_eq!(summary.total_damage_dealt_a, 400_000);
+        // Side B dealt 80k + 20k shield = 100k
+        assert_eq!(summary.total_damage_dealt_b, 100_000);
+        assert_eq!(summary.crit_hits, 1);
+        assert_eq!(summary.block_hits, 1);
+        assert_eq!(summary.win_flag, Some(1));
+        assert_eq!(summary.buff_pool_count, 5);
+        assert_eq!(summary.turn_log.len(), 2);
+        assert_eq!(summary.turn_log[0].actor_side, 0);
+        assert_eq!(summary.turn_log[0].total_damage, 400_000);
+        assert!(summary.turn_log[0].had_crit);
+        assert!(!summary.turn_log[0].had_block);
+        assert_eq!(summary.turn_log[1].actor_side, 1);
+        assert_eq!(summary.turn_log[1].total_damage, 100_000);
+        assert!(!summary.turn_log[1].had_crit);
+        assert!(summary.turn_log[1].had_block);
+    }
+
+    #[test]
+    fn battle_analyzer_parses_smartfox_envelope_and_rejects_bad_payloads() {
+        let wrapped = json!({
+            "t": "xt",
+            "b": {
+                "x": "BattleExtension",
+                "c": "1019_1_0",
+                "r": 1,
+                "o": serde_json::from_str::<serde_json::Value>(EMBEDDED_BATTLE_FIXTURE).unwrap()
+            }
+        })
+        .to_string();
+
+        let summary = analyze_battle_json(&wrapped).expect("parse wrapped xt envelope");
+        assert_eq!(summary.battle_id, 9_988_776_655);
+        assert_eq!(summary.total_damage_dealt_a, 400_000);
+
+        assert!(analyze_battle_json("   ").is_err());
+        assert!(analyze_battle_json("not json").is_err());
+        assert!(analyze_battle_json(r#"{"_cmd":"6_0","tasks":[]}"#).is_err());
+        assert_eq!(parse_damage_deltas(Some("0, +100, -50, bad, -25")), 75);
+        assert_eq!(parse_damage_deltas(None), 0);
+    }
+
+    #[test]
+    fn integration_parse_real_official_222_json_if_present() {
+        let path = Path::new(r"e:\MY aoqi\myaoqipro_windows-3.4.0\222.json");
+        if !path.exists() {
+            return;
+        }
+
+        let summary = ReplayStore::summarize_file(path).expect("parse real 222.json");
+        assert_eq!(summary.cmd, "1019_1_0");
+        assert_eq!(summary.activity_id, Some(4807));
+        assert_eq!(summary.battle_id, 43_274_406_992);
+        assert_eq!(summary.player_a, "开心飞蛾");
+        assert_eq!(summary.player_b, "1-1");
+        assert_eq!(summary.rounds, 4);
+        assert_eq!(summary.total_actions, 56);
+        assert_eq!(summary.buff_pool_count, 68);
+        assert_eq!(summary.win_flag, Some(1));
+        assert_eq!(summary.crit_hits, 9);
+        assert_eq!(summary.block_hits, 12);
+        assert_eq!(summary.total_damage_dealt_a, 3_757_030);
+        assert_eq!(summary.total_damage_dealt_b, 35_521_300);
+        assert_eq!(summary.turn_log.len(), 56);
+    }
+
+    #[test]
+    fn integration_parse_real_official_233_json_if_present() {
+        let path = Path::new(r"e:\MY aoqi\myaoqipro_windows-3.4.0\233.json");
+        if !path.exists() {
+            return;
+        }
+
+        let summary = ReplayStore::summarize_file(path).expect("parse real 233.json");
+        assert_eq!(summary.cmd, "1019_1_0");
+        assert_eq!(summary.activity_id, Some(5791));
+        assert_eq!(summary.battle_id, 43_628_605_118);
+        assert_eq!(summary.player_a, "开心飞蛾");
+        assert_eq!(summary.player_b, "1");
+        assert_eq!(summary.rounds, 4);
+        assert_eq!(summary.total_actions, 70);
+        assert_eq!(summary.buff_pool_count, 66);
+        assert_eq!(summary.win_flag, Some(1));
+        assert_eq!(summary.crit_hits, 15);
+        assert_eq!(summary.block_hits, 19);
+        assert_eq!(summary.total_damage_dealt_a, 50_517_906);
+        assert_eq!(summary.total_damage_dealt_b, 53_536_540);
+        assert_eq!(summary.turn_log.len(), 70);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. ReplayStore, FormationLibrary, and StrategyMatcher Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn replay_store_saves_lists_loads_and_enforces_max_cap() {
+        let dir = temp_test_dir("replay_store");
+        let store = ReplayStore::with_max_replays(&dir, 3);
+
+        for id in 101..=105 {
+            let payload = EMBEDDED_BATTLE_FIXTURE.replace("9988776655", &id.to_string());
+            let saved = store.save_replay(id, &payload).expect("save replay");
+            assert!(saved.ends_with(format!("{id}.json")));
+        }
+
+        let entries = store.list_replays().expect("list replays");
+        assert_eq!(entries.len(), 3, "cap of 3 replays must be enforced");
+        assert!(entries.iter().any(|e| e.battle_id == Some(105)));
+
+        let loaded = store
+            .load_and_summarize(&entries[0].path)
+            .expect("load saved replay");
+        assert_eq!(loaded.cmd, "1019_1_0");
+        assert_eq!(loaded.total_damage_dealt_a, 400_000);
+
+        // Also test importing real 222.json if available on disk.
+        let real_222 = Path::new(r"e:\MY aoqi\myaoqipro_windows-3.4.0\222.json");
+        if real_222.exists() {
+            let (imported_path, imported_summary) =
+                store.import_file(real_222).expect("import real 222.json");
+            assert!(imported_path.ends_with("43274406992.json"));
+            assert_eq!(imported_summary.activity_id, Some(4807));
+            assert_eq!(store.list_replays().unwrap().len(), 3);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formation_library_persists_crud_and_json_import_export() {
+        let dir = temp_test_dir("formations");
+        let mut lib = FormationLibrary::in_dir(&dir);
+        assert_eq!(lib.load().expect("load missing file"), 0);
+
+        let f1 = FormationSpec {
+            name: "破阵一队".to_owned(),
+            tag: "boss".to_owned(),
+            slots: vec![
+                FormationSlot {
+                    slot_index: 0,
+                    pet_id: 2523,
+                    pet_name: "浮世香颂·希望".to_owned(),
+                    power: 42000,
+                },
+                FormationSlot {
+                    slot_index: 1,
+                    pet_id: 2582,
+                    pet_name: "雍华绮羽·女帝".to_owned(),
+                    power: 45000,
+                },
+            ],
+            notes: "高爆发破盾".to_owned(),
+        };
+        assert!(lib.add(f1.clone()));
+        // Adding same name updates in place.
+        let mut f1_updated = f1.clone();
+        f1_updated.notes = "更新后的备注".to_owned();
+        assert!(!lib.add(f1_updated));
+        assert_eq!(lib.len(), 1);
+        lib.save().expect("save formations.json");
+
+        let exported = lib.export_json().expect("export json");
+
+        // Reload in a fresh instance from disk.
+        let mut reloaded = FormationLibrary::in_dir(&dir);
+        assert_eq!(reloaded.load().expect("reload"), 1);
+        assert_eq!(reloaded.get("破阵一队").unwrap().notes, "更新后的备注");
+
+        // Import single JSON object + remove.
+        let single_json = serde_json::to_string(&FormationSpec {
+            name: "竞技速攻".to_owned(),
+            tag: "arena".to_owned(),
+            slots: vec![],
+            notes: "一回合清场".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(reloaded.import_json(&single_json).unwrap(), 1);
+        assert_eq!(reloaded.len(), 2);
+
+        let removed = reloaded.remove("破阵一队").expect("remove");
+        assert_eq!(removed.name, "破阵一队");
+        assert_eq!(reloaded.len(), 1);
+
+        // Re-import exported array merges cleanly.
+        assert_eq!(reloaded.import_json(&exported).unwrap(), 1);
+        assert_eq!(reloaded.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strategy_matcher_evaluates_exclusions_win_only_activity_and_autosave() {
+        let summary = analyze_battle_json(EMBEDDED_BATTLE_FIXTURE).unwrap();
+
+        // Matching win + activity filter + auto_save enabled.
+        let cfg = StrategyConfig {
+            last_type: Some("activity:4807".to_owned()),
+            last_name: "默认策略".to_owned(),
+            sort: 0,
+            exclusions: vec!["banned_boss".to_owned()],
+            auto_save_matched_replays: true,
+        };
+        let matcher = StrategyMatcher::new(cfg.clone()).win_only(true);
+        let res = matcher.evaluate(&summary);
+        assert!(res.matched);
+        assert!(res.should_save_replay);
+
+        // Activity mismatch rejects.
+        let wrong_act = StrategyMatcher::new(StrategyConfig::default()).activity_ids([9999]);
+        assert!(!wrong_act.evaluate(&summary).matched);
+
+        // Exclusion matching opponent name rejects.
+        let mut ex_cfg = cfg.clone();
+        ex_cfg.exclusions.push("守关Boss".to_owned());
+        let ex_res = StrategyMatcher::new(ex_cfg).evaluate(&summary);
+        assert!(!ex_res.matched);
+        assert!(!ex_res.should_save_replay);
+
+        // Exclusion matching skill id rejects.
+        let mut skill_ex = StrategyConfig::default();
+        skill_ex.exclusions.push("206562".to_owned());
+        assert!(!StrategyMatcher::new(skill_ex).evaluate(&summary).matched);
+
+        // Matched but auto_save_matched_replays = false => matched=true, should_save=false.
+        let mut no_save_cfg = StrategyConfig::default();
+        no_save_cfg.auto_save_matched_replays = false;
+        let no_save_res = StrategyMatcher::new(no_save_cfg).evaluate(&summary);
+        assert!(no_save_res.matched);
+        assert!(!no_save_res.should_save_replay);
+
+        // Win-only rejects loss (`win_flag = Some(0)`).
+        let mut lost = summary.clone();
+        lost.win_flag = Some(0);
+        let win_only = StrategyMatcher::new(StrategyConfig::default()).win_only(true);
+        assert!(!win_only.evaluate(&lost).matched);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. DailyEngine State Machine Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn daily_engine_plans_and_completes_all_19_items_with_packet_wakeups() {
+        let mut engine = DailyEngine::new();
+        let mut preset = DailyPresetConfig::default();
+        assert_eq!(preset.items.len(), 12);
+        preset.items = DailyItemId::ALL.to_vec();
+
+        engine.start(preset);
+        let initial = engine.snapshot();
+        assert!(initial.active);
+        assert_eq!(initial.total, 19);
+
+        let mut executed_items = Vec::new();
+        let mut guard = 0usize;
+        while let Some((item, action)) = engine.next_action() {
+            guard += 1;
+            assert!(guard < 300, "infinite loop guard");
+            if executed_items.last().copied() != Some(item) {
+                executed_items.push(item);
+            }
+            // Calling next_action while a step is in-flight must return None.
+            assert!(engine.next_action().is_none());
+
+            match action {
+                DailyStepAction::WaitEvent { expected_cmd, .. } => {
+                    let pkt = make_xt("TestExt", &expected_cmd, json!({"ok": true}), 1000);
+                    assert!(engine.on_packet(&pkt));
+                }
+                _ => engine.on_action_result(true, "ok".to_owned()),
+            }
+        }
+
+        let done = engine.snapshot();
+        assert!(!done.active);
+        assert_eq!(done.completed, 19);
+        assert_eq!(done.failed, 0);
+        assert_eq!(executed_items.len(), 19);
+        for item in DailyItemId::ALL {
+            assert!(engine.is_item_completed_in_run(item));
+        }
+    }
+
+    #[test]
+    fn daily_engine_enforces_idempotency_and_deduplicates_items() {
+        let mut engine = DailyEngine::new();
+        let mut preset = DailyPresetConfig::default();
+        preset.items = vec![
+            DailyItemId::Sign,
+            DailyItemId::Sign,
+            DailyItemId::Lucky,
+            DailyItemId::Sign,
+        ];
+        engine.start(preset);
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.total, 2, "duplicate daily items must be deduplicated");
+        assert!(engine.idempotency_key_for(DailyItemId::Sign).is_some());
+
+        // Mark Lucky as already claimed before reaching it.
+        engine.mark_item_already_claimed(DailyItemId::Lucky);
+
+        // Execute Sign to completion.
+        while let Some((item, _)) = engine.next_action() {
+            assert_eq!(item, DailyItemId::Sign);
+            engine.on_action_result(true, "done".to_owned());
+        }
+
+        let fin = engine.snapshot();
+        assert!(!fin.active);
+        assert_eq!(fin.completed, 1);
+        assert_eq!(fin.items[0].status, TaskRunStatus::Succeeded);
+        assert_eq!(fin.items[1].status, TaskRunStatus::Skipped);
+    }
+
+    #[test]
+    fn daily_engine_retries_bounded_to_2_then_marks_failed_and_advances() {
+        let mut engine = DailyEngine::new();
+        let mut preset = DailyPresetConfig::default();
+        preset.items = vec![DailyItemId::FossilSell, DailyItemId::Treasure];
+        engine.start(preset);
+
+        // Initial attempt + 2 retries = 3 failures before advancing.
+        for attempt in 1..=3 {
+            let (item, _) = engine.next_action().expect("emit failing step");
+            assert_eq!(item, DailyItemId::FossilSell);
+            engine.on_action_result(false, format!("timeout #{attempt}"));
+        }
+
+        let mid = engine.snapshot();
+        assert!(mid.active);
+        assert_eq!(mid.failed, 1);
+        assert_eq!(mid.items[0].status, TaskRunStatus::Failed);
+        assert_eq!(mid.items[0].attempts, 3);
+
+        // Next action must safely advance to Treasure!
+        let (next_item, _) = engine.next_action().expect("advance to Treasure");
+        assert_eq!(next_item, DailyItemId::Treasure);
+        engine.on_action_result(true, "ok".to_owned());
+        while let Some((item, _)) = engine.next_action() {
+            assert_eq!(item, DailyItemId::Treasure);
+            engine.on_action_result(true, "ok".to_owned());
+        }
+
+        let fin = engine.snapshot();
+        assert!(!fin.active);
+        assert_eq!(fin.completed, 1);
+        assert_eq!(fin.failed, 1);
+    }
+
+    #[test]
+    fn daily_engine_pause_resume_and_cancel_preserve_completed_items() {
+        let mut engine = DailyEngine::new();
+        let mut preset = DailyPresetConfig::default();
+        preset.items = vec![DailyItemId::Lucky, DailyItemId::Wheel, DailyItemId::Duel];
+        engine.start(preset);
+
+        // Complete Lucky (all steps in GiftBoxExtension 98_1 / 98_2 flow).
+        let lucky_steps = build_actions_for_item(DailyItemId::Lucky, &DailyPresetConfig::default()).len();
+        for _ in 0..lucky_steps {
+            let (item, _) = engine.next_action().unwrap();
+            assert_eq!(item, DailyItemId::Lucky);
+            engine.on_action_result(true, "ok".to_owned());
+        }
+
+        // Pause before Wheel.
+        engine.pause();
+        assert!(engine.snapshot().paused);
+        assert!(engine.next_action().is_none());
+
+        // Resume and start Wheel step 1.
+        engine.resume();
+        let (item, _) = engine.next_action().unwrap();
+        assert_eq!(item, DailyItemId::Wheel);
+
+        // Cancel mid-run.
+        engine.cancel();
+        let snap = engine.snapshot();
+        assert!(!snap.active);
+        assert!(!snap.paused);
+        assert!(engine.next_action().is_none());
+        assert_eq!(snap.items[0].status, TaskRunStatus::Succeeded);
+        assert_eq!(snap.items[1].status, TaskRunStatus::Cancelled);
+        assert_eq!(snap.items[2].status, TaskRunStatus::Cancelled);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. QueueScheduler & Crash-Safe Checkpoint Persistence Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn queue_scheduler_runs_stages_respects_stop_on_win_headless_and_triggers() {
+        let mut s1 = QueueStage::new("准备阵容", GrindAction::Prepare, "prep_boss");
+        s1.repeat = 1;
+        let mut s2 = QueueStage::new("首胜即停", GrindAction::Run, "boss_stage");
+        s2.repeat = 5;
+        s2.stop_on_win = true;
+        let mut s3 = QueueStage::new("禁用阶段", GrindAction::Suicide, "skip_me");
+        s3.enabled = false;
+        let mut s4 = QueueStage::new("返回大厅", GrindAction::Return, "lobby");
+        s4.repeat = 1;
+
+        let cfg = QueueConfig {
+            stages: vec![s1, s2, s3, s4],
+            headless: true,
+            notify: true,
+            speak: true,
+            warned: false,
+            ..QueueConfig::default()
+        };
+
+        let mut sched = QueueScheduler::in_memory();
+        sched.start(cfg);
+        assert!(sched.should_request_headless());
+        assert!(!sched.should_notify());
+        assert!(!sched.should_speak());
+
+        // Stage 0: Prepare (1 repeat)
+        let d0 = sched.step().unwrap();
+        assert_eq!(d0.stage_index, 0);
+        assert_eq!(d0.action, GrindAction::Prepare);
+        assert!(d0.request_headless);
+        sched.on_battle_result(false);
+
+        // Stage 1: Run with stop_on_win=true -> lose once, then win once -> advances!
+        let d1 = sched.step().unwrap();
+        assert_eq!(d1.stage_index, 1);
+        assert_eq!(d1.repeat_index, 0);
+        sched.on_battle_result(false);
+
+        let d2 = sched.step().unwrap();
+        assert_eq!(d2.stage_index, 1);
+        assert_eq!(d2.repeat_index, 1);
+        sched.on_battle_result(true);
+
+        // Stage 2 is disabled, so next directive must jump straight to Stage 3 (Return)!
+        let d3 = sched.step().unwrap();
+        assert_eq!(d3.stage_index, 3);
+        assert_eq!(d3.action, GrindAction::Return);
+        sched.on_battle_result(true);
+
+        let snap = sched.snapshot();
+        assert_eq!(snap.state, QueueRunState::Completed);
+        assert_eq!(snap.total_runs, 4);
+        assert_eq!(snap.total_wins, 2);
+        assert!(!sched.should_request_headless());
+        assert!(sched.should_notify());
+        assert!(sched.should_speak());
+        assert!(sched.step().is_none());
+    }
+
+    #[test]
+    fn queue_scheduler_failure_backoff_pauses_on_max_failures_and_can_resume() {
+        let mut stage = QueueStage::new("高难关卡", GrindAction::Preset, "hard_mode");
+        stage.repeat = 3;
+        stage.max_failures = 3;
+        stage.cooldown_ms = 500;
+
+        let cfg = QueueConfig {
+            stages: vec![stage],
+            headless: true,
+            notify: true,
+            speak: false,
+            warned: false,
+            ..QueueConfig::default()
+        };
+
+        let mut sched = QueueScheduler::in_memory();
+        sched.start(cfg);
+
+        // Failure 1 -> cooldown doubles from 500 to 1000
+        let d1 = sched.step().unwrap();
+        assert_eq!(d1.cooldown_ms, 500);
+        sched.on_step_failed("disconnect 1");
+
+        // Failure 2 -> cooldown doubles to 2000
+        let d2 = sched.step().unwrap();
+        assert_eq!(d2.cooldown_ms, 1000);
+        sched.on_step_failed("disconnect 2");
+
+        // Failure 3 -> reaches max_failures=3 -> Failed (anomaly pause!)
+        let d3 = sched.step().unwrap();
+        assert_eq!(d3.cooldown_ms, 2000);
+        sched.on_step_failed("disconnect 3");
+
+        assert_eq!(sched.snapshot().state, QueueRunState::Failed);
+        assert!(!sched.should_request_headless());
+        assert!(sched.should_notify());
+        assert!(sched.step().is_none());
+
+        // Manual resume resets consecutive_failures and continues!
+        sched.resume();
+        assert_eq!(sched.snapshot().state, QueueRunState::Running);
+        assert_eq!(sched.snapshot().consecutive_failures, 0);
+        let d4 = sched.step().unwrap();
+        assert_eq!(d4.cooldown_ms, 500);
+    }
+
+    #[test]
+    fn queue_scheduler_crash_checkpoint_saves_and_recovers_exact_progress() {
+        let dir = temp_test_dir("queue_checkpoint");
+        let ckpt_path = dir.join(QUEUE_CHECKPOINT_FILE_NAME);
+
+        let mut s0 = QueueStage::new("阶段一", GrindAction::Run, "stage_one");
+        s0.repeat = 2;
+        let mut s1 = QueueStage::new("阶段二", GrindAction::Preset, "stage_two");
+        s1.repeat = 5;
+
+        let cfg = QueueConfig {
+            stages: vec![s0, s1],
+            headless: true,
+            notify: true,
+            speak: false,
+            warned: false,
+            ..QueueConfig::default()
+        };
+
+        {
+            let mut sched = QueueScheduler::in_data_dir(&dir);
+            sched.start(cfg);
+            // Complete stage 0 (2 repeats)
+            sched.step().unwrap();
+            sched.on_battle_result(true);
+            sched.step().unwrap();
+            sched.on_battle_result(false);
+            // Complete 2 of 5 repeats in stage 1, then simulate crash while step 3 is in flight!
+            sched.step().unwrap();
+            sched.on_battle_result(true);
+            sched.step().unwrap();
+            sched.on_battle_result(true);
+            sched.step().unwrap();
+            assert!(ckpt_path.exists(), "checkpoint must be persisted atomically");
+        } // Simulated process crash (drop without cancel/complete)
+
+        // Recover after restart!
+        let mut recovered =
+            QueueScheduler::recover_from_checkpoint(&ckpt_path).expect("recover checkpoint");
+        let snap = recovered.snapshot();
+        assert!(snap.recovered_from_checkpoint);
+        assert_eq!(snap.state, QueueRunState::Running);
+        assert_eq!(snap.current_stage_index, 1);
+        assert_eq!(snap.current_repeat, 2);
+        assert_eq!(snap.target_repeat, 5);
+        assert_eq!(recovered.remaining_repeats_in_stage(), 3);
+        assert_eq!(snap.total_runs, 4);
+        assert_eq!(snap.total_wins, 3);
+
+        // Finish remaining 3 repeats cleanly; checkpoint file should be removed upon completion.
+        for expected_repeat in 2..5 {
+            let dir_step = recovered.step().expect("continue recovered repeat");
+            assert_eq!(dir_step.stage_index, 1);
+            assert_eq!(dir_step.repeat_index, expected_repeat);
+            recovered.on_battle_result(true);
+        }
+        assert_eq!(recovered.snapshot().state, QueueRunState::Completed);
+        assert!(!ckpt_path.exists(), "checkpoint cleared after clean completion");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. WorldStateStore Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn world_state_store_tracks_tasks_daily_points_mails_arena_battle_and_materials() {
+        let mut world = WorldStateStore::new();
+
+        // 1. TaskExtension 6_0 (full list) and 6_4 (single update)
+        let pkt_tasks = make_xt(
+            "TaskExtension",
+            "6_0",
+            json!({
+                "tasks": [
+                    {"id": "101", "taskId": 101, "state": 1, "curStepId": 1},
+                    {"id": "102", "taskId": 102, "state": 0, "curStepId": 0}
+                ]
+            }),
+            1000,
+        );
+        assert_eq!(world.observe_packet(&pkt_tasks), WorldUpdateKind::Tasks);
+        assert_eq!(world.snapshot().tasks.len(), 2);
+
+        let pkt_task_upd = make_xt(
+            "TaskExtension",
+            "6_4",
+            json!({"id": "101", "taskId": 101, "state": 2, "curStepId": 3}),
+            1100,
+        );
+        assert_eq!(world.observe_packet(&pkt_task_upd), WorldUpdateKind::Tasks);
+        assert_eq!(world.snapshot().tasks[0].state, Some(2));
+        assert_eq!(world.snapshot().tasks[0].cur_step_id, Some(3));
+
+        // 2. TimelinessActExtension dt_0 & dt_3 active points
+        let pkt_daily = make_xt(
+            "TimelinessActExtension",
+            "1008_20170623_dt_3",
+            json!({"activePoints": 120}),
+            1200,
+        );
+        assert_eq!(world.observe_packet(&pkt_daily), WorldUpdateKind::DailyActive);
+        assert_eq!(world.snapshot().active_daily_points, Some(120));
+
+        // 3. MailBoxExtension 62_2 list + 62_A incoming + 62_5 claim
+        let pkt_mails = make_xt(
+            "MailBoxExtension",
+            "62_2",
+            json!({
+                "mails": [
+                    {"mailId": "m1", "title": "周常奖励", "sender": "系统", "hasAttachment": true, "claimed": false, "read": false}
+                ]
+            }),
+            1300,
+        );
+        assert_eq!(world.observe_packet(&pkt_mails), WorldUpdateKind::Mails);
+        assert_eq!(world.snapshot().mails.len(), 1);
+
+        let pkt_new_mail = make_xt(
+            "MailBoxExtension",
+            "62_A",
+            json!({"mailId": "m2", "title": "竞技场结算", "sender": "竞技场", "hasAttachment": true}),
+            1400,
+        );
+        assert_eq!(world.observe_packet(&pkt_new_mail), WorldUpdateKind::Mails);
+        assert_eq!(world.snapshot().mails.len(), 2);
+
+        let pkt_claim = make_xt("MailBoxExtension", "62_5", json!({"mailId": "m1"}), 1500);
+        assert_eq!(world.observe_packet(&pkt_claim), WorldUpdateKind::Mails);
+        assert!(world.snapshot().mails[0].claimed);
+
+        // 4. ArenaExtension 16_24_A
+        let pkt_arena = make_xt(
+            "ArenaExtension",
+            "16_24_A",
+            json!({"rank": 42, "score": 2150, "leftCount": 4, "wins": 18, "season": 9}),
+            1600,
+        );
+        assert_eq!(world.observe_packet(&pkt_arena), WorldUpdateKind::Arena);
+        let arena = world.arena_info().expect("arena info");
+        assert_eq!(arena.rank, Some(42));
+        assert_eq!(arena.score, Some(2150));
+        assert_eq!(arena.remaining_chances, Some(4));
+        assert_eq!(world.snapshot().materials.get("arena_rank"), Some(&42));
+
+        // 5. Player & inventory materials
+        let pkt_inv = make_xt(
+            "GenericExtension",
+            "bag_sync",
+            json!({
+                "duoduoId": "21703013",
+                "nickname": "开心飞蛾",
+                "coins": 888888,
+                "diamonds": 320,
+                "materials": {"gold_orb": 15, "exp_fruit": 240}
+            }),
+            1700,
+        );
+        assert_eq!(
+            world.observe_packet(&pkt_inv),
+            WorldUpdateKind::InventoryOrPlayer
+        );
+        let snap = world.snapshot();
+        assert!(snap.player.logged_in);
+        assert_eq!(snap.player.nickname.as_deref(), Some("开心飞蛾"));
+        assert_eq!(snap.player.coins, Some(888_888));
+        assert_eq!(snap.materials.get("gold_orb"), Some(&15));
+
+        // 6. BattleExtension 1019_1_0
+        let battle_val: serde_json::Value =
+            serde_json::from_str(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        let pkt_battle = make_xt("BattleExtension", "1019_1_0", battle_val, 1800);
+        assert_eq!(world.observe_packet(&pkt_battle), WorldUpdateKind::Battle);
+        assert_eq!(
+            world.snapshot().last_battle.as_ref().unwrap().battle_id,
+            9_988_776_655
+        );
+        assert_eq!(world.packets_observed(), 9);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. AutomationHub Priority Queue, Integration & Thread-Safety Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn automation_hub_priority_queue_orders_high_before_normal_and_logs_results() {
+        let dir = temp_test_dir("hub_priority");
+        let paths = RuntimePaths::from_root(&dir);
+        let hub = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+        hub.set_connection_state(true, true, true, true);
+
+        let mk = |id: &str, prio: CommandPriority| AutomationCommand {
+            id: id.to_owned(),
+            kind: "test".to_owned(),
+            label: id.to_owned(),
+            args: json!({}),
+            priority: prio,
+        };
+
+        hub.submit(mk("normal-1", CommandPriority::Normal));
+        hub.submit(mk("normal-2", CommandPriority::Normal));
+        hub.submit(mk("high-1", CommandPriority::High));
+        hub.submit(mk("high-2", CommandPriority::High));
+        assert_eq!(hub.status_snapshot().queued, 4);
+
+        let c1 = hub.pop_next().unwrap();
+        assert_eq!(c1.id, "high-1");
+        assert!(hub.status_snapshot().busy);
+        hub.record_result(&c1.label, true, "done 1");
+
+        let c2 = hub.pop_next().unwrap();
+        assert_eq!(c2.id, "high-2");
+        hub.record_result(&c2.label, false, "err 2");
+
+        let c3 = hub.pop_next().unwrap();
+        assert_eq!(c3.id, "normal-1");
+        hub.record_result(&c3.label, true, "done 3");
+
+        // Cancel remaining queued command ("normal-2").
+        assert_eq!(hub.cancel_queued(), 1);
+        assert!(hub.pop_next().is_none());
+
+        let st = hub.status_snapshot();
+        assert!(st.connected && st.bridge_ready && st.socket_connected && st.services_ready);
+        assert!(!st.busy);
+        assert_eq!(st.queued, 0);
+        assert_eq!(st.completed, 2);
+        assert_eq!(st.failed, 1);
+        assert_eq!(st.recent.len(), 3);
+        assert_eq!(st.last_command, "normal-1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automation_hub_auto_saves_matched_battle_replay_and_is_thread_safe() {
+        let dir = temp_test_dir("hub_autosave");
+        let paths = RuntimePaths::from_root(&dir);
+        let hub = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+
+        hub.set_strategy(
+            StrategyConfig {
+                last_type: Some("activity:4807".to_owned()),
+                last_name: "自动保存策略".to_owned(),
+                sort: 0,
+                exclusions: vec![],
+                auto_save_matched_replays: true,
+            },
+            StrategyCriteria {
+                win_only: true,
+                activity_ids: vec![4807],
+                min_rounds: Some(1),
+                min_damage_a: Some(100_000),
+            },
+        );
+
+        let battle_val: serde_json::Value =
+            serde_json::from_str(EMBEDDED_BATTLE_FIXTURE).unwrap();
+        let pkt = make_xt("BattleExtension", "1019_1_0", battle_val, 2000);
+        assert_eq!(hub.observe_packet(&pkt), WorldUpdateKind::Battle);
+
+        let saved = hub.list_replays().expect("list auto-saved replays");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].battle_id, Some(9_988_776_655));
+
+        // Verify Send + Sync concurrent submissions across threads.
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let h = hub.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..5 {
+                    h.submit(AutomationCommand {
+                        id: format!("t{t}-{i}"),
+                        kind: "ping".to_owned(),
+                        label: format!("t{t}-{i}"),
+                        args: json!({}),
+                        priority: if i % 2 == 0 {
+                            CommandPriority::High
+                        } else {
+                            CommandPriority::Normal
+                        },
+                    });
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        assert_eq!(hub.status_snapshot().queued, 20);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_checkpoint_rejects_corrupt_or_wrong_version_and_cancel_clears_file() {
+        let dir = temp_test_dir("ckpt_corrupt");
+        let bad_path = dir.join("bad_ckpt.json");
+        fs::write(&bad_path, "{broken json").unwrap();
+        assert!(matches!(
+            QueueScheduler::recover_from_checkpoint(&bad_path),
+            Err(AutomationError::CheckpointCorrupt(_))
+        ));
+
+        let wrong_ver = dir.join("wrong_ver.json");
+        fs::write(
+            &wrong_ver,
+            json!({
+                "version": 99,
+                "config": QueueConfig::default(),
+                "state": "running",
+                "current_stage_index": 0,
+                "current_repeat": 0,
+                "total_runs": 0,
+                "total_wins": 0,
+                "consecutive_failures": 0,
+                "saved_at_ms": 0,
+                "last_message": ""
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            QueueScheduler::recover_from_checkpoint(&wrong_ver),
+            Err(AutomationError::CheckpointCorrupt(_))
+        ));
+
+        // Cancelling removes checkpoint cleanly.
+        let mut sched = QueueScheduler::in_data_dir(&dir);
+        sched.start(QueueConfig::default());
+        assert!(dir.join(QUEUE_CHECKPOINT_FILE_NAME).exists());
+        sched.cancel();
+        assert!(!dir.join(QUEUE_CHECKPOINT_FILE_NAME).exists());
+        assert_eq!(sched.snapshot().state, QueueRunState::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_state_store_consumes_parsed_smartfox_percent_xt_frames() {
+        let mut world = WorldStateStore::new();
+
+        let p1 = aoqi_protocol::parse_xt_frame(
+            r#"%xt%TaskExtension%6_0%1%{"tasks":[{"id":"t1","taskId":9001,"state":1,"curStepId":2}]}%"#,
+            PacketDirection::Inbound,
+            3000,
+        )
+        .expect("parse task xt");
+        assert_eq!(world.observe_packet(&p1), WorldUpdateKind::Tasks);
+        assert_eq!(world.snapshot().tasks.len(), 1);
+        assert_eq!(world.snapshot().tasks[0].task_id, Some(9001));
+
+        let p2 = aoqi_protocol::parse_xt_frame(
+            r#"%xt%TimelinessActExtension%1008_20170623_dt_0%1%{"active":95}%"#,
+            PacketDirection::Inbound,
+            3100,
+        )
+        .expect("parse daily active xt");
+        assert_eq!(world.observe_packet(&p2), WorldUpdateKind::DailyActive);
+        assert_eq!(world.snapshot().active_daily_points, Some(95));
+
+        let p3 = aoqi_protocol::parse_xt_frame(
+            r#"%xt%ArenaExtension%16_24_A%1%{"rank":7,"score":3100,"chances":3}%"#,
+            PacketDirection::Inbound,
+            3200,
+        )
+        .expect("parse arena xt");
+        assert_eq!(world.observe_packet(&p3), WorldUpdateKind::Arena);
+        assert_eq!(world.arena_info().unwrap().rank, Some(7));
+        assert_eq!(world.snapshot().materials.get("arena_score"), Some(&3100));
+    }
+
+    #[test]
+    fn automation_hub_coordinates_daily_packets_formations_and_queue_recovery() {
+        let dir = temp_test_dir("hub_end_to_end");
+        let paths = RuntimePaths::from_root(&dir);
+
+        {
+            let hub = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+
+            // 1. Start daily with Sign and drive WaitEvent through Hub::observe_packet.
+            let mut preset = DailyPresetConfig::default();
+            preset.items = vec![DailyItemId::Sign];
+            hub.start_daily(preset);
+
+            let (item, act1) = hub.next_daily_action().expect("step 1");
+            assert_eq!(item, DailyItemId::Sign);
+            assert!(matches!(
+                act1,
+                DailyStepAction::SendXt { ref ext, ref cmd, .. }
+                    if ext == "LeagueExtension" && cmd == "1015_2A"
+            ));
+            hub.on_daily_action_result(true, "sent query");
+
+            let (_, act2) = hub.next_daily_action().expect("step 2 wait");
+            assert!(matches!(act2, DailyStepAction::WaitEvent { .. }));
+            let pkt = make_xt(
+                "LeagueExtension",
+                "1015_2A",
+                json!({"leagueId": 1001, "signed": false}),
+                4000,
+            );
+            let _ = hub.observe_packet(&pkt);
+            assert_eq!(hub.daily_snapshot().items[0].done_steps, 2);
+
+            let pkt_sign = make_xt(
+                "SignInExtension",
+                "39_0",
+                json!({"signed": false, "signDays": 7, "active": 100}),
+                4100,
+            );
+            assert_eq!(hub.observe_packet(&pkt_sign), WorldUpdateKind::DailyActive);
+            assert_eq!(hub.world_snapshot().active_daily_points, Some(100));
+            assert_eq!(hub.sign_in_info().and_then(|s| s.sign_days), Some(7));
+
+            // 2. Persist a formation through Hub.
+            hub.add_formation(FormationSpec {
+                name: "挂机速刷队".to_owned(),
+                tag: "grind".to_owned(),
+                slots: vec![],
+                notes: "auto".to_owned(),
+            })
+            .expect("add formation");
+
+            // 3. Start queue, run 1 repeat, then simulate crash before finishing.
+            let mut stage = QueueStage::new("活动副本", GrindAction::Run, "evt_1");
+            stage.repeat = 4;
+            hub.start_queue(QueueConfig {
+                stages: vec![stage],
+                headless: true,
+                notify: true,
+                speak: false,
+                warned: false,
+                ..QueueConfig::default()
+            });
+            assert!(hub.should_request_headless());
+            hub.step_queue().unwrap();
+            hub.on_queue_battle_result(true);
+            hub.step_queue().unwrap();
+        }
+
+        // Fresh hub instance loads formations.json and recovers queue checkpoint!
+        let hub2 = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+        assert_eq!(hub2.list_formations().len(), 1);
+        assert_eq!(hub2.list_formations()[0].name, "挂机速刷队");
+
+        assert!(hub2.recover_queue_checkpoint(None).expect("recover queue"));
+        let status = hub2.status_snapshot();
+        assert!(status.queue.recovered_from_checkpoint);
+        assert_eq!(status.queue.current_stage_index, 0);
+        assert_eq!(status.queue.current_repeat, 1);
+        assert_eq!(status.queue.total_wins, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Official SWF Extension Parity, Bounded Soak & Heartbeat Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn all_19_daily_items_use_verified_official_swf_extensions_without_placeholders() {
+        let preset = DailyPresetConfig::default();
+        let forbidden_exts = ["DailyFacadeExtension"];
+        let forbidden_cmds = [
+            "fossil_get",
+            "fossil_sell",
+            "treasure_claim",
+            "farm_tree_harvest",
+        ];
+
+        assert_eq!(DailyItemId::ALL.len(), 19);
+        assert_eq!(DailyItemId::GENERAL_ITEMS.len(), 10);
+        assert_eq!(DailyItemId::ALLIANCE_ITEMS.len(), 9);
+
+        let mut xt_by_item: std::collections::BTreeMap<&'static str, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+
+        for item in DailyItemId::ALL {
+            let actions = build_actions_for_item(item, &preset);
+            assert!(
+                !actions.is_empty(),
+                "daily item {:?} must emit at least one step",
+                item
+            );
+            let mut pairs = Vec::new();
+            for action in actions {
+                if let DailyStepAction::SendXt { ext, cmd, .. } = action {
+                    assert!(
+                        !forbidden_exts.contains(&ext.as_str()),
+                        "placeholder extension `{ext}` found in {:?}",
+                        item
+                    );
+                    assert!(
+                        !forbidden_cmds.contains(&cmd.as_str()),
+                        "placeholder command `{cmd}` found in {:?}",
+                        item
+                    );
+                    pairs.push((ext, cmd));
+                }
+            }
+            assert!(
+                !pairs.is_empty(),
+                "daily item {:?} must emit official SendXt actions",
+                item
+            );
+            xt_by_item.insert(item.key(), pairs);
+        }
+
+        let has = |key: &str, ext: &str, cmd: &str| {
+            xt_by_item
+                .get(key)
+                .map(|list| list.iter().any(|(e, c)| e == ext && c == cmd))
+                .unwrap_or(false)
+        };
+        let has_ext = |key: &str, ext: &str| {
+            xt_by_item
+                .get(key)
+                .map(|list| list.iter().any(|(e, _)| e == ext))
+                .unwrap_or(false)
+        };
+
+        // Verify all 19 MyPura 2.0.1 items map to real official Aoqi SWF extensions & commands.
+        assert!(has("sign", "LeagueExtension", "1015_2A"));
+        assert!(has("sign", "LeagueExtension", "1015_2_M"));
+        assert!(has("sign", "SignInExtension", "39_0"));
+
+        assert!(has("rewards", "TimelinessActExtension", "1008_20170623_dt_0"));
+        assert!(has("rewards", "TimelinessActExtension", "1008_20170623_dt_1"));
+        assert!(has("rewards", "TaskExtension", "6_0"));
+        assert!(has("rewards", "MailBoxExtension", "62_1"));
+        assert!(has("rewards", "MailBoxExtension", "62_5"));
+
+        assert!(has("tree", "FarmExtension", "42_1"));
+        assert!(has("tree", "FarmExtension", "42_1g"));
+
+        assert!(has("hunt", "TaskExtension", "6_0"));
+        assert!(has("hunt", "ChallengeExtensionV2", "1024_0"));
+
+        assert!(has("fossilGet", "MaterialExtension", "3_4_0"));
+        assert!(has("fossilGet", "MaterialExtension", "3_4_1"));
+
+        assert!(has("fossilSell", "MaterialExtension", "3_4_0"));
+        assert!(has("fossilSell", "MaterialExtension", "3_4_2"));
+
+        assert!(has("starGift", "MaterialExtension", "3_11"));
+        assert!(has_ext("starGift", "GiftBagExtension"));
+
+        assert!(has("beast", "RideExtension", "129_0"));
+        assert!(has("beast", "TaskExtension", "6_8"));
+
+        assert!(has_ext("wheel", "LuckGodExtension"));
+        assert!(has_ext("treasure", "TreasureExtension"));
+
+        assert!(has("duel", "ArenaExtension", "16_24_A"));
+        assert!(has("duel", "ArenaExtension", "16_24_V"));
+        assert!(has("duel", "ArenaExtension", "16_24_K"));
+        assert!(has("duel", "RobMedalArenaExtension", "60_1"));
+
+        // Alliance 9 items
+        assert!(has("lucky", "LeagueExtension", "1015_2A"));
+        assert!(has("lucky", "GiftBoxExtension", "98_1"));
+        assert!(has("lucky", "GiftBoxExtension", "98_2"));
+
+        assert!(has("sweep", "LeagueExtension", "1015_2B"));
+        assert!(has("sweep", "DailyTaskExtension", "67_1"));
+        assert!(has("sweep", "DailyTaskExtension", "67_5"));
+
+        assert!(has("diamonds", "LeagueExtension", "1015_5_2"));
+        assert!(has("beans", "LeagueExtension", "1015_5_2"));
+        assert!(has("withdraw", "LeagueExtension", "1015_5_3"));
+        assert!(has("donate", "DonateExtension", "1015_5_1"));
+        assert!(has("fruit", "DonateExtension", "1015_5_1"));
+        assert!(has("assist", "LeagueTaskExtension", "1015_4A"));
+    }
+
+    #[test]
+    fn daily_engine_on_packet_supports_exact_and_prefix_wait_matching_with_rich_zh_progress() {
+        let mut engine = DailyEngine::new();
+        let mut preset = DailyPresetConfig::default();
+        preset.items = vec![DailyItemId::Sign];
+        engine.start(preset);
+
+        // Step 1: SendXt LeagueExtension/1015_2A -> progress message shows real ext/cmd
+        let (_, act1) = engine.next_action().expect("step 1");
+        assert!(matches!(act1, DailyStepAction::SendXt { .. }));
+        let msg1 = &engine.snapshot().items[0].message;
+        assert!(msg1.contains("LeagueExtension/1015_2A"), "got: {msg1}");
+        engine.on_action_result(true, "sent".to_owned());
+
+        // Step 2: WaitEvent expected_cmd="1015_2A" -> match via prefix ("1015_2A_ack")!
+        let (_, act2) = engine.next_action().expect("step 2");
+        assert!(matches!(
+            act2,
+            DailyStepAction::WaitEvent { ref expected_cmd, .. } if expected_cmd == "1015_2A"
+        ));
+        // Non-matching packet must be ignored.
+        let unrelated = make_xt("MailBoxExtension", "62_1", json!({}), 100);
+        assert!(!engine.on_packet(&unrelated));
+
+        // Prefix-matching packet completes the WaitEvent and records ext/cmd!
+        let prefix_pkt = make_xt("LeagueExtension", "1015_2A_ack", json!({"signed": false}), 110);
+        assert!(engine.on_packet(&prefix_pkt));
+        let msg2 = &engine.snapshot().items[0].message;
+        assert!(msg2.contains("LeagueExtension/1015_2A_ack"), "got: {msg2}");
+        assert!(msg2.contains("前缀匹配"), "got: {msg2}");
+
+        // Step 3: SendXt LeagueExtension/1015_2_M
+        let _ = engine.next_action().expect("step 3");
+        engine.on_action_result(true, "sent 1015_2_M".to_owned());
+
+        // Step 4: WaitEvent expected_cmd="1015_2_M" -> exact match
+        let _ = engine.next_action().expect("step 4");
+        let exact_pkt = make_xt("LeagueExtension", "1015_2_M", json!({"ok": true}), 120);
+        assert!(engine.on_packet(&exact_pkt));
+        let msg4 = &engine.snapshot().items[0].message;
+        assert!(msg4.contains("LeagueExtension/1015_2_M"), "got: {msg4}");
+        assert!(msg4.contains("精确匹配"), "got: {msg4}");
+    }
+
+    #[test]
+    fn world_state_store_parses_signin_dailytask_mailbox_62_1_user_and_1019_fighting_reset() {
+        let mut world = WorldStateStore::new();
+
+        // 1. SignInExtension 39_0..39_5
+        let pkt_sign_q = make_xt(
+            "SignInExtension",
+            "39_0",
+            json!({"signed": false, "signDays": 12, "giftClaimed": false}),
+            1000,
+        );
+        assert_eq!(world.observe_packet(&pkt_sign_q), WorldUpdateKind::DailyActive);
+        assert_eq!(world.sign_in_info().and_then(|s| s.signed_today), Some(false));
+        assert_eq!(world.sign_in_info().and_then(|s| s.sign_days), Some(12));
+
+        let pkt_sign_do = make_xt("SignInExtension", "39_1", json!({"ret": 0, "signDays": 13}), 1100);
+        assert_eq!(world.observe_packet(&pkt_sign_do), WorldUpdateKind::DailyActive);
+        assert_eq!(world.sign_in_info().and_then(|s| s.signed_today), Some(true));
+        assert_eq!(world.sign_in_info().and_then(|s| s.sign_days), Some(13));
+        assert_eq!(world.snapshot().materials.get("sign_in_days"), Some(&13));
+
+        let pkt_sign_bag = make_xt("SignInExtension", "39_2", json!({"ok": true}), 1150);
+        assert_eq!(world.observe_packet(&pkt_sign_bag), WorldUpdateKind::DailyActive);
+        assert_eq!(world.sign_in_info().and_then(|s| s.gift_claimed), Some(true));
+
+        // 2. DailyTaskExtension 67_1..67_5
+        let pkt_dt = make_xt(
+            "DailyTaskExtension",
+            "67_1",
+            json!({
+                "activePoints": 150,
+                "finishedNum": 6,
+                "sweepCount": 2,
+                "dailyTasks": [{"id": "dt_1", "taskId": 6701, "state": 1, "curStepId": 1}]
+            }),
+            1200,
+        );
+        assert_eq!(world.observe_packet(&pkt_dt), WorldUpdateKind::DailyActive);
+        assert_eq!(world.snapshot().active_daily_points, Some(150));
+        assert_eq!(world.snapshot().tasks.len(), 1);
+        assert_eq!(world.snapshot().materials.get("daily_task_finished"), Some(&6));
+        assert_eq!(world.snapshot().materials.get("daily_task_sweep_left"), Some(&2));
+
+        let pkt_dt_claim = make_xt("DailyTaskExtension", "67_5", json!({"ok": true}), 1250);
+        assert_eq!(world.observe_packet(&pkt_dt_claim), WorldUpdateKind::DailyActive);
+        assert_eq!(
+            world.snapshot().materials.get("daily_task_reward_claimed"),
+            Some(&1)
+        );
+
+        // 3. MailBoxExtension 62_1 unread notice + header, 62_4 read, 62_6 delete
+        let pkt_mail_notice = make_xt(
+            "MailBoxExtension",
+            "62_1",
+            json!({
+                "unreadCount": 3,
+                "headers": [
+                    {"mailId": "hdr1", "title": "系统补偿", "sender": "GM", "hasAttachment": true}
+                ]
+            }),
+            1300,
+        );
+        assert_eq!(world.observe_packet(&pkt_mail_notice), WorldUpdateKind::Mails);
+        assert_eq!(world.snapshot().materials.get("mail_unread"), Some(&3));
+        assert_eq!(world.snapshot().mails.len(), 1);
+
+        let pkt_mail_read = make_xt("MailBoxExtension", "62_4", json!({"mailId": "hdr1"}), 1320);
+        assert_eq!(world.observe_packet(&pkt_mail_read), WorldUpdateKind::Mails);
+        assert!(world.snapshot().mails[0].read);
+
+        let pkt_mail_del = make_xt("MailBoxExtension", "62_6", json!({"mailId": "hdr1"}), 1340);
+        assert_eq!(world.observe_packet(&pkt_mail_del), WorldUpdateKind::Mails);
+        assert!(world.snapshot().mails.is_empty());
+
+        // 4. UserExtension coins/diamonds/energy/nickname/server + fighting=true
+        let pkt_user = make_xt(
+            "UserExtension",
+            "userInfo",
+            json!({
+                "user": {
+                    "name": "奥奇勇者",
+                    "server": "双线一服",
+                    "money": 1_234_567,
+                    "zuanshi": 999,
+                    "tili": 180,
+                    "inBattle": true
+                }
+            }),
+            1400,
+        );
+        assert_eq!(
+            world.observe_packet(&pkt_user),
+            WorldUpdateKind::InventoryOrPlayer
+        );
+        let p = world.snapshot().player;
+        assert!(p.logged_in);
+        assert_eq!(p.nickname.as_deref(), Some("奥奇勇者"));
+        assert_eq!(p.server_name.as_deref(), Some("双线一服"));
+        assert_eq!(p.coins, Some(1_234_567));
+        assert_eq!(p.diamonds, Some(999));
+        assert_eq!(p.energy, Some(180));
+        assert!(p.fighting);
+
+        // 5. Compact 1019_1_0 battle result clears fighting -> false
+        let pkt_compact_battle = make_xt(
+            "BattleExtension",
+            "1019_1_0",
+            json!({"_cmd": "1019_1_0", "bi": 777888, "ai": 4807, "win": 1}),
+            1500,
+        );
+        assert_eq!(world.observe_packet(&pkt_compact_battle), WorldUpdateKind::Battle);
+        assert!(!world.snapshot().player.fighting);
+        let lb = world.snapshot().last_battle.expect("compact last_battle");
+        assert_eq!(lb.battle_id, 777888);
+        assert_eq!(lb.win_flag, Some(1));
+    }
+
+    #[test]
+    fn world_state_store_enforces_strict_memory_caps_for_24h_soak() {
+        let mut world = WorldStateStore::new();
+
+        // Feed 900 distinct tasks via TaskExtension 6_4 -> must stay capped at MAX_WORLD_TASKS (512).
+        for i in 0..900u64 {
+            let pkt = make_xt(
+                "TaskExtension",
+                "6_4",
+                json!({"id": format!("t_{i}"), "taskId": i, "state": 1, "curStepId": 1}),
+                i,
+            );
+            world.observe_packet(&pkt);
+        }
+        assert_eq!(world.snapshot().tasks.len(), MAX_WORLD_TASKS);
+        assert_eq!(world.snapshot().tasks.last().unwrap().id, "t_899");
+
+        // Feed 900 distinct mails via MailBoxExtension 62_A -> must stay capped at MAX_WORLD_MAILS (512).
+        for i in 0..900u64 {
+            let pkt = make_xt(
+                "MailBoxExtension",
+                "62_A",
+                json!({"mailId": format!("m_{i}"), "title": "通知", "sender": "系统"}),
+                1000 + i,
+            );
+            world.observe_packet(&pkt);
+        }
+        assert_eq!(world.snapshot().mails.len(), MAX_WORLD_MAILS);
+        assert_eq!(world.snapshot().mails.last().unwrap().mail_id, "m_899");
+
+        // Feed 1,200 distinct material keys -> must stay capped at MAX_WORLD_MATERIALS (512).
+        for i in 0..1_200u64 {
+            let mut map = serde_json::Map::new();
+            map.insert(format!("mat_{i:04}"), json!(i));
+            let pkt = make_xt(
+                "MaterialExtension",
+                "3_4_1",
+                json!({"materials": map}),
+                2000 + i,
+            );
+            world.observe_packet(&pkt);
+        }
+        assert_eq!(world.snapshot().materials.len(), MAX_WORLD_MATERIALS);
+        assert_eq!(world.snapshot().materials.get("mat_1199"), Some(&1199));
+        assert!(!world.snapshot().materials.contains_key("mat_0000"));
+    }
+
+    #[test]
+    fn queue_directive_resolve_xt_command_handles_explicit_slash_and_all_grind_actions() {
+        let make_dir = |action: GrindAction, target: &str| QueueDirective {
+            stage_index: 0,
+            stage_id: "s1".to_owned(),
+            stage_name: "测试阶段".to_owned(),
+            action,
+            target_code: target.to_owned(),
+            repeat_index: 2,
+            target_repeat: 5,
+            formation_name: Some("破阵一队".to_owned()),
+            cooldown_ms: 800,
+            request_headless: true,
+            recorded_ext: None,
+            recorded_cmd: None,
+            recorded_params: None,
+        };
+
+        // 1. Explicit "Ext/Cmd" splitting
+        let (ext, cmd, params) =
+            make_dir(GrindAction::Run, "ChallengeExtensionV2/1024_1").resolve_xt_command();
+        assert_eq!(ext, "ChallengeExtensionV2");
+        assert_eq!(cmd, "1024_1");
+        assert_eq!(params["formation"], "破阵一队");
+        assert_eq!(params["repeat"], 2);
+        assert_eq!(params["headless"], true);
+
+        let (ext2, cmd2, _) =
+            make_dir(GrindAction::Run, "ArenaExtension/16_24_V").resolve_xt_command();
+        assert_eq!(ext2, "ArenaExtension");
+        assert_eq!(cmd2, "16_24_V");
+
+        // 2. Fallback mapping for every GrindAction
+        let (e_prep, c_prep, p_prep) =
+            make_dir(GrindAction::Prepare, "boss_stage").resolve_xt_command();
+        assert_eq!((e_prep.as_str(), c_prep.as_str()), ("ChallengeExtensionV2", "1024_0"));
+        assert_eq!(p_prep["op"], "prepare");
+
+        let (e_run, c_run, p_run) = make_dir(GrindAction::Run, "boss_stage").resolve_xt_command();
+        assert_eq!((e_run.as_str(), c_run.as_str()), ("ChallengeExtensionV2", "1024_1"));
+        assert_eq!(p_run["op"], "challenge");
+
+        let (e_pre, c_pre, p_pre) =
+            make_dir(GrindAction::Preset, "daily_preset").resolve_xt_command();
+        assert_eq!((e_pre.as_str(), c_pre.as_str()), ("ChallengeExtensionV2", "1024_1"));
+        assert_eq!(p_pre["preset"], true);
+
+        let (e_sui, c_sui, p_sui) =
+            make_dir(GrindAction::Suicide, "fast_lose").resolve_xt_command();
+        assert_eq!((e_sui.as_str(), c_sui.as_str()), ("ChallengeExtensionV2", "1024_1"));
+        assert_eq!(p_sui["fast_retreat"], true);
+
+        let (e_rst, c_rst, p_rst) = make_dir(GrindAction::Reset, "stage_x").resolve_xt_command();
+        assert_eq!((e_rst.as_str(), c_rst.as_str()), ("ChallengeExtensionV2", "1024_0"));
+        assert_eq!(p_rst["op"], "reset");
+
+        let (e_ret, c_ret, p_ret) = make_dir(GrindAction::Return, "lobby").resolve_xt_command();
+        assert_eq!((e_ret.as_str(), c_ret.as_str()), ("PJXExtension", "2_0_1"));
+        assert_eq!(p_ret["op"], "return_lobby");
+
+        // Malformed slash target safely falls back to GrindAction mapping.
+        let (e_bad, c_bad, _) = make_dir(GrindAction::Prepare, "BadOnly/").resolve_xt_command();
+        assert_eq!((e_bad.as_str(), c_bad.as_str()), ("ChallengeExtensionV2", "1024_0"));
+    }
+
+    #[test]
+    fn recovery_restore_and_formation_apply_xt_builders_produce_structured_payloads() {
+        let (rec_ext, rec_cmd, rec_params) = build_auto_recovery_xt();
+        assert_eq!(rec_ext, "UserExtension");
+        assert_eq!(rec_cmd, "autoRecover");
+        assert_eq!(rec_params["recover_hp"], true);
+        assert_eq!(rec_params["recover_pp"], true);
+        assert_eq!(AutomationHub::build_auto_recovery_xt(), (rec_ext, rec_cmd, rec_params));
+
+        let (res_ext, res_cmd, res_params) = build_restore_xt();
+        assert_eq!(res_ext, "UserExtension");
+        assert_eq!(res_cmd, "restoreStatus");
+        assert_eq!(res_params["sync_user"], true);
+        assert_eq!(AutomationHub::build_restore_xt(), (res_ext, res_cmd, res_params));
+
+        let spec = FormationSpec {
+            name: "速刷boss阵".to_owned(),
+            tag: "boss".to_owned(),
+            slots: vec![
+                FormationSlot {
+                    slot_index: 3,
+                    pet_id: 2582,
+                    pet_name: "女帝".to_owned(),
+                    power: 45_000,
+                },
+                FormationSlot {
+                    slot_index: 0,
+                    pet_id: 2523,
+                    pet_name: "希望".to_owned(),
+                    power: 42_000,
+                },
+            ],
+            notes: "自动切阵".to_owned(),
+        };
+
+        let (f_ext, f_cmd, f_params) = build_formation_apply_xt(&spec);
+        assert_eq!(f_ext, "PJXExtension");
+        assert_eq!(f_cmd, "2_2_11");
+        assert_eq!(f_params["name"], "速刷boss阵");
+        assert_eq!(f_params["slot_count"], 2);
+        assert_eq!(f_params["total_power"], 87_000);
+        // Slots sorted by slot_index (0 then 3)
+        assert_eq!(f_params["pet_ids"], json!([2523, 2582]));
+        assert_eq!(f_params["slots"][0]["slot_index"], 0);
+        assert_eq!(f_params["slots"][1]["slot_index"], 3);
+        assert_eq!(AutomationHub::build_formation_apply_xt(&spec), (f_ext, f_cmd, f_params));
+
+        // Verify hub.resolve_formation_apply_xt looks up saved formation cleanly.
+        let dir = temp_test_dir("hub_formation_xt");
+        let paths = RuntimePaths::from_root(&dir);
+        let hub = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+        assert!(hub.resolve_formation_apply_xt("速刷boss阵").is_none());
+        hub.add_formation(spec.clone()).expect("add formation");
+        let resolved = hub
+            .resolve_formation_apply_xt("速刷boss阵")
+            .expect("resolve saved formation");
+        assert_eq!(resolved.0, "PJXExtension");
+        assert_eq!(resolved.1, "2_2_11");
+        assert_eq!(resolved.2["pet_ids"], json!([2523, 2582]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave13_smart_stop_conditions_recorded_xt_live_formation_and_model_code_work_end_to_end() {
+        use aoqi_protocol::{
+            decode_model_rules_code, encode_model_rules_code, BattleSummary, ModelTransmogRule,
+            QueueStopCondition,
+        };
+
+        // 1. All 6 QueueStopCondition modes
+        let mut st = QueueStage::new("智能刷关", GrindAction::Run, "ChallengeExtensionV2/1024_1");
+        st.repeat = 3;
+        st.stop_condition = QueueStopCondition::RepeatCount;
+        assert!(!evaluate_stage_stop_condition(&st, None, true, &[], 2).0);
+        assert!(evaluate_stage_stop_condition(&st, None, true, &[], 3).0);
+
+        st.stop_condition = QueueStopCondition::Unlimited;
+        assert!(!evaluate_stage_stop_condition(&st, None, true, &[], 999).0);
+
+        st.stop_condition = QueueStopCondition::OnWin;
+        assert!(!evaluate_stage_stop_condition(&st, None, false, &[], 1).0);
+        assert!(evaluate_stage_stop_condition(&st, None, true, &[], 1).0);
+
+        let win_summary = BattleSummary {
+            battle_id: 999,
+            cmd: "1019_1_0".to_owned(),
+            activity_id: Some(100),
+            player_a: "我方".to_owned(),
+            player_b: "Boss".to_owned(),
+            rounds: 2,
+            total_actions: 8,
+            total_damage_dealt_a: 1_850_000,
+            total_damage_dealt_b: 0,
+            crit_hits: 4,
+            block_hits: 1,
+            win_flag: Some(1),
+            buff_pool_count: 12,
+            turn_log: Vec::new(),
+        };
+        st.stop_condition = QueueStopCondition::AliveExpr;
+        st.condition_expr = "all_alive".to_owned();
+        assert!(evaluate_stage_stop_condition(&st, Some(&win_summary), true, &[], 1).0);
+
+        st.stop_condition = QueueStopCondition::TraitExpr;
+        st.condition_expr = "damage>=1000000 && crit>=3 && rounds<=3 && win==1".to_owned();
+        assert!(evaluate_stage_stop_condition(&st, Some(&win_summary), true, &[], 1).0);
+        st.condition_expr = "damage>=5000000 && win==1".to_owned();
+        assert!(!evaluate_stage_stop_condition(&st, Some(&win_summary), true, &[], 1).0);
+
+        st.stop_condition = QueueStopCondition::OnDropItem;
+        st.condition_expr = "无敌星元".to_owned();
+        let drops = vec!["金币x5000".to_owned(), "无敌星元x1".to_owned()];
+        assert!(evaluate_stage_stop_condition(&st, Some(&win_summary), true, &drops, 1).0);
+
+        // 2. Recorded Xt overrides fallback target_code
+        let dir = QueueDirective {
+            stage_index: 0,
+            stage_id: "rec-1".to_owned(),
+            stage_name: "录制测试".to_owned(),
+            action: GrindAction::Run,
+            target_code: "fallback".to_owned(),
+            repeat_index: 0,
+            target_repeat: 1,
+            formation_name: None,
+            cooldown_ms: 500,
+            request_headless: false,
+            recorded_ext: Some("BossExtension".to_owned()),
+            recorded_cmd: Some("88_1".to_owned()),
+            recorded_params: Some(json!({"stageId": 42})),
+        };
+        let (re, rc, rp) = dir.resolve_xt_command();
+        assert_eq!((re.as_str(), rc.as_str()), ("BossExtension", "88_1"));
+        assert_eq!(rp["stageId"], 42);
+
+        // 3. Live PJXExtension/2_2_10 formation parser (both official fis.fl wire format & fallback)
+        let mut world = WorldStateStore::new();
+        let official_pkt = make_xt(
+            "PJXExtension",
+            "2_2_10",
+            json!({
+                "fis": {
+                    "cfid": 1,
+                    "fl": [
+                        {"id": 1, "lv": 10, "ps": "-1#4521#-1#-1#4890#-1#-1#-1#-1", "p": 400025}
+                    ]
+                }
+            }),
+            8900,
+        );
+        let _ = world.observe_packet(&official_pkt);
+        let live_official = world.live_formation().expect("official fis.fl 2_2_10 parsed");
+        assert_eq!(live_official.slots.len(), 2);
+        assert_eq!(live_official.slots[0].pet_id, 4521);
+        assert_eq!(live_official.slots[1].pet_id, 4890);
+
+        let form_pkt = make_xt(
+            "PJXExtension",
+            "2_2_10",
+            json!({
+                "formId": 1,
+                "pets": [
+                    {"pos": 1, "petId": 4521, "name": "秩序圣龙", "power": 52000},
+                    {"pos": 5, "petId": 4890, "name": "希望神女", "power": 49500}
+                ]
+            }),
+            9000,
+        );
+        let _ = world.observe_packet(&form_pkt);
+        let live_form = world.live_formation().expect("live 2_2_10 formation parsed");
+        assert_eq!(live_form.slots.len(), 2);
+        assert_eq!(live_form.slots[0].pet_id, 4521);
+
+        // 4. ModelTransmogRule code encode/decode round-trip
+        let rules = vec![
+            ModelTransmogRule { source_id: 2582, target_id: 4999 },
+            ModelTransmogRule { source_id: 3001, target_id: 5012 },
+        ];
+        let encoded = encode_model_rules_code(&rules);
+        let decoded = decode_model_rules_code(&encoded).expect("decode rules");
+        assert_eq!(decoded, rules);
+    }
+
+    #[test]
+    fn automation_hub_heartbeat_monitor_and_bounded_command_log_ring_buffer() {
+        let dir = temp_test_dir("hub_heartbeat_soak");
+        let paths = RuntimePaths::from_root(&dir);
+        let hub = AutomationHub::from_runtime_paths(&paths, Logger::in_memory());
+
+        // Before any heartbeat, not stale.
+        assert_eq!(hub.last_packet_heartbeat_ms(), None);
+        assert!(!hub.is_connection_stale(100_000, 30_000));
+
+        // Explicit heartbeat recording & staleness threshold checks.
+        hub.record_packet_heartbeat(10_000);
+        assert_eq!(hub.last_packet_heartbeat_ms(), Some(10_000));
+        assert!(!hub.is_connection_stale(10_000, 30_000));
+        assert!(!hub.is_connection_stale(39_999, 30_000));
+        assert!(hub.is_connection_stale(40_000, 30_000));
+        assert!(hub.is_connection_stale(90_000, 30_000));
+        // Zero timeout disables stale detection; backwards clock skew is non-stale.
+        assert!(!hub.is_connection_stale(90_000, 0));
+        assert!(!hub.is_connection_stale(5_000, 30_000));
+
+        // Observing a live packet refreshes the heartbeat automatically.
+        let pkt = make_xt("UserExtension", "heartbeat", json!({"coins": 100}), 85_000);
+        hub.observe_packet(&pkt);
+        assert_eq!(hub.last_packet_heartbeat_ms(), Some(85_000));
+        assert!(!hub.is_connection_stale(95_000, 30_000));
+        assert!(hub.is_connection_stale(120_000, 30_000));
+
+        // Bounded command log ring buffer under heavy soak (10,000 results -> strictly capped at 50).
+        for i in 0..10_000u32 {
+            hub.record_result(format!("cmd-{i}"), true, "ok");
+        }
+        let st = hub.status_snapshot();
+        assert_eq!(st.completed, 10_000);
+        assert_eq!(st.recent.len(), RECENT_COMMAND_CAP);
+        assert_eq!(st.recent.first().unwrap().label, "cmd-9950");
+        assert_eq!(st.recent.last().unwrap().label, "cmd-9999");
+
+        // Bounded pending command queue per tier under runaway submissions.
+        for i in 0..(MAX_PENDING_COMMANDS_PER_TIER + 50) {
+            hub.submit(AutomationCommand {
+                id: format!("q-{i}"),
+                kind: "test".to_owned(),
+                label: format!("q-{i}"),
+                args: json!({}),
+                priority: CommandPriority::Normal,
+            });
+        }
+        assert_eq!(hub.status_snapshot().queued, MAX_PENDING_COMMANDS_PER_TIER);
+        assert_eq!(hub.pop_next().unwrap().id, "q-50");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

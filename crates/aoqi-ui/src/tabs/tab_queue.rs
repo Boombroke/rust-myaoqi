@@ -1,0 +1,615 @@
+//! Tab 3 — 刷关队列 (100% aligned with MyPura 2.0.1 smart grind & queue:
+//! 录制常规 / 录制重置 / 一键送死, 挂机（无窗口） / 系统提示 / 语音提示 / 自动补充灵骑 / 医院回血,
+//! smart stop conditions 刷满次数 / 不限次数 / 胜利即停 / 存活条件 / 特征条件 / 获得物品,
+//! in the approved Aoqi blue-gold compact layout).
+
+use aoqi_protocol::{
+    GrindAction, PacketRecordMode, QueueRunState, QueueStage, QueueStopCondition,
+};
+use egui::{ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
+
+use crate::state::{UiAction, UiState, UiViewData};
+use crate::theme::ThemePalette;
+use crate::widgets::{
+    card_with_header_actions, danger_button, mini_action_button, primary_button,
+    progress_bar_rounded, secondary_button, status_pill, tag_badge,
+};
+
+pub fn draw(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let q_snap = &view.automation.queue;
+    let state_color = match q_snap.state {
+        QueueRunState::Running => palette.success,
+        QueueRunState::Paused => palette.warning,
+        QueueRunState::Completed => palette.accent,
+        QueueRunState::Failed => palette.danger,
+        QueueRunState::Cancelled => palette.warning,
+        QueueRunState::Idle => palette.text_muted,
+    };
+
+    // 1. Compact Queue Control + Live Recording & MyPura Smart Options Card
+    card_with_header_actions(
+        ui,
+        palette,
+        Some("全自动刷关队列"),
+        None,
+        |ui| {
+            status_pill(ui, state_color, q_snap.state.label_zh());
+            if q_snap.headless_active {
+                tag_badge(ui, palette.warning, "无窗口挂机");
+            }
+            if q_snap.recovered_from_checkpoint {
+                tag_badge(ui, palette.secondary_accent, "已续传");
+            }
+        },
+        |ui, ()| {
+            // Primary execution controls
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                match q_snap.state {
+                    QueueRunState::Running => {
+                        if secondary_button(ui, palette, "暂停").clicked() {
+                            actions.push(UiAction::PauseQueue);
+                        }
+                        if danger_button(ui, palette, "停止").clicked() {
+                            actions.push(UiAction::CancelQueue);
+                        }
+                    }
+                    QueueRunState::Paused | QueueRunState::Failed => {
+                        if primary_button(ui, palette, "继续运行").clicked() {
+                            actions.push(UiAction::ResumeQueue);
+                        }
+                        if danger_button(ui, palette, "停止").clicked() {
+                            actions.push(UiAction::CancelQueue);
+                        }
+                    }
+                    _ => {
+                        if primary_button(ui, palette, "全自动开始").clicked() {
+                            actions.push(UiAction::StartQueue);
+                        }
+                    }
+                }
+
+                if secondary_button(ui, palette, "重置进度")
+                    .on_hover_text("将所有阶段计数重置回第 1 阶段")
+                    .clicked()
+                {
+                    actions.push(UiAction::ResetQueueProgress);
+                }
+
+                if secondary_button(ui, palette, "恢复断点")
+                    .on_hover_text("从上次自动保存的断点继续刷关")
+                    .clicked()
+                {
+                    actions.push(UiAction::RecoverQueueCheckpoint);
+                }
+            });
+
+            // Live status & progress
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                if let Some(name) = q_snap.current_stage_name.as_deref() {
+                    ui.label(
+                        RichText::new(format!("当前 #{}：{}", q_snap.current_stage_index + 1, name))
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("可录制游戏关卡指令或编辑下方阶段")
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "胜 {} · 错 {} · 共 {}",
+                            q_snap.total_wins, q_snap.consecutive_failures, q_snap.total_runs
+                        ))
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                    );
+                });
+            });
+            if !q_snap.last_message.is_empty() {
+                ui.label(
+                    RichText::new(&q_snap.last_message)
+                        .size(10.5)
+                        .color(palette.text_secondary),
+                );
+            }
+
+            ui.add_space(3.0);
+            let frac = if q_snap.target_repeat > 0 {
+                q_snap.current_repeat as f32 / q_snap.target_repeat as f32
+            } else {
+                0.0
+            };
+            progress_bar_rounded(
+                ui,
+                palette,
+                frac,
+                &format!("当前阶段 {}/{}", q_snap.current_repeat, q_snap.target_repeat),
+                if q_snap.state == QueueRunState::Running {
+                    palette.accent
+                } else {
+                    state_color
+                },
+            );
+
+            // MyPura Smart Recording & Suicide Bar
+            ui.add_space(4.0);
+            let target_idx = q_snap
+                .current_stage_index
+                .min(view.settings.queue.stages.len().saturating_sub(1));
+            let rec_normal = matches!(state.record_mode, PacketRecordMode::NormalChallenge(_));
+            let rec_reset = matches!(state.record_mode, PacketRecordMode::ResetAction(_));
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if (if rec_normal {
+                    danger_button(ui, palette, "停止录制")
+                } else {
+                    secondary_button(ui, palette, "录制常规")
+                })
+                .on_hover_text("开启后在游戏内点击任意挑战按钮，自动捕获真实关卡协议写入阶段")
+                .clicked()
+                {
+                    let next = if rec_normal {
+                        PacketRecordMode::Idle
+                    } else {
+                        PacketRecordMode::NormalChallenge(target_idx)
+                    };
+                    state.record_mode = next;
+                    actions.push(UiAction::ToggleRecordPacket(next));
+                }
+
+                if (if rec_reset {
+                    danger_button(ui, palette, "停录重置")
+                } else {
+                    secondary_button(ui, palette, "录制重置")
+                })
+                .on_hover_text("开启后在游戏内点击重置按钮，自动捕获真实重置协议")
+                .clicked()
+                {
+                    let next = if rec_reset {
+                        PacketRecordMode::Idle
+                    } else {
+                        PacketRecordMode::ResetAction(target_idx)
+                    };
+                    state.record_mode = next;
+                    actions.push(UiAction::ToggleRecordPacket(next));
+                }
+
+                if secondary_button(ui, palette, "一键送死")
+                    .on_hover_text("执行一键送死（请先在战斗设置中关闭自动回血）")
+                    .clicked()
+                {
+                    actions.push(UiAction::TriggerSuicideGrind);
+                }
+            });
+
+            if state.record_mode != PacketRecordMode::Idle {
+                ui.add_space(2.0);
+                status_pill(
+                    ui,
+                    palette.warning,
+                    match state.record_mode {
+                        PacketRecordMode::NormalChallenge(i) => {
+                            format!("正在监听：请在游戏内点击挑战（写入 #{}）", i + 1)
+                        }
+                        PacketRecordMode::ResetAction(i) => {
+                            format!("正在监听：请在游戏内点击重置（写入 #{}）", i + 1)
+                        }
+                        PacketRecordMode::Idle => String::new(),
+                    }
+                    .as_str(),
+                );
+            }
+
+            // MyPura Exact 2-Row Smart Grind Checkboxes
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.checkbox(
+                    &mut view.settings.queue.headless,
+                    RichText::new("挂机（无窗口）").size(11.5).color(palette.text_primary),
+                )
+                .on_hover_text("运行时暂停画面渲染降低占用，队列结束自动恢复画面");
+                ui.checkbox(
+                    &mut view.settings.queue.notify,
+                    RichText::new("系统提示").size(11.5).color(palette.text_primary),
+                );
+                ui.checkbox(
+                    &mut view.settings.queue.speak,
+                    RichText::new("语音提示").size(11.5).color(palette.text_primary),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.checkbox(
+                    &mut view.settings.queue.auto_ride_charge,
+                    RichText::new("自动补充灵骑").size(11.5).color(palette.text_primary),
+                )
+                .on_hover_text("刷关期间自动检查并补充灵骑充能");
+                ui.checkbox(
+                    &mut view.settings.queue.hospital_heal,
+                    RichText::new("医院回血").size(11.5).color(palette.text_primary),
+                )
+                .on_hover_text("战后前往精灵医院自动恢复血量");
+            });
+        },
+    );
+
+    ui.add_space(6.0);
+
+    // 2. Editable Multi-Stage Queue List (Immediately Visible Above the Fold!)
+    let stage_count = view.settings.queue.stages.len();
+    let show_add_now = state.show_add_stage_form;
+    card_with_header_actions(
+        ui,
+        palette,
+        Some(&format!("阶段队列 ({stage_count})")),
+        None,
+        |ui| {
+            let toggle_text = if show_add_now { "收起" } else { "+ 加入队尾" };
+            mini_action_button(ui, palette, toggle_text).clicked()
+        },
+        |ui, toggle_add_form| {
+            if toggle_add_form {
+                state.show_add_stage_form = !state.show_add_stage_form;
+            }
+
+            if state.show_add_stage_form {
+                Frame::new()
+                    .fill(palette.canvas_bg)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let input_w = (ui.available_width() - 60.0).clamp(110.0, 220.0);
+                        Grid::new("aoqi_add_stage_grid")
+                            .num_columns(2)
+                            .spacing(Vec2::new(6.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("名称").size(11.5).color(palette.text_secondary));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.new_stage_name)
+                                        .desired_width(input_w),
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("动作").size(11.5).color(palette.text_secondary));
+                                ComboBox::from_id_salt("new_stage_action_combo")
+                                    .width(input_w)
+                                    .selected_text(state.new_stage_action.label_zh())
+                                    .show_ui(ui, |ui| {
+                                        for act in GrindAction::ALL {
+                                            ui.selectable_value(
+                                                &mut state.new_stage_action,
+                                                act,
+                                                act.label_zh(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new("目标").size(11.5).color(palette.text_secondary));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.new_stage_target)
+                                        .desired_width(input_w)
+                                        .hint_text("Ext/Cmd 或关卡代号"),
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("参数").size(11.5).color(palette.text_secondary));
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        DragValue::new(&mut state.new_stage_repeat)
+                                            .range(1..=999)
+                                            .prefix("次:"),
+                                    );
+                                    ui.add(
+                                        DragValue::new(&mut state.new_stage_max_failures)
+                                            .range(1..=20)
+                                            .prefix("错:"),
+                                    );
+                                    ui.add(
+                                        DragValue::new(&mut state.new_stage_cooldown_ms)
+                                            .range(100..=30_000)
+                                            .suffix("ms"),
+                                    );
+                                });
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut state.new_stage_stop_on_win, "胜利即停");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if primary_button(ui, palette, "加入队尾").clicked() {
+                                    let name = if state.new_stage_name.trim().is_empty() {
+                                        "自定义阶段".to_owned()
+                                    } else {
+                                        state.new_stage_name.trim().to_owned()
+                                    };
+                                    let target = if state.new_stage_target.trim().is_empty() {
+                                        "ChallengeExtensionV2/1024_1".to_owned()
+                                    } else {
+                                        state.new_stage_target.trim().to_owned()
+                                    };
+                                    let mut stage =
+                                        QueueStage::new(name, state.new_stage_action, target);
+                                    stage.id = format!(
+                                        "stage-{}-{}",
+                                        view.settings.queue.stages.len() + 1,
+                                        stage.target_code.replace('/', "_")
+                                    );
+                                    stage.repeat = state.new_stage_repeat.max(1);
+                                    stage.max_failures = state.new_stage_max_failures.max(1);
+                                    stage.cooldown_ms = state.new_stage_cooldown_ms;
+                                    stage.stop_on_win = state.new_stage_stop_on_win;
+                                    if state.new_stage_stop_on_win {
+                                        stage.stop_condition = QueueStopCondition::OnWin;
+                                    }
+                                    if !state.new_stage_formation.trim().is_empty() {
+                                        stage.formation_name =
+                                            Some(state.new_stage_formation.trim().to_owned());
+                                    }
+                                    view.settings.queue.stages.push(stage);
+                                    state.show_add_stage_form = false;
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            let mut move_up: Option<usize> = None;
+            let mut move_down: Option<usize> = None;
+            let mut remove_idx: Option<usize> = None;
+            let cur_count = view.settings.queue.stages.len();
+
+            if cur_count == 0 {
+                ui.label(
+                    RichText::new("队列为空，可点击「+ 加入队尾」或使用上方「录制常规」。")
+                        .size(11.5)
+                        .color(palette.text_muted),
+                );
+            }
+
+            let formation_names: Vec<String> =
+                view.formations.iter().map(|f| f.name.clone()).collect();
+
+            for idx in 0..cur_count {
+                let stage = &mut view.settings.queue.stages[idx];
+                let is_active = q_snap.state == QueueRunState::Running
+                    && q_snap.current_stage_index == idx;
+
+                Frame::new()
+                    .fill(palette.card_elevated_bg)
+                    .stroke(Stroke::new(
+                        if is_active { 1.3 } else { 1.0 },
+                        if is_active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Header row: enable checkbox, index, name edit, reorder & delete buttons
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.checkbox(&mut stage.enabled, "");
+                            ui.label(
+                                RichText::new(format!("#{}", idx + 1))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if is_active {
+                                        palette.accent
+                                    } else {
+                                        palette.secondary_accent
+                                    }),
+                            );
+                            let name_w = (ui.available_width() - 80.0).clamp(58.0, 152.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut stage.name)
+                                    .desired_width(name_w)
+                                    .hint_text("阶段名称"),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if ui
+                                    .small_button(RichText::new("×").color(palette.danger))
+                                    .on_hover_text("移除")
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                                if ui
+                                    .add_enabled(idx + 1 < cur_count, egui::Button::new("▼").small())
+                                    .on_hover_text("下移")
+                                    .clicked()
+                                {
+                                    move_down = Some(idx);
+                                }
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("▲").small())
+                                    .on_hover_text("上移")
+                                    .clicked()
+                                {
+                                    move_up = Some(idx);
+                                }
+                            });
+                        });
+
+                        if let Some(rec) = stage.recorded_summary() {
+                            ui.add_space(2.0);
+                            tag_badge(ui, palette.success, &format!("已录协议: {rec}"));
+                        }
+
+                        ui.add_space(3.0);
+                        let field_w = (ui.available_width() - 50.0).clamp(110.0, 220.0);
+                        Grid::new(("aoqi_queue_stage_grid", idx))
+                            .num_columns(2)
+                            .spacing(Vec2::new(6.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("动作").size(11.0).color(palette.text_secondary));
+                                ComboBox::from_id_salt(("stage_action", idx))
+                                    .width(field_w)
+                                    .selected_text(stage.action.label_zh())
+                                    .show_ui(ui, |ui| {
+                                        for act in GrindAction::ALL {
+                                            ui.selectable_value(
+                                                &mut stage.action,
+                                                act,
+                                                act.label_zh(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new("条件").size(11.0).color(palette.text_secondary));
+                                ComboBox::from_id_salt(("stage_stop_cond", idx))
+                                    .width(field_w)
+                                    .selected_text(stage.stop_condition.label_zh())
+                                    .show_ui(ui, |ui| {
+                                        for cond in QueueStopCondition::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut stage.stop_condition,
+                                                    cond,
+                                                    cond.label_zh(),
+                                                )
+                                                .changed()
+                                            {
+                                                stage.stop_on_win =
+                                                    stage.stop_condition == QueueStopCondition::OnWin;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new("目标").size(11.0).color(palette.text_secondary));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut stage.target_code)
+                                        .desired_width(field_w)
+                                        .hint_text("Ext/Cmd 或关卡代号"),
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("间隔").size(11.0).color(palette.text_secondary));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.add(
+                                        DragValue::new(&mut stage.repeat)
+                                            .range(1..=999)
+                                            .prefix("次:"),
+                                    );
+                                    ui.add(
+                                        DragValue::new(&mut stage.max_failures)
+                                            .range(1..=20)
+                                            .prefix("错:"),
+                                    );
+                                    ui.add(
+                                        DragValue::new(&mut stage.cooldown_ms)
+                                            .range(100..=30_000)
+                                            .suffix("ms"),
+                                    );
+                                });
+                                ui.end_row();
+                            });
+
+                        // Smart condition expression editor (AliveExpr / TraitExpr / OnDropItem)
+                        if matches!(
+                            stage.stop_condition,
+                            QueueStopCondition::AliveExpr
+                                | QueueStopCondition::TraitExpr
+                                | QueueStopCondition::OnDropItem
+                        ) {
+                            ui.add_space(3.0);
+                            let hint = match stage.stop_condition {
+                                QueueStopCondition::AliveExpr => "全活 / 全死 / rounds<=2",
+                                QueueStopCondition::TraitExpr => "如 damage>=5000000 && crit>=3",
+                                QueueStopCondition::OnDropItem => "输入目标掉落物品名称或ID",
+                                _ => "",
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("表达式").size(11.0).color(palette.text_secondary));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut stage.condition_expr)
+                                        .desired_width((field_w - 8.0).max(90.0))
+                                        .hint_text(hint),
+                                );
+                            });
+                            if stage.stop_condition == QueueStopCondition::AliveExpr {
+                                ui.horizontal(|ui| {
+                                    if mini_action_button(ui, palette, "设为当前全活").clicked() {
+                                        stage.condition_expr = "全活".to_owned();
+                                    }
+                                    if mini_action_button(ui, palette, "设为当前全死").clicked() {
+                                        stage.condition_expr = "全死".to_owned();
+                                    }
+                                });
+                            }
+                        }
+
+                        if !formation_names.is_empty() || stage.formation_name.is_some() {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("阵型")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                let cur_f = stage.formation_name.as_deref().unwrap_or("默认当前阵型");
+                                ComboBox::from_id_salt(("stage_formation", idx))
+                                    .width(field_w)
+                                    .selected_text(cur_f)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                stage.formation_name.is_none(),
+                                                "默认当前阵型",
+                                            )
+                                            .clicked()
+                                        {
+                                            stage.formation_name = None;
+                                        }
+                                        for fname in &formation_names {
+                                            let sel = stage.formation_name.as_deref()
+                                                == Some(fname.as_str());
+                                            if ui.selectable_label(sel, fname).clicked() {
+                                                stage.formation_name = Some(fname.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            if let Some(i) = move_up {
+                view.settings.queue.stages.swap(i - 1, i);
+            } else if let Some(i) = move_down {
+                view.settings.queue.stages.swap(i, i + 1);
+            } else if let Some(i) = remove_idx {
+                view.settings.queue.stages.remove(i);
+            }
+        },
+    );
+}

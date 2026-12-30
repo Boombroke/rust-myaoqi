@@ -1,0 +1,33 @@
+[package]
+name = "aoqi-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+aoqi-cache = { workspace = true }
+aoqi-compat = { workspace = true }
+aoqi-config = { workspace = true }
+aoqi-protocol = { workspace = true }
+aoqi-telemetry = { workspace = true }
+async-channel = { workspace = true }
+bytemuck = { workspace = true }
+cpal = { workspace = true }
+fontdb = { workspace = true }
+futures = { workspace = true }
+image = { workspace = true }
+reqwest = { workspace = true }
+ruffle_common = { workspace = true }
+ruffle_core = { workspace = true }
+ruffle_frontend_utils = { workspace = true }
+ruffle_render = { workspace = true }
+ruffle_render_wgpu = { workspace = true }
+ruffle_video_software = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }

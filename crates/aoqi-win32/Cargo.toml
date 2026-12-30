@@ -1,0 +1,8 @@
+[package]
+name = "aoqi-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aoqi-protocol = { workspace = true }

@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aoqi-protocol",
+    "crates/aoqi-config",
+    "crates/aoqi-telemetry",
+    "crates/aoqi-win32",
+    "crates/aoqi-ipc",
+    "crates/aoqi-cache",
+    "crates/aoqi-auth",
+    "crates/aoqi-compat",
+    "crates/aoqi-automation",
+    "crates/aoqi-supervisor",
+    "crates/aoqi-ui",
+    "crates/aoqi-engine",
+    "crates/aoqi-app",
+]
+exclude = ["vendor/ruffle"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+aoqi-protocol = { path = "crates/aoqi-protocol" }
+aoqi-config = { path = "crates/aoqi-config" }
+aoqi-telemetry = { path = "crates/aoqi-telemetry" }
+aoqi-win32 = { path = "crates/aoqi-win32" }
+aoqi-ipc = { path = "crates/aoqi-ipc" }
+aoqi-cache = { path = "crates/aoqi-cache" }
+aoqi-auth = { path = "crates/aoqi-auth" }
+aoqi-compat = { path = "crates/aoqi-compat" }
+aoqi-automation = { path = "crates/aoqi-automation" }
+aoqi-supervisor = { path = "crates/aoqi-supervisor" }
+aoqi-ui = { path = "crates/aoqi-ui" }
+aoqi-engine = { path = "crates/aoqi-engine" }
+
+# Vendor Ruffle crates (aligned versions, clean minimal-diff fork boundary)
+ruffle_common = { path = "vendor/ruffle/core/common" }
+ruffle_core = { path = "vendor/ruffle/core", features = ["audio", "mp3", "aac", "nellymoser", "lzma", "default_compatibility_rules"] }
+ruffle_frontend_utils = { path = "vendor/ruffle/frontend-utils", features = ["cpal", "fs", "navigator"] }
+ruffle_render = { path = "vendor/ruffle/render" }
+ruffle_render_wgpu = { path = "vendor/ruffle/render/wgpu" }
+ruffle_video_software = { path = "vendor/ruffle/video/software" }
+
+# Shared ecosystem dependencies (pinned to match vendor/ruffle/Cargo.toml for single-compile speed)
+anyhow = "1.0"
+async-channel = "2.5.0"
+base64 = "0.23"
+bytemuck = "1.25.0"
+clap = { version = "4.6.1", features = ["derive"] }
+cpal = "0.16.0"
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.1", features = ["winit"] }
+egui-winit = "0.38.1"
+flate2 = "1.1.9"
+fontdb = "0.24"
+futures = "0.3.32"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+mimalloc = "3.7.3"
+rand = { version = "0.10.1", features = ["std", "sys_rng"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "charset", "http2", "native-tls"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.11.3"
+thiserror = "2.0.18"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync"] }
+toml = "1.0.6"
+tracing = "0.1.43"
+url = "2.5.9"
+urlencoding = "2.1.3"
+wgpu = "30.0.2"
+winit = "0.30.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

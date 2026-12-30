@@ -1,0 +1,40 @@
+# Rust & Cargo build artifacts / local toolchains
+/target/
+/.cargo/
+/.rustup/
+/tools/
+
+# Release binaries, shortcuts & legacy binaries
+/dist/
+/engine/
+*.exe
+*.dll
+*.pdb
+*.lnk
+
+# Runtime state, DPAPI encrypted sessions, caches & logs (NEVER commit!)
+/data/
+/logs/
+/tests/tmp-*/
+/config.ini
+settings.toml
+*.dpapi
+*.log
+*.csv
+*.swfd
+*.mshc
+*.txc
+*.tmp
+
+# Exclude unused upstream Ruffle test SWFs (~170 MB) & unrelated subprojects
+# while keeping all core/render/swf/flv/video/wstr/frontend-utils/tools/asc source
+# so `cargo build --release` works cleanly out of the box after `git clone`.
+/vendor/ruffle/tests/
+/vendor/ruffle/web/
+/vendor/ruffle/desktop/
+/vendor/ruffle/exporter/
+/vendor/ruffle/scanner/
+/vendor/ruffle/fuzz/
+/vendor/ruffle/docs/
+/vendor/ruffle/.github/
+/vendor/ruffle/target/

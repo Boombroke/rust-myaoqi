@@ -1,0 +1,32 @@
+#pragma code_page(65001)
+
+1 ICON "assets/aoqi_pura.ico"
+
+1 VERSIONINFO
+FILEVERSION     2,0,0,0
+PRODUCTVERSION  2,0,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "Aoqi Rust Pura"
+            VALUE "FileDescription",  "奥奇传说客户端"
+            VALUE "FileVersion",      "2.0.0.0"
+            VALUE "InternalName",     "aoqi-client"
+            VALUE "LegalCopyright",   "Aoqi Rust Pura"
+            VALUE "OriginalFilename", "aoqi-client.exe"
+            VALUE "ProductName",      "奥奇传说"
+            VALUE "ProductVersion",   "2.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

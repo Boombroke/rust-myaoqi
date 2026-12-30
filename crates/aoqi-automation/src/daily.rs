@@ -1,0 +1,904 @@
+//! Full 19-item MyPura 2.0.1 daily preset state machine (`DailyEngine`) emitting
+//! concrete official Aoqi SmartFox Xt / bridge actions with idempotency keys,
+//! bounded retries, pause/resume, and safe cancellation.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use aoqi_protocol::{
+    DailyItemId, DailyItemProgress, DailyPresetConfig, DailyRunSnapshot, TaskRunStatus, XtPacket,
+};
+use aoqi_telemetry::unix_millis;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Maximum number of retries per step before marking a daily item `Failed` and
+/// advancing safely to the next item.
+pub const MAX_DAILY_STEP_RETRIES: u32 = 2;
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Concrete protocol or bridge action emitted by [`DailyEngine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DailyStepAction {
+    SendXt {
+        ext: String,
+        cmd: String,
+        params: Value,
+    },
+    InvokeBridge {
+        command: String,
+        args: Value,
+    },
+    WaitEvent {
+        expected_cmd: String,
+        timeout_ms: u64,
+    },
+    DelayMs(u64),
+}
+
+#[derive(Debug, Clone)]
+struct PlannedStep {
+    idempotency_key: String,
+    action: DailyStepAction,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedItem {
+    item: DailyItemId,
+    item_key: String,
+    steps: Vec<PlannedStep>,
+    progress: DailyItemProgress,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightStep {
+    item_index: usize,
+    step_index: usize,
+    step_key: String,
+    action: DailyStepAction,
+}
+
+/// Deterministic, idempotent state machine executing the 19-item MyPura 2.0.1
+/// daily preset against official Aoqi extensions.
+#[derive(Debug, Default)]
+pub struct DailyEngine {
+    active: bool,
+    paused: bool,
+    run_id: Option<String>,
+    plan: Vec<PlannedItem>,
+    current_item_index: usize,
+    current_step_index: usize,
+    current_step_retries: u32,
+    in_flight: Option<InFlightStep>,
+    completed_item_keys: HashSet<String>,
+    completed_step_keys: HashSet<String>,
+}
+
+impl DailyEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build an ordered, deduplicated, idempotent execution plan for `preset` and
+    /// begin running it.
+    pub fn start(&mut self, preset: DailyPresetConfig) {
+        let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_id = format!("daily-{}-{seq}", unix_millis());
+
+        self.run_id = Some(run_id.clone());
+        self.paused = false;
+        self.current_item_index = 0;
+        self.current_step_index = 0;
+        self.current_step_retries = 0;
+        self.in_flight = None;
+        self.completed_item_keys.clear();
+        self.completed_step_keys.clear();
+
+        // Preserve user-configured order while deduplicating repeated items so
+        // no daily reward or task can ever be double-claimed in the same run.
+        let mut seen = HashSet::new();
+        let mut plan = Vec::new();
+        for item in &preset.items {
+            if !seen.insert(*item) {
+                continue;
+            }
+            let item_key = format!("{run_id}:{}", item.key());
+            let raw_actions = build_actions_for_item(*item, &preset);
+            let steps: Vec<PlannedStep> = raw_actions
+                .into_iter()
+                .enumerate()
+                .map(|(idx, action)| PlannedStep {
+                    idempotency_key: format!("{item_key}:step:{idx}"),
+                    action,
+                })
+                .collect();
+
+            let total_steps = steps.len() as u32;
+            let (status, message) = if total_steps == 0 {
+                (TaskRunStatus::Skipped, "无可执行步骤，已跳过".to_owned())
+            } else {
+                (TaskRunStatus::Pending, "等待执行".to_owned())
+            };
+
+            plan.push(PlannedItem {
+                item: *item,
+                item_key,
+                steps,
+                progress: DailyItemProgress {
+                    item: *item,
+                    status,
+                    done_steps: 0,
+                    total_steps,
+                    message,
+                    attempts: 0,
+                },
+            });
+        }
+
+        self.plan = plan;
+        self.active = true;
+        self.advance_to_next_runnable();
+    }
+
+    /// Pause execution without discarding progress or idempotency state.
+    pub fn pause(&mut self) {
+        if self.active {
+            self.paused = true;
+        }
+    }
+
+    /// Resume a paused daily run.
+    pub fn resume(&mut self) {
+        if self.active {
+            self.paused = false;
+        }
+    }
+
+    /// Immediately cancel the active run, marking pending/running items as
+    /// `Cancelled` while preserving already completed/failed/skipped items.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.paused = false;
+        self.in_flight = None;
+        self.current_step_retries = 0;
+
+        for planned in &mut self.plan {
+            if matches!(
+                planned.progress.status,
+                TaskRunStatus::Pending | TaskRunStatus::Running
+            ) {
+                planned.progress.status = TaskRunStatus::Cancelled;
+                planned.progress.message = "用户已取消".to_owned();
+            }
+        }
+    }
+
+    /// Emit the next concrete [`DailyStepAction`] if the engine is active, not
+    /// paused, and not waiting on an in-flight step.
+    pub fn next_action(&mut self) -> Option<(DailyItemId, DailyStepAction)> {
+        if !self.active || self.paused || self.in_flight.is_some() {
+            return None;
+        }
+
+        self.advance_to_next_runnable();
+        if !self.active {
+            return None;
+        }
+
+        let item_idx = self.current_item_index;
+        let step_idx = self.current_step_index;
+
+        let planned = self.plan.get_mut(item_idx)?;
+        let step = planned.steps.get(step_idx)?;
+
+        planned.progress.status = TaskRunStatus::Running;
+        let action_desc = describe_action_zh(&step.action);
+        if self.current_step_retries == 0 {
+            planned.progress.message = format!(
+                "{} ({}/{}): {}",
+                planned.item.label_zh(),
+                planned.progress.done_steps + 1,
+                planned.progress.total_steps,
+                action_desc
+            );
+        } else {
+            planned.progress.message = format!(
+                "{} 重试第 {}/{} 次 ({}/{}): {}",
+                planned.item.label_zh(),
+                self.current_step_retries,
+                MAX_DAILY_STEP_RETRIES,
+                planned.progress.done_steps + 1,
+                planned.progress.total_steps,
+                action_desc
+            );
+        }
+
+        let item_id = planned.item;
+        let action = step.action.clone();
+        self.in_flight = Some(InFlightStep {
+            item_index: item_idx,
+            step_index: step_idx,
+            step_key: step.idempotency_key.clone(),
+            action: action.clone(),
+        });
+
+        Some((item_id, action))
+    }
+
+    /// Feed an observed [`XtPacket`] into the state machine. If the current
+    /// in-flight step is a matching `WaitEvent { expected_cmd, .. }` (matching
+    /// either by exact command or prefix), it is automatically completed and
+    /// this returns `true`.
+    pub fn on_packet(&mut self, pkt: &XtPacket) -> bool {
+        let Some(ref flight) = self.in_flight else {
+            return false;
+        };
+        match &flight.action {
+            DailyStepAction::WaitEvent { expected_cmd, .. }
+                if !expected_cmd.is_empty()
+                    && (pkt.cmd == *expected_cmd || pkt.cmd.starts_with(expected_cmd.as_str())) =>
+            {
+                let match_kind = if pkt.cmd == *expected_cmd {
+                    "精确匹配"
+                } else {
+                    "前缀匹配"
+                };
+                let item_label = self
+                    .plan
+                    .get(flight.item_index)
+                    .map(|p| p.item.label_zh())
+                    .unwrap_or("日常任务");
+                let msg = format!(
+                    "{item_label} 收到协议响应 {}/{} ({match_kind} 预期 {})",
+                    pkt.ext, pkt.cmd, expected_cmd
+                );
+                self.on_action_result(true, msg);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record the outcome of the currently in-flight step.
+    ///
+    /// - On `ok == true`: records the step's idempotency key, advances to the
+    ///   next step (or marks the item `Succeeded` and records its item-level
+    ///   idempotency key).
+    /// - On `ok == false`: retries the failed step up to [`MAX_DAILY_STEP_RETRIES`]
+    ///   (2) times; once retries are exhausted, marks the item `Failed` and
+    ///   advances safely to the next pending item.
+    pub fn on_action_result(&mut self, ok: bool, msg: String) {
+        let Some(flight) = self.in_flight.take() else {
+            return;
+        };
+        if !self.active {
+            return;
+        }
+
+        let Some(planned) = self.plan.get_mut(flight.item_index) else {
+            self.active = false;
+            return;
+        };
+
+        planned.progress.attempts = planned.progress.attempts.saturating_add(1);
+
+        if ok {
+            self.completed_step_keys.insert(flight.step_key);
+            self.current_step_retries = 0;
+            planned.progress.done_steps = planned.progress.done_steps.saturating_add(1);
+            planned.progress.message = if msg.is_empty() {
+                "步骤完成".to_owned()
+            } else {
+                msg
+            };
+
+            if flight.step_index + 1 >= planned.steps.len() {
+                planned.progress.status = TaskRunStatus::Succeeded;
+                if planned.progress.message == "步骤完成" {
+                    planned.progress.message = format!("{} 已完成", planned.item.label_zh());
+                }
+                self.completed_item_keys.insert(planned.item_key.clone());
+                self.current_item_index = flight.item_index + 1;
+                self.current_step_index = 0;
+                self.advance_to_next_runnable();
+            } else {
+                self.current_step_index = flight.step_index + 1;
+                self.advance_to_next_runnable();
+            }
+        } else {
+            self.current_step_retries = self.current_step_retries.saturating_add(1);
+            if self.current_step_retries <= MAX_DAILY_STEP_RETRIES {
+                planned.progress.status = TaskRunStatus::Running;
+                planned.progress.message = format!(
+                    "步骤失败，准备重试 ({}/{}): {}",
+                    self.current_step_retries, MAX_DAILY_STEP_RETRIES, msg
+                );
+                // Keep current_item_index and current_step_index unchanged so
+                // the next `next_action()` re-emits the same step safely.
+            } else {
+                planned.progress.status = TaskRunStatus::Failed;
+                planned.progress.message = format!(
+                    "重试 {} 次后仍失败，已安全跳过: {}",
+                    MAX_DAILY_STEP_RETRIES, msg
+                );
+                self.current_step_retries = 0;
+                self.current_item_index = flight.item_index + 1;
+                self.current_step_index = 0;
+                self.advance_to_next_runnable();
+            }
+        }
+    }
+
+    /// Return the item-level idempotency key for `item` in the current run.
+    pub fn idempotency_key_for(&self, item: DailyItemId) -> Option<String> {
+        self.run_id
+            .as_ref()
+            .map(|run_id| format!("{run_id}:{}", item.key()))
+    }
+
+    /// Return `true` if `item` has already completed in the current run and is
+    /// protected against double-claiming.
+    pub fn is_item_completed_in_run(&self, item: DailyItemId) -> bool {
+        self.idempotency_key_for(item)
+            .map(|k| self.completed_item_keys.contains(&k))
+            .unwrap_or(false)
+    }
+
+    /// Mark an item as already claimed/completed in the current run so it will
+    /// be skipped if not yet executed (idempotency guard).
+    pub fn mark_item_already_claimed(&mut self, item: DailyItemId) {
+        if let Some(key) = self.idempotency_key_for(item) {
+            self.completed_item_keys.insert(key);
+        }
+        for planned in &mut self.plan {
+            if planned.item == item && planned.progress.status == TaskRunStatus::Pending {
+                planned.progress.status = TaskRunStatus::Skipped;
+                planned.progress.message = "本轮已完成，跳过重复领取".to_owned();
+            }
+        }
+        if self.in_flight.is_none() && self.active {
+            self.advance_to_next_runnable();
+        }
+    }
+
+    /// Produce a UI/IPC-ready [`DailyRunSnapshot`].
+    pub fn snapshot(&self) -> DailyRunSnapshot {
+        let mut completed = 0u32;
+        let mut failed = 0u32;
+        let items: Vec<DailyItemProgress> = self
+            .plan
+            .iter()
+            .map(|p| {
+                match p.progress.status {
+                    TaskRunStatus::Succeeded => completed += 1,
+                    TaskRunStatus::Failed => failed += 1,
+                    _ => {}
+                }
+                p.progress.clone()
+            })
+            .collect();
+
+        DailyRunSnapshot {
+            active: self.active,
+            paused: self.paused,
+            run_id: self.run_id.clone(),
+            total: items.len() as u32,
+            items,
+            completed,
+            failed,
+        }
+    }
+
+    /// Return the action currently awaiting a result/packet, if any.
+    pub fn in_flight_action(&self) -> Option<(DailyItemId, &DailyStepAction)> {
+        let flight = self.in_flight.as_ref()?;
+        let planned = self.plan.get(flight.item_index)?;
+        Some((planned.item, &flight.action))
+    }
+
+    fn advance_to_next_runnable(&mut self) {
+        while self.current_item_index < self.plan.len() {
+            let item_key = self.plan[self.current_item_index].item_key.clone();
+            let status = self.plan[self.current_item_index].progress.status;
+
+            // Skip items that are already terminal or protected by idempotency key.
+            if matches!(
+                status,
+                TaskRunStatus::Succeeded
+                    | TaskRunStatus::Skipped
+                    | TaskRunStatus::Failed
+                    | TaskRunStatus::Cancelled
+            ) {
+                self.current_item_index += 1;
+                self.current_step_index = 0;
+                continue;
+            }
+
+            if self.completed_item_keys.contains(&item_key) {
+                self.plan[self.current_item_index].progress.status = TaskRunStatus::Skipped;
+                self.plan[self.current_item_index].progress.message =
+                    "幂等校验命中，跳过重复领取".to_owned();
+                self.current_item_index += 1;
+                self.current_step_index = 0;
+                continue;
+            }
+
+            // Skip any steps whose step-level idempotency key is already recorded.
+            while self.current_step_index < self.plan[self.current_item_index].steps.len() {
+                let step_key = &self.plan[self.current_item_index].steps[self.current_step_index]
+                    .idempotency_key;
+                if self.completed_step_keys.contains(step_key) {
+                    self.current_step_index += 1;
+                } else {
+                    return;
+                }
+            }
+
+            // All steps in this item were already satisfied.
+            self.plan[self.current_item_index].progress.status = TaskRunStatus::Succeeded;
+            self.completed_item_keys.insert(item_key);
+            self.current_item_index += 1;
+            self.current_step_index = 0;
+        }
+
+        // Reached the end of the execution plan.
+        self.active = false;
+        self.paused = false;
+    }
+}
+
+fn describe_action_zh(action: &DailyStepAction) -> String {
+    match action {
+        DailyStepAction::SendXt { ext, cmd, .. } => format!("发送协议 {ext}/{cmd}"),
+        DailyStepAction::InvokeBridge { command, .. } => format!("触发桥接 {command}"),
+        DailyStepAction::WaitEvent { expected_cmd, .. } => format!("等待回包 {expected_cmd}"),
+        DailyStepAction::DelayMs(ms) => format!("冷却等待 {ms}ms"),
+    }
+}
+
+/// Build the concrete protocol/bridge action sequence for a single MyPura
+/// [`DailyItemId`] given the active [`DailyPresetConfig`], using verified
+/// official Aoqi Legend SWF extensions and command codes.
+pub fn build_actions_for_item(
+    item: DailyItemId,
+    preset: &DailyPresetConfig,
+) -> Vec<DailyStepAction> {
+    let count = preset.count.max(1);
+    let ratio = preset.ratio;
+
+    match item {
+        // --- 联盟日常 (9 项 · 使用官方 LeagueExtension / LeagueTaskExtension 真实协议) ---
+        DailyItemId::Sign => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2A".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2A".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2_M".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2_M".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "SignInExtension".to_owned(),
+                cmd: "39_0".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "39_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+        ],
+        DailyItemId::Lucky => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2A".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2A".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "GiftBoxExtension".to_owned(),
+                cmd: "98_1".to_owned(),
+                params: json!({ "count": count }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "98_1".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "GiftBoxExtension".to_owned(),
+                cmd: "98_2".to_owned(),
+                params: json!({ "count": count }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "98_2".to_owned(),
+                timeout_ms: 5_000,
+            },
+        ],
+        DailyItemId::Sweep => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2B".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2B".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "DailyTaskExtension".to_owned(),
+                cmd: "67_1".to_owned(),
+                params: json!({
+                    "classic": preset.classic,
+                    "legend": preset.legend,
+                }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "67_1".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "DailyTaskExtension".to_owned(),
+                cmd: "67_5".to_owned(),
+                params: json!({ "claim_all": true }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "67_5".to_owned(),
+                timeout_ms: 6_000,
+            },
+            DailyStepAction::DelayMs(400),
+        ],
+        DailyItemId::Diamonds => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2A".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2A".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_5_2".to_owned(),
+                params: json!({ "item": "diamonds", "count": 5 }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::Beans => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2A".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2A".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_5_2".to_owned(),
+                params: json!({ "item": "beans", "count": count }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::Withdraw => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2B".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2B".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_5_3".to_owned(),
+                params: json!({ "op": "withdraw_wudi" }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::Donate => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2B".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2B".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "DonateExtension".to_owned(),
+                cmd: "1015_5_1".to_owned(),
+                params: json!({ "op": "donate_wudi" }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::Fruit => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2B".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2B".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "DonateExtension".to_owned(),
+                cmd: "1015_5_1".to_owned(),
+                params: json!({ "op": "donate_exp_fruit_10w" }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::Assist => vec![
+            DailyStepAction::SendXt {
+                ext: "LeagueExtension".to_owned(),
+                cmd: "1015_2A".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_2A".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LeagueTaskExtension".to_owned(),
+                cmd: "1015_4A".to_owned(),
+                params: json!({ "training": preset.training }),
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+
+        // --- 日常资源与福利 (10 项 · 官方真实扩展协议) ---
+        DailyItemId::Rewards => vec![
+            DailyStepAction::SendXt {
+                ext: "TimelinessActExtension".to_owned(),
+                cmd: "1008_20170623_dt_0".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1008_20170623_dt_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "TimelinessActExtension".to_owned(),
+                cmd: "1008_20170623_dt_1".to_owned(),
+                params: json!({ "claim_all": true }),
+            },
+            DailyStepAction::SendXt {
+                ext: "TaskExtension".to_owned(),
+                cmd: "6_0".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "6_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "MailBoxExtension".to_owned(),
+                cmd: "62_1".to_owned(),
+                params: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "62_1".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "MailBoxExtension".to_owned(),
+                cmd: "62_5".to_owned(),
+                params: json!({ "claim_all": true }),
+            },
+        ],
+        DailyItemId::Tree => vec![
+            DailyStepAction::SendXt {
+                ext: "FarmExtension".to_owned(),
+                cmd: "42_1".to_owned(),
+                params: json!({ "farm_tier": preset.farm }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "42_1".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "FarmExtension".to_owned(),
+                cmd: "42_1g".to_owned(),
+                params: json!({ "farm_tier": preset.farm, "ratio": ratio }),
+            },
+            DailyStepAction::DelayMs(300),
+        ],
+        DailyItemId::Hunt => vec![
+            DailyStepAction::SendXt {
+                ext: "TaskExtension".to_owned(),
+                cmd: "6_0".to_owned(),
+                params: json!({ "count": count, "mine": preset.mine }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "6_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "ChallengeExtensionV2".to_owned(),
+                cmd: "1024_0".to_owned(),
+                params: json!({ "mode": "star_hunt", "count": count }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1024_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::DelayMs(300),
+        ],
+        DailyItemId::FossilGet => vec![
+            DailyStepAction::SendXt {
+                ext: "MaterialExtension".to_owned(),
+                cmd: "3_4_0".to_owned(),
+                params: json!({ "count": count, "mine": preset.mine }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "3_4_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "MaterialExtension".to_owned(),
+                cmd: "3_4_1".to_owned(),
+                params: json!({ "count": count, "mine": preset.mine }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "3_4_1".to_owned(),
+                timeout_ms: 6_000,
+            },
+            DailyStepAction::DelayMs(350),
+        ],
+        DailyItemId::FossilSell => vec![
+            DailyStepAction::SendXt {
+                ext: "MaterialExtension".to_owned(),
+                cmd: "3_4_0".to_owned(),
+                params: json!({ "ratio": ratio }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "3_4_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "MaterialExtension".to_owned(),
+                cmd: "3_4_2".to_owned(),
+                params: json!({ "ratio": ratio }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "3_4_2".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::DelayMs(300),
+        ],
+        DailyItemId::StarGift => vec![
+            DailyStepAction::SendXt {
+                ext: "MaterialExtension".to_owned(),
+                cmd: "3_11".to_owned(),
+                params: json!({ "op": "star_gift_check" }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "3_11".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "GiftBagExtension".to_owned(),
+                cmd: "buyStarGift".to_owned(),
+                params: json!({ "count": count }),
+            },
+            DailyStepAction::DelayMs(300),
+        ],
+        DailyItemId::Beast => vec![
+            DailyStepAction::SendXt {
+                ext: "RideExtension".to_owned(),
+                cmd: "129_0".to_owned(),
+                params: json!({
+                    "ride": preset.ride,
+                    "beast_choice": preset.beast_choice,
+                }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "129_0".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "TaskExtension".to_owned(),
+                cmd: "6_8".to_owned(),
+                params: json!({
+                    "beast_choice": preset.beast_choice,
+                    "count": count,
+                }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "6_8".to_owned(),
+                timeout_ms: 6_000,
+            },
+        ],
+        DailyItemId::Wheel => vec![
+            DailyStepAction::SendXt {
+                ext: "LuckGodExtension".to_owned(),
+                cmd: "queryWheel".to_owned(),
+                params: json!({ "count": count, "ratio": ratio }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "queryWheel".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "LuckGodExtension".to_owned(),
+                cmd: "spinWheel".to_owned(),
+                params: json!({ "count": count, "ratio": ratio }),
+            },
+            DailyStepAction::DelayMs(400),
+        ],
+        DailyItemId::Treasure => vec![
+            DailyStepAction::SendXt {
+                ext: "TreasureExtension".to_owned(),
+                cmd: "queryTreasure".to_owned(),
+                params: json!({ "mine": preset.mine, "ratio": ratio }),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "queryTreasure".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::SendXt {
+                ext: "TreasureExtension".to_owned(),
+                cmd: "exploreTreasure".to_owned(),
+                params: json!({ "five_pull": true, "mine": preset.mine }),
+            },
+            DailyStepAction::DelayMs(400),
+        ],
+        DailyItemId::Duel => {
+            let mut steps = vec![
+                DailyStepAction::SendXt {
+                    ext: "ArenaExtension".to_owned(),
+                    cmd: "16_24_A".to_owned(),
+                    params: json!({}),
+                },
+                DailyStepAction::WaitEvent {
+                    expected_cmd: "16_24_A".to_owned(),
+                    timeout_ms: 5_000,
+                },
+            ];
+            if preset.arena > 0 {
+                steps.push(DailyStepAction::SendXt {
+                    ext: "ArenaExtension".to_owned(),
+                    cmd: "16_24_V".to_owned(),
+                    params: json!({ "challenges": preset.arena }),
+                });
+                steps.push(DailyStepAction::WaitEvent {
+                    expected_cmd: "16_24_V".to_owned(),
+                    timeout_ms: 8_000,
+                });
+            }
+            steps.push(DailyStepAction::SendXt {
+                ext: "ArenaExtension".to_owned(),
+                cmd: "16_24_K".to_owned(),
+                params: json!({ "claim_reward": true }),
+            });
+            steps.push(DailyStepAction::SendXt {
+                ext: "RobMedalArenaExtension".to_owned(),
+                cmd: "60_1".to_owned(),
+                params: json!({ "challenges": preset.arena }),
+            });
+            steps.push(DailyStepAction::WaitEvent {
+                expected_cmd: "60_1".to_owned(),
+                timeout_ms: 5_000,
+            });
+            steps
+        }
+    }
+}

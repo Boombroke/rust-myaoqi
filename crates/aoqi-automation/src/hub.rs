@@ -1,0 +1,722 @@
+//! Thread-safe unified coordinator (`AutomationHub`) combining the priority
+//! command queue, `DailyEngine`, `QueueScheduler`, `WorldStateStore`,
+//! `ReplayStore`, and `FormationLibrary`.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use aoqi_config::{AppSettings, RuntimePaths};
+use aoqi_protocol::{
+    AutomationCommand, AutomationStatusSnapshot, BattleSummary, CommandLogEntry, CommandPriority,
+    DailyItemId, DailyPresetConfig, DailyRunSnapshot, FormationSpec, QueueConfig,
+    QueueRuntimeSnapshot, StrategyConfig, WorldSnapshot, XtPacket,
+};
+use aoqi_telemetry::{short_utc_time, LogLevel, Logger};
+
+use crate::battle_analyzer::{
+    FormationLibrary, ReplayEntry, ReplayStore, StrategyCriteria, StrategyMatchResult,
+    StrategyMatcher,
+};
+use crate::daily::{DailyEngine, DailyStepAction};
+use crate::error::AutomationError;
+use crate::queue::{
+    build_auto_recovery_xt, build_formation_apply_xt, build_restore_xt, QueueDirective,
+    QueueScheduler,
+};
+use crate::world::{ArenaInfo, SignInInfo, WorldStateStore, WorldUpdateKind};
+use serde_json::Value;
+
+/// Maximum number of recent command log entries retained in [`AutomationStatusSnapshot`].
+pub const RECENT_COMMAND_CAP: usize = 50;
+
+/// Maximum number of pending commands retained per priority tier to prevent
+/// unbounded memory growth during long unattended soak runs.
+pub const MAX_PENDING_COMMANDS_PER_TIER: usize = 1024;
+
+/// Thread-safe, cloneable handle to the unified automation coordinator.
+#[derive(Clone)]
+pub struct AutomationHub {
+    inner: Arc<Mutex<HubInner>>,
+    logger: Logger,
+}
+
+impl std::fmt::Debug for AutomationHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutomationHub")
+            .field("logger", &self.logger)
+            .finish()
+    }
+}
+
+struct HubInner {
+    enabled: bool,
+    connected: bool,
+    bridge_ready: bool,
+    socket_connected: bool,
+    services_ready: bool,
+    busy: bool,
+    high_queue: VecDeque<AutomationCommand>,
+    normal_queue: VecDeque<AutomationCommand>,
+    completed: u32,
+    failed: u32,
+    current: Option<String>,
+    last_command: String,
+    last_result: String,
+    last_error: Option<String>,
+    recent: VecDeque<CommandLogEntry>,
+    last_packet_heartbeat_ms: Option<u64>,
+
+    daily: DailyEngine,
+    queue: QueueScheduler,
+    world: WorldStateStore,
+    replays: ReplayStore,
+    formations: FormationLibrary,
+    strategy: StrategyConfig,
+    strategy_criteria: StrategyCriteria,
+}
+
+impl AutomationHub {
+    /// Create a disk-backed [`AutomationHub`] anchored to `data_dir` and `replays_dir`.
+    ///
+    /// Automatically loads existing `formations.json` if present.
+    pub fn new(
+        data_dir: impl AsRef<Path>,
+        replays_dir: impl AsRef<Path>,
+        logger: Logger,
+    ) -> Self {
+        let data_dir = data_dir.as_ref();
+        let mut formations = FormationLibrary::in_dir(data_dir);
+        if let Err(err) = formations.load() {
+            logger.log_src(
+                LogLevel::Warn,
+                "automation",
+                format!("加载阵型库失败，将使用空阵型库: {err}"),
+            );
+        }
+
+        let inner = HubInner {
+            enabled: true,
+            connected: false,
+            bridge_ready: false,
+            socket_connected: false,
+            services_ready: false,
+            busy: false,
+            high_queue: VecDeque::new(),
+            normal_queue: VecDeque::new(),
+            completed: 0,
+            failed: 0,
+            current: None,
+            last_command: String::new(),
+            last_result: String::new(),
+            last_error: None,
+            recent: VecDeque::with_capacity(RECENT_COMMAND_CAP),
+            last_packet_heartbeat_ms: None,
+            daily: DailyEngine::new(),
+            queue: QueueScheduler::in_data_dir(data_dir),
+            world: WorldStateStore::new(),
+            replays: ReplayStore::new(replays_dir.as_ref()),
+            formations,
+            strategy: StrategyConfig::default(),
+            strategy_criteria: StrategyCriteria::default(),
+        };
+
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            logger,
+        }
+    }
+
+    /// Construct a hub directly from [`RuntimePaths`] discovered by `aoqi-config`.
+    pub fn from_runtime_paths(paths: &RuntimePaths, logger: Logger) -> Self {
+        Self::new(&paths.data_dir, &paths.replays_dir, logger)
+    }
+
+    /// Apply relevant automation settings (`strategy`, etc.) from [`AppSettings`].
+    pub fn apply_settings(&self, settings: &AppSettings) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.strategy = settings.strategy.clone();
+        }
+    }
+
+    /// Update the high-level automation enabled flag.
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.enabled = enabled;
+        }
+    }
+
+    /// Update live bridge / socket / service readiness flags reflected in status snapshots.
+    pub fn set_connection_state(
+        &self,
+        connected: bool,
+        bridge_ready: bool,
+        socket_connected: bool,
+        services_ready: bool,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.connected = connected;
+            g.bridge_ready = bridge_ready;
+            g.socket_connected = socket_connected;
+            g.services_ready = services_ready;
+        }
+    }
+
+    /// Record the timestamp (in milliseconds) of the latest observed socket
+    /// packet heartbeat for overnight unattended connection-staleness monitoring.
+    pub fn record_packet_heartbeat(&self, now_ms: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_packet_heartbeat_ms = Some(now_ms);
+        }
+    }
+
+    /// Return the latest recorded packet heartbeat timestamp, if any.
+    pub fn last_packet_heartbeat_ms(&self) -> Option<u64> {
+        self.inner.lock().ok()?.last_packet_heartbeat_ms
+    }
+
+    /// Clear any recorded packet heartbeat (for example when intentionally disconnecting).
+    pub fn reset_packet_heartbeat(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_packet_heartbeat_ms = None;
+        }
+    }
+
+    /// Return `true` when a packet heartbeat baseline exists, `timeout_ms > 0`,
+    /// and `now_ms - last_packet_heartbeat_ms >= timeout_ms`.
+    pub fn is_connection_stale(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        if timeout_ms == 0 {
+            return false;
+        }
+        let Ok(g) = self.inner.lock() else {
+            return false;
+        };
+        let Some(last_ms) = g.last_packet_heartbeat_ms else {
+            return false;
+        };
+        now_ms.saturating_sub(last_ms) >= timeout_ms
+    }
+
+    /// Build an official `UserExtension` post-battle auto-recovery Xt tuple.
+    pub fn build_auto_recovery_xt() -> (String, String, Value) {
+        build_auto_recovery_xt()
+    }
+
+    /// Build an official `UserExtension` post-battle restore Xt tuple.
+    pub fn build_restore_xt() -> (String, String, Value) {
+        build_restore_xt()
+    }
+
+    /// Build an official `UserExtension` formation-switch Xt tuple for `spec`.
+    pub fn build_formation_apply_xt(spec: &FormationSpec) -> (String, String, Value) {
+        build_formation_apply_xt(spec)
+    }
+
+    /// Look up a saved formation by `name` in the hub's formation library and
+    /// build its official `UserExtension` formation-switch Xt tuple.
+    pub fn resolve_formation_apply_xt(
+        &self,
+        formation_name: &str,
+    ) -> Option<(String, String, Value)> {
+        let g = self.inner.lock().ok()?;
+        let spec = g.formations.get(formation_name)?;
+        Some(build_formation_apply_xt(spec))
+    }
+
+    // -------------------------------------------------------------------------
+    // Priority Command Queue
+    // -------------------------------------------------------------------------
+
+    /// Submit a command to the priority queue (`High` preempts `Normal`, FIFO
+    /// within each tier). Returns the new total queued count.
+    pub fn submit(&self, cmd: AutomationCommand) -> usize {
+        let label = cmd.label.clone();
+        let priority = cmd.priority;
+        let total = if let Ok(mut g) = self.inner.lock() {
+            let queue = match priority {
+                CommandPriority::High => &mut g.high_queue,
+                CommandPriority::Normal => &mut g.normal_queue,
+            };
+            while queue.len() >= MAX_PENDING_COMMANDS_PER_TIER {
+                queue.pop_front();
+            }
+            queue.push_back(cmd);
+            g.high_queue.len() + g.normal_queue.len()
+        } else {
+            0
+        };
+        self.logger.log_src(
+            LogLevel::Info,
+            "automation",
+            format!("命令入队 ({priority:?}): {label} (队列长度={total})"),
+        );
+        total
+    }
+
+    /// Pop the next command to execute (`High` tier first, then `Normal`),
+    /// marking the hub as busy with that command.
+    pub fn pop_next(&self) -> Option<AutomationCommand> {
+        let mut g = self.inner.lock().ok()?;
+        let cmd = g
+            .high_queue
+            .pop_front()
+            .or_else(|| g.normal_queue.pop_front())?;
+        g.busy = true;
+        g.current = Some(cmd.label.clone());
+        g.last_command = cmd.label.clone();
+        Some(cmd)
+    }
+
+    /// Cancel and clear all pending queued commands across both priority tiers.
+    /// Returns the number of commands removed.
+    pub fn cancel_queued(&self) -> usize {
+        let removed = if let Ok(mut g) = self.inner.lock() {
+            let n = g.high_queue.len() + g.normal_queue.len();
+            g.high_queue.clear();
+            g.normal_queue.clear();
+            n
+        } else {
+            0
+        };
+        if removed > 0 {
+            self.logger.log_src(
+                LogLevel::Warn,
+                "automation",
+                format!("已取消排队中的 {removed} 条命令"),
+            );
+        }
+        removed
+    }
+
+    /// Record the completion of an executed command, updating counters, recent
+    /// command history, and structured logs.
+    pub fn record_result(
+        &self,
+        label: impl Into<String>,
+        ok: bool,
+        summary: impl Into<String>,
+    ) {
+        let label = label.into();
+        let summary = summary.into();
+        let entry = CommandLogEntry {
+            time: short_utc_time(),
+            label: label.clone(),
+            ok,
+            summary: summary.clone(),
+        };
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.busy = false;
+            g.current = None;
+            g.last_command = label.clone();
+            g.last_result = summary.clone();
+            if ok {
+                g.completed = g.completed.saturating_add(1);
+                g.last_error = None;
+            } else {
+                g.failed = g.failed.saturating_add(1);
+                g.last_error = Some(summary.clone());
+            }
+            while g.recent.len() >= RECENT_COMMAND_CAP {
+                g.recent.pop_front();
+            }
+            g.recent.push_back(entry);
+        }
+
+        self.logger.log_src(
+            if ok { LogLevel::Info } else { LogLevel::Warn },
+            "automation",
+            format!("命令完成 [{}] ok={}: {}", label, ok, summary),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Daily Preset Engine
+    // -------------------------------------------------------------------------
+
+    pub fn start_daily(&self, preset: DailyPresetConfig) {
+        let count = preset.items.len();
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.start(preset);
+        }
+        self.logger.log_src(
+            LogLevel::Info,
+            "daily",
+            format!("启动一键日常状态机，共 {count} 项"),
+        );
+    }
+
+    pub fn pause_daily(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.pause();
+        }
+    }
+
+    pub fn resume_daily(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.resume();
+        }
+    }
+
+    pub fn cancel_daily(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.cancel();
+        }
+        self.logger
+            .log_src(LogLevel::Warn, "daily", "一键日常已取消");
+    }
+
+    pub fn next_daily_action(&self) -> Option<(DailyItemId, DailyStepAction)> {
+        self.inner.lock().ok()?.daily.next_action()
+    }
+
+    pub fn on_daily_action_result(&self, ok: bool, msg: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.daily.on_action_result(ok, msg.into());
+        }
+    }
+
+    pub fn daily_snapshot(&self) -> DailyRunSnapshot {
+        self.inner
+            .lock()
+            .map(|g| g.daily.snapshot())
+            .unwrap_or_default()
+    }
+
+    // -------------------------------------------------------------------------
+    // Grind Queue Scheduler & Checkpoint Recovery
+    // -------------------------------------------------------------------------
+
+    pub fn start_queue(&self, cfg: QueueConfig) {
+        let stages = cfg.stages.len();
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.start(cfg);
+        }
+        self.logger.log_src(
+            LogLevel::Info,
+            "queue",
+            format!("启动刷关队列，共 {stages} 个阶段"),
+        );
+    }
+
+    pub fn pause_queue(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.pause();
+        }
+    }
+
+    pub fn resume_queue(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.resume();
+        }
+    }
+
+    pub fn cancel_queue(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.cancel();
+        }
+        self.logger
+            .log_src(LogLevel::Warn, "queue", "刷关队列已取消");
+    }
+
+    pub fn step_queue(&self) -> Option<QueueDirective> {
+        self.inner.lock().ok()?.queue.step()
+    }
+
+    pub fn on_queue_battle_result(&self, won: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.on_battle_result(won);
+        }
+    }
+
+    pub fn on_queue_battle_summary(&self, summary: &BattleSummary, observed_drops: &[String]) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.on_battle_summary(summary, observed_drops);
+        }
+    }
+
+    pub fn reset_queue_progress(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.reset_progress();
+        }
+    }
+
+    pub fn live_formation(&self) -> Option<FormationSpec> {
+        self.inner.lock().ok()?.world.live_formation().cloned()
+    }
+
+    pub fn on_queue_step_failed(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue.on_step_failed(reason.clone());
+        }
+        self.logger.log_src(
+            LogLevel::Warn,
+            "queue",
+            format!("刷关步骤失败: {reason}"),
+        );
+    }
+
+    pub fn should_request_headless(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.queue.should_request_headless())
+            .unwrap_or(false)
+    }
+
+    pub fn should_notify_queue(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.queue.should_notify())
+            .unwrap_or(false)
+    }
+
+    pub fn should_speak_queue(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.queue.should_speak())
+            .unwrap_or(false)
+    }
+
+    /// Attempt to recover the queue scheduler from its persisted checkpoint file
+    /// (or an explicit path). Returns `Ok(true)` if a checkpoint was recovered,
+    /// `Ok(false)` if no checkpoint file exists.
+    pub fn recover_queue_checkpoint(
+        &self,
+        explicit_path: Option<&Path>,
+    ) -> Result<bool, AutomationError> {
+        let target = {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+            explicit_path
+                .map(Path::to_path_buf)
+                .or_else(|| g.queue.checkpoint_path().map(Path::to_path_buf))
+        };
+
+        let Some(path) = target else {
+            return Ok(false);
+        };
+        if !path.exists() {
+            return Ok(false);
+        }
+
+        let recovered = QueueScheduler::recover_from_checkpoint(&path)?;
+        if let Ok(mut g) = self.inner.lock() {
+            g.queue = recovered;
+        }
+        self.logger.log_src(
+            LogLevel::Info,
+            "queue",
+            format!("已从检查点恢复刷关队列: {}", path.display()),
+        );
+        Ok(true)
+    }
+
+    pub fn queue_snapshot(&self) -> QueueRuntimeSnapshot {
+        self.inner
+            .lock()
+            .map(|g| g.queue.snapshot())
+            .unwrap_or_default()
+    }
+
+    // -------------------------------------------------------------------------
+    // World State, Packet Observation & Replay/Strategy/Formations
+    // -------------------------------------------------------------------------
+
+    /// Feed an observed [`XtPacket`] into `WorldStateStore` and `DailyEngine`,
+    /// and auto-save matched `1019_1_0` battle replays when enabled.
+    pub fn observe_packet(&self, pkt: &XtPacket) -> WorldUpdateKind {
+        let mut auto_save_event: Option<(u64, PathBuf)> = None;
+
+        let kind = {
+            let Ok(mut g) = self.inner.lock() else {
+                return WorldUpdateKind::Ignored;
+            };
+            let kind = g.world.observe_packet(pkt);
+            if pkt.timestamp_ms > 0 {
+                g.last_packet_heartbeat_ms = Some(
+                    g.last_packet_heartbeat_ms
+                        .map_or(pkt.timestamp_ms, |prev| prev.max(pkt.timestamp_ms)),
+                );
+            }
+            let _ = g.daily.on_packet(pkt);
+
+            if kind == WorldUpdateKind::Battle {
+                if let Some(summary) = g.world.snapshot().last_battle {
+                    let matcher = StrategyMatcher::new(g.strategy.clone())
+                        .with_criteria(g.strategy_criteria.clone());
+                    if matcher.should_save(&summary) {
+                        if let Ok(raw_json) = serde_json::to_string(&pkt.params) {
+                            if let Ok(saved) = g.replays.save_replay(summary.battle_id, &raw_json) {
+                                auto_save_event = Some((summary.battle_id, saved));
+                            }
+                        }
+                    }
+                }
+            }
+            kind
+        };
+
+        if let Some((battle_id, path)) = auto_save_event {
+            self.logger.log_src(
+                LogLevel::Info,
+                "battle",
+                format!("命中策略规则，已自动保存战报 {battle_id} -> {}", path.display()),
+            );
+        }
+
+        kind
+    }
+
+    pub fn set_strategy(&self, strategy: StrategyConfig, criteria: StrategyCriteria) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.strategy = strategy;
+            g.strategy_criteria = criteria;
+        }
+    }
+
+    pub fn evaluate_strategy(&self, summary: &BattleSummary) -> StrategyMatchResult {
+        if let Ok(g) = self.inner.lock() {
+            StrategyMatcher::new(g.strategy.clone())
+                .with_criteria(g.strategy_criteria.clone())
+                .evaluate(summary)
+        } else {
+            StrategyMatchResult {
+                matched: false,
+                should_save_replay: false,
+                reasons: vec!["hub mutex poisoned".to_owned()],
+            }
+        }
+    }
+
+    pub fn save_replay(&self, battle_id: u64, raw_json: &str) -> Result<PathBuf, AutomationError> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        g.replays.save_replay(battle_id, raw_json)
+    }
+
+    pub fn list_replays(&self) -> Result<Vec<ReplayEntry>, AutomationError> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        g.replays.list_replays()
+    }
+
+    pub fn load_replay_summary(&self, path: &Path) -> Result<BattleSummary, AutomationError> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        g.replays.load_and_summarize(path)
+    }
+
+    pub fn import_replay_file(
+        &self,
+        src_path: &Path,
+    ) -> Result<(PathBuf, BattleSummary), AutomationError> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        g.replays.import_file(src_path)
+    }
+
+    pub fn list_formations(&self) -> Vec<FormationSpec> {
+        self.inner
+            .lock()
+            .map(|g| g.formations.list().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn add_formation(&self, spec: FormationSpec) -> Result<bool, AutomationError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        let inserted = g.formations.add(spec);
+        g.formations.save()?;
+        Ok(inserted)
+    }
+
+    pub fn remove_formation(&self, name: &str) -> Result<Option<FormationSpec>, AutomationError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        let removed = g.formations.remove(name);
+        if removed.is_some() {
+            g.formations.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn import_formations_json(&self, raw_json: &str) -> Result<usize, AutomationError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        let count = g.formations.import_json(raw_json)?;
+        g.formations.save()?;
+        Ok(count)
+    }
+
+    pub fn export_formations_json(&self) -> Result<String, AutomationError> {
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| AutomationError::StateConflict("hub mutex poisoned".to_owned()))?;
+        g.formations.export_json()
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Read-Only Snapshots
+    // -------------------------------------------------------------------------
+
+    /// Produce a complete [`AutomationStatusSnapshot`] for the UI / CLI / IPC layer.
+    pub fn status_snapshot(&self) -> AutomationStatusSnapshot {
+        let Ok(g) = self.inner.lock() else {
+            return AutomationStatusSnapshot::default();
+        };
+        AutomationStatusSnapshot {
+            enabled: g.enabled,
+            connected: g.connected,
+            bridge_ready: g.bridge_ready,
+            socket_connected: g.socket_connected,
+            services_ready: g.services_ready,
+            busy: g.busy,
+            queued: g.high_queue.len() + g.normal_queue.len(),
+            completed: g.completed,
+            failed: g.failed,
+            current: g.current.clone(),
+            last_command: g.last_command.clone(),
+            last_result: g.last_result.clone(),
+            last_error: g.last_error.clone(),
+            recent: g.recent.iter().cloned().collect(),
+            daily: g.daily.snapshot(),
+            queue: g.queue.snapshot(),
+        }
+    }
+
+    /// Produce the current read-only [`WorldSnapshot`].
+    pub fn world_snapshot(&self) -> WorldSnapshot {
+        self.inner
+            .lock()
+            .map(|g| g.world.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Produce the latest parsed [`ArenaInfo`], if observed.
+    pub fn arena_info(&self) -> Option<ArenaInfo> {
+        self.inner.lock().ok()?.world.arena_info().cloned()
+    }
+
+    /// Produce the latest parsed [`SignInInfo`], if observed.
+    pub fn sign_in_info(&self) -> Option<SignInInfo> {
+        self.inner.lock().ok()?.world.sign_in_info().cloned()
+    }
+}

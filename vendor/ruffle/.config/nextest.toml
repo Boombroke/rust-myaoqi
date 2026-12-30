@@ -1,0 +1,2 @@
+# CI runs nextest with this profile.
+[profile.ci]
