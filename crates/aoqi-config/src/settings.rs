@@ -139,6 +139,7 @@ pub struct GameSettings {
     pub auto_elite: bool,
     pub sync_evolved_packages: bool,
     pub rare_reminder: bool,
+    pub rare_beast_keywords: String,
     pub window_scale: u32,
     pub topmost: bool,
     pub confirm_close: bool,
@@ -148,6 +149,7 @@ pub struct GameSettings {
     pub ranking: i32,
     pub card_surface: i32,
     pub user_skin: i32,
+    pub show_queue_card: bool,
     pub poster_path: String,
     pub background_path: String,
     pub full_battle_effects: bool,
@@ -155,6 +157,8 @@ pub struct GameSettings {
     pub function_window_scale: u32,
     pub model_rules: Vec<ModelTransmogRule>,
     pub bag_transmog_rules: Vec<ModelTransmogRule>,
+    /// Explicit per-category source/target choices. Zero disables replacement.
+    pub local_visual_pairs: [[u32; 2]; 3],
     /// 同步改模通灵兽
     pub sync_transmog_spirit: bool,
     /// 本地保存的背包码方案列表
@@ -170,6 +174,7 @@ impl Default for GameSettings {
             auto_elite: false,
             sync_evolved_packages: true,
             rare_reminder: true,
+            rare_beast_keywords: String::new(),
             window_scale: 100,
             topmost: false,
             confirm_close: true,
@@ -179,6 +184,7 @@ impl Default for GameSettings {
             ranking: 0,
             card_surface: 0,
             user_skin: 0,
+            show_queue_card: false,
             poster_path: String::new(),
             background_path: String::new(),
             full_battle_effects: false,
@@ -186,6 +192,7 @@ impl Default for GameSettings {
             function_window_scale: 100,
             model_rules: Vec::new(),
             bag_transmog_rules: Vec::new(),
+            local_visual_pairs: [[0; 2]; 3],
             sync_transmog_spirit: false,
             bag_presets: Vec::new(),
         }

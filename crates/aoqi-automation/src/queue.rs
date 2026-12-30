@@ -43,6 +43,21 @@ pub struct QueueDirective {
 }
 
 impl QueueDirective {
+    /// A recording or imported stage must never turn a manual resource or
+    /// lineup operation into an unattended challenge.
+    pub fn requires_manual_action(ext: &str, cmd: &str) -> bool {
+        let ext = ext.trim();
+        let cmd = cmd.trim();
+        ext.eq_ignore_ascii_case("RideExtension")
+            || matches!(cmd, "ride_charge" | "ride_list" | "buy_clothes" | "2_2_10" | "2_2_11"
+                | "2_1_11" | "2_1_12" | "star_hunt_start" | "beast_convert" | "beast_hunt_5"
+                | "beast_hunt_50")
+            || aoqi_protocol::ExchangeShopId::ALL.iter().any(|shop| {
+                let (shop_ext, _, buy) = shop.xt_extension_and_query();
+                shop_ext == ext && buy == cmd
+            })
+    }
+
     /// Resolve this queue directive into a concrete official Aoqi SmartFox Xt
     /// `(ext, cmd, params)` tuple.
     ///
@@ -419,6 +434,11 @@ impl QueueScheduler {
         &self.config
     }
 
+    pub(crate) fn needs_lineup(&self) -> bool {
+        self.current_stage().is_some_and(|s| s.formation_name.is_some()
+            || (s.action == GrindAction::Suicide && self.config.suicide_pet_id != 0))
+    }
+
     /// Start executing a fresh [`QueueConfig`], persisting an initial checkpoint.
     pub fn start(&mut self, cfg: QueueConfig) {
         self.config = cfg;
@@ -508,12 +528,13 @@ impl QueueScheduler {
     /// Emit the next [`QueueDirective`] if the queue is running and idle between
     /// battles, atomically persisting the checkpoint before returning.
     pub fn step(&mut self) -> Option<QueueDirective> {
-        self.step_with_inventory(|_| None)
+        self.step_with_inventory(|_| None, |_| None)
     }
 
     pub(crate) fn step_with_inventory(
         &mut self,
         balance: impl FnOnce(&str) -> Option<(u64, u64)>,
+        ride_balance: impl FnOnce(u32) -> Option<u32>,
     ) -> Option<QueueDirective> {
         if self.state != QueueRunState::Running || self.in_flight {
             return None;
@@ -530,6 +551,18 @@ impl QueueScheduler {
         }
 
         let stage = self.config.stages.get(self.current_stage_index)?.clone();
+        if self.config.auto_ride_charge {
+            let id = self.config.ride_id;
+            match ride_balance(id) {
+                _ if id == 0 => self.suspend("未指定灵骑，请停止并选择灵骑后重新开始"),
+                None => self.suspend(&format!("灵骑 #{id} 次数未核实，请刷新后继续")),
+                Some(0) => self.suspend(&format!("灵骑 #{id} 次数已耗尽，请确认充能并刷新后继续")),
+                Some(_) => {}
+            }
+            if self.state != QueueRunState::Running {
+                return None;
+            }
+        }
         self.inventory_before = None;
         let expr = stage.condition_expr.trim();
         let valid = match stage.effective_stop_condition() {
@@ -572,6 +605,11 @@ impl QueueScheduler {
             recorded_params: stage.recorded_params.clone(),
         };
 
+        let (ext, cmd, _) = directive.resolve_xt_command();
+        if QueueDirective::requires_manual_action(&ext, &cmd) {
+            self.suspend("该操作不能作为关卡循环执行，请停止并重新录制挑战");
+            return None;
+        }
         self.in_flight = true;
         self.last_message = format!(
             "执行 [{}] 第 {}/{} 次 ({})",
@@ -840,6 +878,7 @@ impl QueueScheduler {
             total_wins: self.total_wins,
             consecutive_failures: self.consecutive_failures,
             headless_active: self.should_request_headless(),
+            ride_id: self.config.auto_ride_charge.then_some(self.config.ride_id),
             last_message: self.last_message.clone(),
             recovered_from_checkpoint: self.recovered_from_checkpoint,
         }

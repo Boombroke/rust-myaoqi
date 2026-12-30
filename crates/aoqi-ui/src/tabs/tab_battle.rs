@@ -222,6 +222,27 @@ fn draw_bag_codes_card(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    card(ui, palette, Some("进化前后核对"), None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut view.settings.game.sync_evolved_packages, "同步本地背包码");
+            ui.checkbox(&mut view.settings.game.restore, "生成回位预览");
+        });
+        ui.weak("进化前先记录阵容。进化后将新精灵上阵，保持其他站位不变，15 分钟内再次读取。");
+        if let Some(summary) = state.evolution_record.as_ref() {
+            ui.label(RichText::new(summary).size(11.5).color(palette.secondary_accent));
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, palette, "读取并核对变化").clicked() {
+                    actions.push(UiAction::CompareAfterEvolution);
+                }
+                if secondary_button(ui, palette, "清除记录").clicked() {
+                    actions.push(UiAction::ClearEvolutionRecord);
+                }
+            });
+        } else if primary_button(ui, palette, "记录进化前阵容").clicked() {
+            actions.push(UiAction::RecordBeforeEvolution);
+        }
+    });
+    ui.add_space(6.0);
     card(ui, palette, Some("背包码管理"), None, |ui| {
         ui.horizontal_wrapped(|ui| {
             let input_w = (ui.available_width() - 156.0).clamp(110.0, 220.0);
@@ -269,6 +290,7 @@ fn draw_bag_codes_card(
                                 }
                             });
                         });
+                        ui.label(RichText::new(&bp.code).size(10.5).color(palette.text_secondary));
                     });
                 ui.add_space(3.0);
             }

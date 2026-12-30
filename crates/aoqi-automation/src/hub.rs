@@ -163,6 +163,12 @@ impl AutomationHub {
         if let Ok(mut g) = self.inner.lock() {
             g.connected = connected;
             g.bridge_ready = bridge_ready;
+            if !socket_connected && g.socket_connected {
+                g.world.invalidate_shop(None, aoqi_telemetry::unix_millis());
+                g.world.discard_rides(aoqi_telemetry::unix_millis());
+                g.world.discard_lineup(aoqi_telemetry::unix_millis());
+                g.story.snapshot.follow_up = None;
+            }
             g.socket_connected = socket_connected;
             g.services_ready = services_ready;
             if !socket_connected && (g.tasks_synced || g.daily.active() || g.story.snapshot.active) {
@@ -437,8 +443,64 @@ impl AutomationHub {
 
     pub fn step_queue(&self) -> Option<QueueDirective> {
         let mut g = self.inner.lock().ok()?;
-        let HubInner { queue, world, .. } = &mut *g;
-        queue.step_with_inventory(|key| world.inventory_sample(key))
+        let HubInner { queue, world, formations, .. } = &mut *g;
+        let dir = queue.step_with_inventory(
+            |key| world.inventory_sample(key),
+            |id| world.ride_balance(id, aoqi_telemetry::unix_millis()),
+        )?;
+        if queue.needs_lineup() {
+            let Some(live) = world.recent_lineup(aoqi_telemetry::unix_millis()) else {
+                queue.suspend("当前阵容未核实，请检查连接后继续");
+                return None;
+            };
+            if let Some(name) = &dir.formation_name {
+                let matches = formations.get(name).is_some_and(|saved| {
+                    aoqi_protocol::validate_lineup(&saved.slots).is_ok()
+                        && saved.slots.len() == live.slots.len()
+                        && saved.slots.iter().all(|slot| live.slots.iter().any(|actual|
+                            slot.slot_index == actual.slot_index && slot.pet_id == actual.pet_id))
+                });
+                if !matches {
+                    queue.suspend("当前阵容与所选配置不符，请先完成布阵再继续");
+                    return None;
+                }
+            }
+            let pet = queue.config().suicide_pet_id;
+            if dir.action == aoqi_protocol::GrindAction::Suicide && pet != 0
+                && (live.slots.len() != 1 || live.slots[0].pet_id != pet) {
+                queue.suspend("当前上阵精灵与指定的单宠不符，请核对阵容");
+                return None;
+            }
+        }
+        Some(dir)
+    }
+
+    pub fn queue_needs_lineup(&self) -> bool {
+        self.inner.lock().is_ok_and(|g| g.queue.needs_lineup())
+    }
+
+    pub fn discard_lineup(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.discard_lineup(aoqi_telemetry::unix_millis());
+        }
+    }
+
+    pub fn queue_ride_target(&self) -> Option<u32> {
+        let g = self.inner.lock().ok()?;
+        let cfg = g.queue.config();
+        (cfg.auto_ride_charge && cfg.ride_id != 0).then_some(cfg.ride_id)
+    }
+
+    pub fn discard_rides(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.discard_rides(aoqi_telemetry::unix_millis());
+        }
+    }
+
+    pub fn consume_ride_quote(&self, id: u32, count: u32, before: u32) -> bool {
+        self.inner.lock().is_ok_and(|mut g| {
+            g.world.consume_ride_quote(id, count, before, aoqi_telemetry::unix_millis())
+        })
     }
 
     pub fn on_queue_battle_result(&self, won: bool) {
@@ -790,11 +852,12 @@ impl AutomationHub {
         }
     }
 
-    /// Produce the current read-only [`WorldSnapshot`].
+    /// Consume the quote only while the current server is connected.
     pub fn take_shop_offer(&self, item: &aoqi_protocol::ShopCatalogItem, count:u32, now:u64) -> bool {
-        self.inner.lock().is_ok_and(|mut g| g.world.take_shop_offer(item,count,now))
+        self.inner.lock().is_ok_and(|mut g| g.socket_connected && g.world.take_shop_offer(item,count,now))
     }
 
+    /// Produce the current read-only [`WorldSnapshot`].
     pub fn world_snapshot(&self) -> WorldSnapshot {
         self.inner
             .lock()
@@ -815,10 +878,21 @@ impl AutomationHub {
 
 impl AutomationHub {
     pub fn start_story(&self, ids: Vec<i64>) -> Result<usize, &'static str> {
+        self.start_story_checked(ids, None)
+    }
+
+    pub fn continue_story(&self, task_id: i64, step: i64) -> Result<usize, &'static str> {
+        self.start_story_checked(vec![task_id], Some((task_id, step)))
+    }
+
+    fn start_story_checked(&self, ids: Vec<i64>, follow_up: Option<(i64, i64)>) -> Result<usize, &'static str> {
         let mut guard = self.inner.lock().map_err(|_| "无法读取任务进度")?;
         let g = &mut *guard;
         if !g.socket_connected || !g.tasks_synced {
             return Err("请先进入服务器并刷新剧情列表。");
+        }
+        if !g.enabled {
+            return Err("自动执行已停用。");
         }
         if g.daily.active() {
             return Err("日常进行中，请先停止或等待结束。");
@@ -826,7 +900,12 @@ impl AutomationHub {
         if g.queue_is_busy() {
             return Err("刷关尚未结束，请先停止队列。");
         }
-        g.story.start(ids, g.world.tasks())
+        if let Some((id, step)) = follow_up {
+            g.story.continue_task(id, step, g.world.tasks())?;
+            Ok(1)
+        } else {
+            g.story.start(ids, g.world.tasks())
+        }
     }
 
     pub fn stop_story(&self, reason: String) {
@@ -842,6 +921,18 @@ impl AutomationHub {
             return None;
         }
         g.story.poll(now, aoqi_telemetry::unix_millis(), g.world.tasks())
+    }
+
+    pub fn request_story_readback(&self, now: std::time::Instant) -> bool {
+        let Ok(mut g) = self.inner.lock() else { return false };
+        g.socket_connected && g.tasks_synced && g.story.snapshot.active
+            && g.story.request_readback(now, aoqi_telemetry::unix_millis())
+    }
+
+    pub fn invalidate_shop(&self, shop: aoqi_protocol::ExchangeShopId) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.invalidate_shop(Some(shop), aoqi_telemetry::unix_millis());
+        }
     }
 
     /// Only allow the opt-in free sign-in after the first inbound task list.

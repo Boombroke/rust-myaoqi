@@ -217,8 +217,8 @@ pub fn draw(
         if toggle_row(
             ui,
             palette,
-            "高刷平滑插帧 (60/90/120帧)",
-            Some("在原生 25 帧游戏画面间生成无拖影过渡帧"),
+            "高刷画面平滑",
+            Some("混合相邻画面，减少低帧动画的跳动。悬停主窗口左上角标题可看实测帧率"),
             &mut interp_on,
         ) {
             let next_mode = if interp_on { 1 } else { 0 };
@@ -271,8 +271,12 @@ pub fn draw(
             Some("*手动和刷关战斗自动回血请在此设置"),
             &mut g.auto_recovery,
         );
-        ui.collapsing("旧版外观配置 · 仅本地保存", |ui| {
-            ui.weak("这些旧版选项可导入和编辑，尚不能替换游戏内的卡面、段位和背景。");
+        ui.collapsing("战前海报与本地名片", |ui| {
+            ui.weak("只在本机刷关前展示。卡面为配色，形象和段位为自定义标签，不修改服务器资料或战场图层。");
+            ui.checkbox(&mut g.show_queue_card, "刷关开始前展示 2 秒（熄屏时跳过）");
+            if secondary_button(ui, palette, "在主窗口预览").clicked() {
+                actions.push(UiAction::PreviewBattleCard);
+            }
             let sel_w = (ui.available_width() - 106.0).clamp(110.0, 220.0);
             Grid::new("aoqi_settings_cosmetics_grid")
                 .num_columns(2)
@@ -324,7 +328,7 @@ pub fn draw(
                     });
                     ui.end_row();
 
-                    ui.label(RichText::new("自定义战斗背景").size(11.0).color(palette.text_secondary));
+                    ui.label(RichText::new("名片背景图片").size(11.0).color(palette.text_secondary));
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut g.background_path)
                             .desired_width(sel_w - 66.0).hint_text("图片路径"));
@@ -443,16 +447,36 @@ pub fn draw(
                 view.settings.performance.background_sleep,
             ));
         }
+        toggle_row(ui, palette, "桌宠", Some("左键拖动，右键收起。双击回到游戏，绿灯表示已连接。"),
+            &mut view.settings.display.pet_enabled);
+        if view.settings.display.pet_enabled {
+            ui.horizontal(|ui| {
+                ui.label("桌宠尺寸");
+                ui.add(Slider::new(&mut view.settings.display.pet_scale_percent, 25..=300).suffix("%"));
+            });
+        }
+        toggle_row(
+            ui,
+            palette,
+            "稀有源兽提醒",
+            Some("收到背包或材料余额增加时提醒。首次读取只记录数量。"),
+            &mut view.settings.game.rare_reminder,
+        );
+        if view.settings.game.rare_reminder {
+            ui.add(
+                egui::TextEdit::singleline(&mut view.settings.game.rare_beast_keywords)
+                    .char_limit(128)
+                    .desired_width(ui.available_width())
+                    .hint_text("专属源兽，神器源兽，稀有源兽"),
+            );
+            ui.weak("关键词用逗号分隔，留空使用上面三项。只匹配源兽名称。");
+        }
         ui.collapsing("查看未启用的旧版配置", |ui| {
             ui.weak("以下值仅用于迁移，当前不会触发游戏内操作。");
             let g = &view.settings.game;
             for (label, value) in [
-                ("继承进化后回位", g.restore),
                 ("进化后设置精英", g.auto_elite),
-                ("同步背包码", g.sync_evolved_packages),
-                ("稀有源兽提醒", g.rare_reminder),
                 ("背包 H5 模型", g.backpack_hd),
-                ("桌宠", view.settings.display.pet_enabled),
             ] {
                 ui.label(format!("{label} · 旧配置{}", if value { "已勾选" } else { "未勾选" }));
             }

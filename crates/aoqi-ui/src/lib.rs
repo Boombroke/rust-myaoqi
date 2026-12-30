@@ -256,6 +256,7 @@ mod tests {
                 frame_time_avg_ms: 16.4,
                 frame_time_p95_ms: 17.8,
                 frame_time_p99_ms: 19.2,
+                present: Default::default(),
                 ram_slope_mb_per_min: 0.4,
                 ram_slope_samples: 20,
                 gpu_textures: 186,
@@ -338,6 +339,7 @@ mod tests {
                     total_wins: 6,
                     consecutive_failures: 0,
                     headless_active: false,
+                    ride_id: None,
                     last_message: "第 3 次挑战进行中".to_owned(),
                     recovered_from_checkpoint: true,
                 },
@@ -1246,6 +1248,44 @@ mod tests {
         });
         full_output.textures_delta.clear();
         (full_output, actions)
+    }
+
+    #[test]
+    fn lineup_and_ride_controls_emit_only_requested_actions() {
+        for (tab, label, expected) in [
+            (PanelTab::Queue, "已耗尽 · 补 1 次", UiAction::ChargeRide { ride_id: 77, count: 1 }),
+            (PanelTab::Other, "补 2 次", UiAction::ChargeRide { ride_id: 77, count: 2 }),
+            (PanelTab::Battle, "记录进化前阵容", UiAction::RecordBeforeEvolution),
+            (PanelTab::Battle, "读取并核对变化", UiAction::CompareAfterEvolution),
+        ] {
+            let ctx = Context::default();
+            let mut app = AoqiUiApp::new();
+            let mut fx = TestFixture::rich();
+            fx.settings.display.panel_tab = tab;
+            fx.automation.queue.state = QueueRunState::Failed;
+            fx.automation.queue.ride_id = Some(77);
+            fx.world.rides.insert(77, if tab == PanelTab::Queue { 0 } else { 498 });
+            fx.world.rides_observed_ms = aoqi_telemetry::unix_millis();
+            app.state.ride_selected_id = 77;
+            app.state.detached_control_window = true;
+            app.state.lineup_sub_tab = crate::state::LineupSubTab::Manage;
+            if expected == UiAction::CompareAfterEvolution {
+                app.state.evolution_record = Some("1 位 #42".into());
+            }
+            let (w, h) = (424., 1300.);
+            let _ = tool_frame(&ctx, &mut fx, &mut app, default_input(w, h));
+            let (out, actions) = tool_frame(&ctx, &mut fx, &mut app, default_input(w, h));
+            assert!(actions.is_empty());
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let point = t.visual_bounding_rect().center();
+                    s.clip_rect.contains(point).then_some(point)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("{tab:?} missing {label}"));
+            let (_, actions) = tool_frame(&ctx, &mut fx, &mut app, click_at(pos, w, h));
+            assert_eq!(actions, vec![expected]);
+        }
     }
 
     #[test]

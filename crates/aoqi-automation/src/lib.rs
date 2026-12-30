@@ -15,6 +15,7 @@
 pub mod battle_analyzer;
 pub mod daily;
 pub mod error;
+pub mod evolution;
 pub mod hub;
 pub mod queue;
 mod story;
@@ -448,7 +449,16 @@ mod tests {
 
             match action {
                 DailyStepAction::WaitEvent { expected_cmd, .. } => {
-                    let pkt = make_xt(&expected_ext, &expected_cmd, json!({"ok": true}), 1000);
+                    let data = match expected_cmd.as_str() {
+                        "1015_2A" | "1015_2B" => json!({"leagueId": 1}),
+                        "39_0" => json!({"info": {"signedToday": 1}}),
+                        "1008_20170623_dt_0" => json!({"active": 90}),
+                        "16_24_A" => json!({"chances": 2}),
+                        "62_1" => json!({"mails": []}),
+                        "6_0" => json!({"tl": [{"tid": 1, "s": 1}]}),
+                        _ => json!({"ok": true}),
+                    };
+                    let pkt = make_xt(&expected_ext, &expected_cmd, data, 1000);
                     assert!(engine.on_packet(&pkt));
                 }
                 DailyStepAction::SendXt { ext, .. } => {
@@ -614,6 +624,89 @@ mod tests {
         q.on_battle_summary(&missing, &[]);
         assert_eq!(q.snapshot().state, QueueRunState::Failed);
         assert!(q.step().is_none());
+    }
+
+    #[test]
+    fn imported_and_recorded_stages_cannot_replay_manual_writes() {
+        for target in ["RideExtension/ride_charge", "ShopExtension/cultivation_shop_buy",
+            "UserExtension/2_1_12", "PJXExtension/2_2_11"] {
+            let mut q = QueueScheduler::in_memory();
+            let mut stage = QueueStage::new("误录", GrindAction::Run, target);
+            q.start(QueueConfig { stages: vec![stage.clone()], ..Default::default() });
+            assert!(q.step().is_none());
+            assert_eq!(q.snapshot().state, QueueRunState::Failed);
+            let (ext, cmd) = target.split_once('/').unwrap();
+            stage.target_code = "test".into();
+            stage.recorded_ext = Some(ext.into());
+            stage.recorded_cmd = Some(cmd.into());
+            q.start(QueueConfig { stages: vec![stage], ..Default::default() });
+            assert!(q.step().is_none());
+        }
+    }
+
+    #[test]
+    fn configured_lineup_requires_current_positions_and_rejects_stale_or_failed_refresh() {
+        let dir = temp_test_dir("queue_live_lineup");
+        let hub = AutomationHub::new(&dir, dir.join("replays"), Logger::in_memory());
+        let mut stage = QueueStage::new("阵容核对", GrindAction::Run, "test");
+        let now = aoqi_telemetry::unix_millis();
+        let reply = |ps, ts| make_xt("PJXExtension", "2_2_10", json!({
+            "fis":{"cfid":2,"fl":[{"id":2,"ps":ps}]}
+        }), ts);
+        let saved = world::formation_from_reply(&reply("42#-1#51", now)).unwrap();
+        stage.formation_name = Some(saved.name.clone());
+        hub.add_formation(saved).unwrap();
+        hub.start_queue(QueueConfig { stages: vec![stage], ..Default::default() });
+        assert!(hub.queue_needs_lineup());
+        for packet in [
+            reply("42#-1#51", now - 31_000),
+            reply("42#51", now - 900),
+            reply("51#-1#42", now - 800),
+        ] {
+            hub.observe_packet(&packet);
+            hub.resume_queue();
+            assert!(hub.step_queue().is_none());
+        }
+        hub.observe_packet(&reply("42#-1#51", now - 100));
+        hub.observe_packet(&make_xt("PJXExtension", "2_2_10", json!({"success":false}), now - 10));
+        hub.observe_packet(&reply("42#-1#51", now - 100));
+        hub.resume_queue();
+        assert!(hub.step_queue().is_none());
+        hub.observe_packet(&reply("42#-1#51", now));
+        hub.resume_queue();
+        assert!(hub.step_queue().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_queue_needs_fresh_ride_list_and_never_charges_on_its_own() {
+        let dir = temp_test_dir("queue_ride");
+        let hub = AutomationHub::new(&dir, dir.join("replays"), Logger::in_memory());
+        let mut stage = QueueStage::new("试跑", GrindAction::Run, "test");
+        stage.repeat = 3;
+        hub.start_queue(QueueConfig {
+            stages: vec![stage], ride_id: 77, auto_ride_charge: true, ..Default::default()
+        });
+        assert_eq!(hub.queue_ride_target(), Some(77));
+        assert!(hub.step_queue().is_none());
+        let now = aoqi_telemetry::unix_millis();
+        let rides = |balance, ts| make_xt("RideExtension", "ride_list",
+            json!({"rides":[{"id":77,"charges":balance},{"id":88,"charges":22}]}), ts);
+        hub.observe_packet(&rides(4, now - 40_000));
+        hub.resume_queue();
+        assert!(hub.step_queue().is_none());
+        hub.observe_packet(&rides(0, now - 20));
+        hub.resume_queue();
+        assert!(hub.step_queue().is_none());
+        assert!(hub.queue_snapshot().last_message.contains("已耗尽"));
+        hub.observe_packet(&rides(3, now - 10));
+        hub.resume_queue();
+        assert!(hub.step_queue().is_some());
+        hub.observe_packet(&make_xt("BattleExtension", "1019_1_0", json!({}), now - 5));
+        hub.on_queue_battle_result(true);
+        assert!(hub.step_queue().is_none());
+        assert_eq!(hub.queue_snapshot().total_runs, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1221,7 +1314,7 @@ mod tests {
         assert_eq!(hub.daily_snapshot().total, 1);
         assert_eq!(hub.next_daily_action().unwrap().0, DailyItemId::Sign);
         assert_eq!(hub.arm_daily_reply(), Some(5_000));
-        let mut query = make_xt("LeagueExtension", "1015_2A", json!({"ok":true}), 1);
+        let mut query = make_xt("LeagueExtension", "1015_2A", json!({"leagueId":2}), 1);
         hub.observe_packet(&query);
         assert!(hub.next_daily_action().is_none(), "stale reply must not wake the job");
         query.timestamp_ms = aoqi_telemetry::unix_millis();
@@ -1304,7 +1397,14 @@ mod tests {
             let ext = aoqi_protocol::infer_extension_from_cmd(cmd);
             assert!(!engine.on_packet(&make_xt(ext, cmd, json!({}), t)));
             assert!(!engine.on_packet(&make_xt(ext, cmd, json!({"ok":true}), t+timeout)));
-            let payload = if i == 2 { json!({"ok":true, "signed":false}) } else { json!({"ok":true}) };
+            if i != 1 {
+                assert!(!engine.on_packet(&make_xt(ext, cmd, json!({"ok": true}), t)));
+            }
+            let payload = match i {
+                0 => json!({"leagueId":2}),
+                1 => json!({"ok":true}),
+                _ => json!({"ok":true, "signed":true, "data":{"isSigned":false}}),
+            };
             assert!(engine.on_packet(&make_xt(ext, cmd, payload, t)));
         }
         assert!(!engine.snapshot().active);

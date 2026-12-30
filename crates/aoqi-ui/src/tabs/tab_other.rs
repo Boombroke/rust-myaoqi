@@ -21,6 +21,45 @@ pub fn draw(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    ui.collapsing("服饰、昵称卡和技能特效", |ui| {
+        ui.weak("从这个账号的缓存中选择同版本资源。影响本机所有使用相同资源的角色，保存后下次加载生效。");
+        if secondary_button(ui, palette, "扫描本地资源").clicked() {
+            actions.push(UiAction::ScanVisualAssets);
+        }
+        for (k, family) in ["服饰素材", "昵称卡", "技能特效"].iter().enumerate() {
+            let [src, dst] = &mut view.settings.game.local_visual_pairs[k];
+            let groups = state.local_assets.as_ref().map(|g| g[k].as_slice()).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(*family);
+                let ids = |items: Vec<u32>, value: &mut u32, ui: &mut Ui, key| {
+                    let prev = *value;
+                    egui::ComboBox::from_id_salt((family,key)).width(78.)
+                        .selected_text(if prev == 0 { "选择".into() } else { format!("#{prev}") })
+                        .show_ui(ui, |ui| {
+                            for id in items { ui.selectable_value(value, id, format!("#{id}")); }
+                        });
+                    *value != prev
+                };
+                if !groups.is_empty() {
+                    let mut sources: Vec<_> = groups.iter().flatten().copied().collect();
+                    sources.sort_unstable();
+                    sources.dedup();
+                    if ids(sources, src, ui, 0) { *dst = 0; }
+                    ui.label("→");
+                    let mut targets: Vec<_> = groups.iter().filter(|g| g.contains(src))
+                        .flatten().copied().filter(|id| *id != *src).collect();
+                    targets.sort_unstable();
+                    targets.dedup();
+                    ids(targets, dst, ui, 1);
+                } else if *src > 0 {
+                    ui.label(format!("#{src} → #{dst}"));
+                } else if state.local_assets.is_some() {
+                    ui.weak("缺少同版本资源");
+                }
+                if *src > 0 && ui.small_button("还原").clicked() { *src = 0; *dst = 0; }
+            });
+        }
+    });
     // 1. 改模系统 (战斗改模 / 背包改模 / 同步改模通灵兽 / MYMODEL 改模码)
     card(ui, palette, Some("本地外观替换"), None, |ui| {
         let g = &mut view.settings.game;
@@ -144,40 +183,34 @@ pub fn draw(
     // 2. 灵骑充能 & 源兽转换
     card(ui, palette, Some("灵骑充能 · 源兽转换"), None, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("待充能灵骑 ID").size(11.0).color(palette.text_secondary));
-            ui.add(DragValue::new(&mut state.ride_selected_id).range(1..=999));
+            ComboBox::from_id_salt("charge_ride")
+                .selected_text(if view.world.rides.contains_key(&state.ride_selected_id) {
+                    format!("灵骑 #{}", state.ride_selected_id)
+                } else { "选择灵骑".into() })
+                .show_ui(ui, |ui| {
+                    if view.world.rides.is_empty() { ui.weak("请先刷新灵骑"); }
+                    for (id, balance) in &view.world.rides {
+                        ui.selectable_value(&mut state.ride_selected_id, *id, format!("#{id} · 余 {balance} 次"));
+                    }
+                });
             if mini_action_button(ui, palette, "刷新灵骑").clicked() {
                 actions.push(UiAction::RefreshRides);
             }
         });
-        if let Some(remaining)=view.world.rides.get(&state.ride_selected_id) {
-            ui.label(format!("最近同步的剩余次数 {remaining}"));
+        if let Some(remaining) = view.world.recent_ride_balance(state.ride_selected_id, aoqi_telemetry::unix_millis()) {
+            ui.label(format!("剩余 {remaining} / 500 次 · 可能消耗经验和卡牌"));
+            ui.horizontal_wrapped(|ui| {
+                let max = 500 - remaining;
+                for count in [1, 10, max].into_iter().collect::<std::collections::BTreeSet<_>>() {
+                    if count == 0 || count > max { continue; }
+                    if secondary_button(ui, palette, &format!("补 {count} 次")).clicked() {
+                        actions.push(UiAction::ChargeRide { ride_id: state.ride_selected_id, count });
+                    }
+                }
+            });
+        } else {
+            ui.weak("请刷新并选择灵骑，次数有效期为 30 秒。");
         }
-        ui.label(
-            RichText::new("使用经验池和卡牌，最多补至 500 次")
-                .size(10.0)
-                .color(palette.text_muted),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if secondary_button(ui, palette, "充能 1 次").clicked() {
-                actions.push(UiAction::ChargeRide {
-                    ride_id: state.ride_selected_id,
-                    count: 1,
-                });
-            }
-            if secondary_button(ui, palette, "充能 10 次").clicked() {
-                actions.push(UiAction::ChargeRide {
-                    ride_id: state.ride_selected_id,
-                    count: 10,
-                });
-            }
-            if primary_button(ui, palette, "充能 MAX").clicked() {
-                actions.push(UiAction::ChargeRide {
-                    ride_id: state.ride_selected_id,
-                    count: 500,
-                });
-            }
-        });
 
         ui.add_space(5.0);
         const BEAST_MODES: [&str; 3] = ["源兽转换", "五连猎神使", "五十连猎神使"];

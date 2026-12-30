@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Feedback {
     pending: Vec<Pending>,
-    pub formation_input: Option<String>,
+    rare_beasts: aoqi_automation::world::RareBeastMonitor,
+    pub lineup_request: Option<super::lineup::LineupRequest>,
+    pub evolution_record: Option<aoqi_automation::evolution::ActiveTeam>,
+    pub queue_checks_due: bool,
     last_notice: Option<Instant>,
 }
 
@@ -27,6 +30,10 @@ fn object(data: &Value) -> Option<&serde_json::Map<String, Value>> {
 }
 
 impl Feedback {
+    pub fn waiting(&self, ext: &str, cmd: &str) -> bool {
+        self.pending.iter().any(|p| p.ext == ext && p.cmd == cmd)
+    }
+
     fn submit(
         &mut self,
         label: &str,
@@ -36,7 +43,7 @@ impl Feedback {
         send: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.pending.iter().any(|p| p.ext == ext && p.cmd == cmd),
+            !self.waiting(ext, cmd),
             "同类请求正在等待回包，请勿重复提交"
         );
         anyhow::ensure!(self.pending.len() < 16, "待确认操作过多，请稍候");
@@ -79,7 +86,11 @@ impl Feedback {
             .pending
             .iter()
             .position(|p| !connected || now >= p.deadline)?;
-        let label = self.pending.remove(i).label;
+        let pending = self.pending.remove(i);
+        if pending.ext == "PJXExtension" && pending.cmd == "2_2_10" {
+            self.lineup_request = None;
+        }
+        let label = pending.label;
         let why = if connected { "超时" } else { "连接中断" };
         Some(format!("{label} · {why}，结果未知，未自动重试"))
     }
@@ -128,23 +139,27 @@ impl ClientRuntime {
     }
     pub fn observe_feedback(&mut self, packet: &XtPacket) {
         if let Some(mut message) = self.feedback.observe(packet) {
+            if packet.ext == "RideExtension" && packet.cmd == "ride_charge" {
+                if !self.feedback.waiting("RideExtension", "ride_list") {
+                    self.submit_action("刷新灵骑", "RideExtension", "ride_list", serde_json::json!({}));
+                }
+                message.push_str("，请核对刷新后的剩余次数");
+            }
             if packet.cmd == "2_2_10" && packet.ext == "PJXExtension" {
-                if let Some(before) = self.feedback.formation_input.take() {
-                    if let Some(spec) = aoqi_automation::world::formation_from_reply(packet) {
-                        let state = &mut self.ui_app.state;
-                        if state.formation_code_input == before {
-                            state.formation_code_input =
-                                aoqi_protocol::encode_formation_code(&spec);
-                            state.parsed_formation_preview = Some(spec);
-                            self.mark_tool_window_dirty();
-                            message = "当前阵容已载入预览，保存前请核对站位".into();
-                        } else {
-                            message = "已收到阵容，保留了你刚编辑的内容".into();
-                        }
-                    }
+                if let Some(request) = self.feedback.lineup_request.take() {
+                    message = self.handle_lineup_reply(request, packet);
+                    self.mark_tool_window_dirty();
                 }
             }
             self.show_toast(message);
+        }
+        if self.settings.game.rare_reminder {
+            if let Some(message) = self.feedback.rare_beasts.observe(packet, &self.settings.game.rare_beast_keywords) {
+                self.show_toast(format!("源兽新增 · {message}"));
+                self.mark_tool_window_dirty();
+            }
+        } else {
+            self.feedback.rare_beasts = Default::default();
         }
         if self.ui_app.state.red_packet_listening
             && self.feedback.chat_notice(packet, Instant::now())
@@ -156,6 +171,11 @@ impl ClientRuntime {
         }
     }
     pub fn expire_feedback(&mut self, now: Instant, connected: bool) {
+        if !connected {
+            self.clear_evolution_record();
+            self.feedback.lineup_request = None;
+            self.feedback.rare_beasts = Default::default();
+        }
         if let Some(message) = self.feedback.expire(now, connected) {
             self.show_toast(message);
         }

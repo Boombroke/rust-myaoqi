@@ -65,6 +65,8 @@ pub enum UiAction {
     ImportLegacyIni(String),
 
     // --- Resources, Cultivation & Exchange Center (资源) ---
+    PreviewBattleCard,
+    ScanVisualAssets,
     RefreshResources,
     ExportResourceLogsCsv,
     ClearResourceLogs,
@@ -149,6 +151,9 @@ pub enum UiAction {
 
     // --- Lineup, Formation Codes, Bag Codes & Strategy (阵容) ---
     ReadLiveFormation,
+    RecordBeforeEvolution,
+    CompareAfterEvolution,
+    ClearEvolutionRecord,
     ParseFormationCode(String),
     CopyFormationCode(FormationSpec),
     ApplyFormation(String),
@@ -164,6 +169,7 @@ pub enum UiAction {
     // --- Story Tasks (剧情) ---
     RefreshStoryTasks,
     RunStoryTasks(Vec<i64>),
+    ContinueStoryTask { task_id: i64, step: i64 },
     CancelStoryTasks,
     AdvanceStoryTaskStep(i64),
 
@@ -208,6 +214,7 @@ pub enum UiAction {
 /// Status of the current root movie. A texture alone does not establish readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageLoad {
+    Closed,
     Loading,
     Ready,
     Failed,
@@ -424,6 +431,8 @@ pub struct UiState {
     pub applied_theme: Option<ThemeKind>,
     pub dev_mode: bool,
     pub compact_mode: bool,
+    pub battle_card: Option<(std::time::Instant, [Option<(egui::TextureId,egui::Vec2)>; 2], String)>,
+    pub local_assets: Option<[Vec<Vec<u32>>; 3]>,
     pub stage_fill_mode: bool,
     pub fullscreen_cinema: bool,
     /// When `true`, automation & settings render in a separate detached OS window,
@@ -441,6 +450,8 @@ pub struct UiState {
     // Tab 2: Resources (资源)
     pub resource_category: ResourceCategory,
     pub resource_search: String,
+    pub resource_page: usize,
+    pub resource_log_page: usize,
     pub cultivation_target: u32,
     pub selected_shop: ExchangeShopId,
     pub shop_buy_count: u32,
@@ -478,6 +489,7 @@ pub struct UiState {
     pub parsed_formation_preview: Option<FormationSpec>,
     pub formation_search: String,
     pub bag_preset_name_input: String,
+    pub evolution_record: Option<String>,
     pub strategy_stage_search: String,
     pub strategy_only_usable: bool,
     pub selected_replay_index: usize,
@@ -544,6 +556,8 @@ impl UiState {
             applied_theme: None,
             dev_mode: false,
             compact_mode: false,
+            battle_card: None,
+            local_assets: None,
             stage_fill_mode: false,
             fullscreen_cinema: false,
             detached_control_window: false,
@@ -557,6 +571,8 @@ impl UiState {
 
             resource_category: ResourceCategory::All,
             resource_search: String::new(),
+            resource_page: 0,
+            resource_log_page: 0,
             cultivation_target: 55_000,
             selected_shop: ExchangeShopId::Alliance,
             shop_buy_count: 1,
@@ -590,6 +606,7 @@ impl UiState {
             parsed_formation_preview: None,
             formation_search: String::new(),
             bag_preset_name_input: "常用背包".to_owned(),
+            evolution_record: None,
             strategy_stage_search: String::new(),
             strategy_only_usable: false,
             selected_replay_index: 0,
@@ -617,7 +634,7 @@ impl UiState {
             model_code_input: String::new(),
             model_rules_for_bag: false,
             model_import_overwrite: false,
-            ride_selected_id: 1,
+            ride_selected_id: 0,
             beast_convert_mode: 0,
             pending_clothes_confirm: None,
             alliance_member_search: String::new(),

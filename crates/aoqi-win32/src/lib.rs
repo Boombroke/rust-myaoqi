@@ -14,6 +14,8 @@
 mod ffi;
 
 pub mod dialogs;
+#[cfg(windows)]
+pub mod layered;
 pub mod dpapi;
 pub mod job;
 pub mod process;

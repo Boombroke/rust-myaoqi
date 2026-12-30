@@ -95,6 +95,8 @@ pub struct StoryRunSnapshot {
     pub total: usize,
     pub confirmed: usize,
     pub message: String,
+    /// A confirmed transition on a single task, eligible for a new user decision.
+    pub follow_up: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,8 +117,11 @@ pub struct WorldSnapshot {
     pub mails: Vec<MailItem>,
     pub materials: BTreeMap<String, u64>,
     pub shop_offers: Vec<ShopOffer>,
+    /// Parsed server listings. A listing alone is not authorization to buy.
+    pub shop_listings: Vec<ShopListing>,
     pub queried_player: Option<(String, String)>,
     pub rides: BTreeMap<u32, u32>,
+    pub rides_observed_ms: u64,
     pub material_changes: Vec<ResourceChangeEntry>,
     pub alliance_members: Vec<AllianceMemberPower>,
     pub cultivation_results: Vec<CultivationCheckEntry>,
@@ -124,6 +129,15 @@ pub struct WorldSnapshot {
     pub arena_weekly_active: Option<u32>,
     pub active_daily_points: Option<u32>,
     pub last_battle: Option<BattleSummary>,
+}
+
+impl WorldSnapshot {
+    pub fn recent_ride_balance(&self, id: u32, now: u64) -> Option<u32> {
+        if id == 0 || self.rides_observed_ms == 0 || now.checked_sub(self.rides_observed_ms)? > 30_000 {
+            return None;
+        }
+        self.rides.get(&id).copied().filter(|&n| n <= 500)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -173,6 +187,23 @@ pub struct AutomationStatusSnapshot {
     pub queue: QueueRuntimeSnapshot,
 }
 
+/// Main window queue.present submissions. Includes repeated frames, excludes
+/// the detached console. This cannot measure physical monitor scan-out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresentStats {
+    pub interval_count: u32,
+    pub elapsed_ms: f32,
+    pub present_fps: f32,
+    pub output_fps: f32,
+    pub swf_fps: f32,
+    pub p95_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
+    pub over_50_ms: u32,
+    pub over_100_ms: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetrySnapshot {
@@ -189,6 +220,7 @@ pub struct TelemetrySnapshot {
     pub frame_time_avg_ms: f32,
     pub frame_time_p95_ms: f32,
     pub frame_time_p99_ms: f32,
+    pub present: PresentStats,
     pub ram_slope_mb_per_min: f32,
     #[serde(default)]
     pub ram_slope_samples: u32,
@@ -289,6 +321,17 @@ pub fn format_duration_secs(total: u64) -> String {
     } else {
         format!("{m:02}:{s:02}")
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShopListing {
+    pub shop: crate::ExchangeShopId,
+    pub item_id: u32,
+    pub name: String,
+    pub currency: String,
+    pub price: u32,
+    pub remaining: u32,
+    pub observed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

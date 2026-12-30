@@ -67,7 +67,11 @@ pub struct WorldStateStore {
     arena: Option<ArenaInfo>,
     sign_in: Option<SignInInfo>,
     live_formation: Option<FormationSpec>,
+    lineup_watermark_ms: u64,
+    lineup_verified: bool,
+    ride_watermark_ms: u64,
     material_order: VecDeque<String>,
+    shop_watermarks: std::collections::HashMap<aoqi_protocol::ExchangeShopId, u64>,
     // Only inbound inventory balances can satisfy an inventory-increase stop.
     // Pair the count with a sequence number, even for unchanged balances.
     inventory_samples: std::collections::BTreeMap<String, (u64, u64)>,
@@ -84,6 +88,38 @@ impl WorldStateStore {
         self.inventory_samples.get(key).copied()
     }
 
+    pub(crate) fn discard_rides(&mut self, timestamp_ms: u64) {
+        self.ride_watermark_ms = self.ride_watermark_ms.max(timestamp_ms);
+        self.snapshot.rides.clear();
+        self.snapshot.rides_observed_ms = 0;
+    }
+
+    pub(crate) fn discard_lineup(&mut self, timestamp_ms: u64) {
+        self.lineup_watermark_ms = self.lineup_watermark_ms.max(timestamp_ms);
+        self.lineup_verified = false;
+        self.live_formation = None;
+        self.snapshot.cultivation_results.clear();
+    }
+
+    pub(crate) fn recent_lineup(&self, now: u64) -> Option<&FormationSpec> {
+        if !self.lineup_verified || now.checked_sub(self.lineup_watermark_ms)? > 30_000 {
+            return None;
+        }
+        self.live_formation.as_ref()
+    }
+
+    pub(crate) fn ride_balance(&self, id: u32, now: u64) -> Option<u32> {
+        self.snapshot.recent_ride_balance(id, now)
+    }
+
+    pub(crate) fn consume_ride_quote(&mut self, id: u32, count: u32, before: u32, now: u64) -> bool {
+        if self.ride_balance(id, now) != Some(before) || count == 0 || count > 500 - before {
+            return false;
+        }
+        self.discard_rides(now);
+        true
+    }
+
     /// Consume a server packet. Outbound commands are not evidence of game state.
     pub fn observe_packet(&mut self, pkt: &XtPacket) -> WorldUpdateKind {
         if pkt.direction != aoqi_protocol::PacketDirection::Inbound {
@@ -94,6 +130,54 @@ impl WorldStateStore {
 
         let payload = unwrap_payload_object(&pkt.params);
 
+        if pkt.ext == "PJXExtension" && pkt.cmd == "2_2_10" {
+            if pkt.timestamp_ms < self.lineup_watermark_ms {
+                return WorldUpdateKind::Ignored;
+            }
+            let next = formation_from_reply(pkt);
+            self.lineup_verified = next.as_ref().is_some_and(|spec| explicit_positions(pkt, spec));
+            if self.live_formation != next {
+                self.snapshot.cultivation_results.clear();
+            }
+            self.live_formation = next;
+            self.lineup_watermark_ms = pkt.timestamp_ms;
+        }
+
+        if pkt.cmd == "1019_1_0" || (pkt.ext == "RideExtension" && pkt.cmd == "ride_charge") {
+            self.discard_rides(pkt.timestamp_ms);
+        }
+        if pkt.cmd == "ride_list" {
+            if pkt.ext != "RideExtension" || pkt.timestamp_ms <= self.ride_watermark_ms {
+                return WorldUpdateKind::Ignored;
+            }
+            self.discard_rides(pkt.timestamp_ms);
+            if let Some(rides) = payload.and_then(parse_ride_balances) {
+                self.snapshot.rides = rides;
+                self.snapshot.rides_observed_ms = pkt.timestamp_ms;
+            }
+            return WorldUpdateKind::InventoryOrPlayer;
+        }
+
+        // A failed refresh must not leave a previous purchase authorization
+        // usable. Arena and welfare queries also carry non-shop data.
+        if let Some(shop) = aoqi_protocol::ExchangeShopId::ALL.iter().copied().find(|shop| {
+            let (ext, query, _) = shop.xt_extension_and_query();
+            pkt.ext == ext && pkt.cmd == query
+        }) {
+            if self.shop_watermarks.get(&shop).is_some_and(|t| pkt.timestamp_ms <= *t) {
+                return WorldUpdateKind::Ignored;
+            }
+            self.invalidate_shop(Some(shop), pkt.timestamp_ms);
+            let Some(obj) = payload else { return WorldUpdateKind::Ignored; };
+            if crate::daily::is_rejected(obj) { return WorldUpdateKind::Ignored; }
+            if let Some(items) = obj.get("goods").or_else(|| obj.get("items")) {
+                if let Some(items) = items.as_array() {
+                    self.update_shop(shop, items, pkt.timestamp_ms);
+                }
+                return WorldUpdateKind::InventoryOrPlayer;
+            }
+        }
+
         // Query results for another player, shop listings and chat attachments
         // must never mutate this player's inventory, identity or stop criteria.
         if let Some(obj) = payload {
@@ -103,36 +187,7 @@ impl WorldStateStore {
                     .zip(read_string(obj,&["name","nickname","nickName"]));
                 return WorldUpdateKind::InventoryOrPlayer;
             }
-            if pkt.cmd == "ride_list" {
-                if let Some(list)=obj.get("rides").and_then(Value::as_array) {
-                    self.snapshot.rides=list.iter().filter_map(Value::as_object)
-                        .filter_map(|e| Some((read_u32(e,&["ride_id","id"])?, read_u32(e,&["charges","remaining"])?)))
-                        .take(500).collect();
-                }
-                return WorldUpdateKind::InventoryOrPlayer;
-            }
             if pkt.ext.to_ascii_lowercase().contains("chat") { return WorldUpdateKind::Ignored; }
-            if let Some(shop) = aoqi_protocol::ExchangeShopId::ALL.iter().copied().find(|shop| {
-                let (ext, query, _) = shop.xt_extension_and_query();
-                pkt.ext == ext && pkt.cmd == query
-            }) {
-                if let Some(items) = obj.get("goods").or_else(||obj.get("items")).and_then(Value::as_array) {
-                    self.snapshot.shop_offers.retain(|offer| offer.shop != shop);
-                    for item in items.iter().filter_map(Value::as_object).take(200) {
-                        let (Some(item_id),Some(price),Some(remaining)) = (
-                            read_u32(item,&["item_id","id"]),read_u32(item,&["price"]),read_u32(item,&["remaining"])
-                        ) else {continue;};
-                        if aoqi_protocol::SHOP_CATALOG_ITEMS.iter().any(|entry| entry.shop==shop && entry.id==item_id
-                            && item.get("name").and_then(Value::as_str)==Some(entry.name)
-                            && item.get("currency").and_then(Value::as_str)==Some(shop.currency_label_zh())) {
-                            self.snapshot.shop_offers.push(aoqi_protocol::ShopOffer {
-                                shop,item_id,price,remaining,observed_ms:pkt.timestamp_ms,
-                            });
-                        }
-                    }
-                    return WorldUpdateKind::InventoryOrPlayer;
-                }
-            }
         }
 
         // Always passively harvest player currency/login/materials hints if present.
@@ -254,14 +309,7 @@ impl WorldStateStore {
             }
         }
 
-        if pkt.ext == "PJXExtension" && pkt.cmd == "2_2_10" {
-            let next = formation_from_reply(pkt);
-            if self.live_formation != next {
-                self.snapshot.cultivation_results.clear();
-            }
-            self.live_formation = next;
-            touched_misc = true;
-        }
+        touched_misc |= pkt.ext == "PJXExtension" && pkt.cmd == "2_2_10";
 
         if pkt.ext == "LeagueExtension" || pkt.cmd.starts_with("league_") {
             if let Some(obj) = payload {
@@ -290,9 +338,55 @@ impl WorldStateStore {
         &self.snapshot.tasks
     }
 
+    pub(crate) fn invalidate_shop(&mut self, shop: Option<aoqi_protocol::ExchangeShopId>, now: u64) {
+        for id in aoqi_protocol::ExchangeShopId::ALL {
+            if shop.is_none_or(|s| s == id) {
+                let prev = self.shop_watermarks.entry(id).or_default();
+                *prev = (*prev).max(now);
+            }
+        }
+        self.snapshot.shop_offers.retain(|o| shop.is_some_and(|s| s != o.shop));
+        self.snapshot.shop_listings.retain(|o| shop.is_some_and(|s| s != o.shop));
+    }
+
+    fn update_shop(&mut self, shop: aoqi_protocol::ExchangeShopId, items: &[Value], observed_ms: u64) {
+        let mut seen = std::collections::HashSet::new();
+        let mut duplicate = std::collections::HashSet::new();
+        for item in items.iter().take(200).filter_map(Value::as_object) {
+            let Some(item_id) = read_u32(item, &["item_id", "id"]) else { continue };
+            if !seen.insert(item_id) {
+                duplicate.insert(item_id);
+                continue;
+            }
+            if crate::daily::is_rejected(item) { continue; }
+            let (Some(name), Some(currency), Some(price), Some(remaining)) = (
+                item.get("name").and_then(Value::as_str),
+                item.get("currency").and_then(Value::as_str),
+                read_u32(item, &["price"]),
+                read_u32(item, &["remaining"]),
+            ) else { continue };
+            if name.trim().is_empty() || name.len() > 256 || currency.trim().is_empty() || currency.len() > 128 {
+                continue;
+            }
+            self.snapshot.shop_listings.push(aoqi_protocol::ShopListing {
+                shop, item_id, name: name.into(), currency: currency.into(), price, remaining, observed_ms,
+            });
+            if items.len() <= 200 && currency == shop.currency_label_zh()
+                && aoqi_protocol::SHOP_CATALOG_ITEMS.iter().any(|entry|
+                    entry.shop == shop && entry.id == item_id && entry.name == name && entry.price == price)
+            {
+                self.snapshot.shop_offers.push(aoqi_protocol::ShopOffer {
+                    shop, item_id, price, remaining, observed_ms,
+                });
+            }
+        }
+        self.snapshot.shop_offers.retain(|o| o.shop != shop || !duplicate.contains(&o.item_id));
+        self.snapshot.shop_listings.retain(|o| o.shop != shop || !duplicate.contains(&o.item_id));
+    }
+
     pub(crate) fn take_shop_offer(&mut self, item:&aoqi_protocol::ShopCatalogItem, count:u32, now:u64) -> bool {
         let valid=self.snapshot.shop_offers.iter().any(|offer| offer.matches(item,count,now));
-        self.snapshot.shop_offers.retain(|offer| offer.shop!=item.shop || offer.item_id!=item.id);
+        self.invalidate_shop(Some(item.shop), now);
         valid
     }
 
@@ -467,19 +561,10 @@ impl WorldStateStore {
             .and_then(Value::as_object)
             .unwrap_or(obj);
 
-        let mut signed_today = read_bool(
-            source,
-            &[
-                "signed",
-                "signed_today",
-                "signedToday",
-                "isSigned",
-                "isSign",
-                "hasSigned",
-                "todaySign",
-                "signState",
-            ],
-        );
+        if [obj, source].iter().any(|o| o.get("ret").is_some_and(|v| v != 0 && v != "0")) {
+            return false;
+        }
+        let mut signed_today = crate::daily::sign_in_confirmed(obj);
         let sign_days = read_u32(
             source,
             &[
@@ -508,10 +593,10 @@ impl WorldStateStore {
 
         let ack_ok = read_bool(source, &["ok", "success"]).unwrap_or(false)
             || read_i64(source, &["ret", "code", "errCode"]) == Some(0);
-        if signed_today.is_none() && cmd == "39_1" && (ack_ok || source.is_empty()) {
+        if signed_today.is_none() && cmd == "39_1" && ack_ok {
             signed_today = Some(true);
         }
-        if gift_claimed.is_none() && cmd == "39_2" && (ack_ok || source.is_empty()) {
+        if gift_claimed.is_none() && cmd == "39_2" && ack_ok {
             gift_claimed = Some(true);
         }
 
@@ -1080,18 +1165,7 @@ impl WorldStateStore {
                         let Some(item_obj) = item.as_object() else {
                             continue;
                         };
-                        let kind_num = read_u32(item_obj, &["type", "kind", "itemType", "t"]);
-                        let id_num = read_u32(item_obj, &["id", "itemId", "item_id", "i"]);
-                        let resolved_name = match (kind_num, id_num) {
-                            (Some(k), Some(i)) => {
-                                lookup_mypura_item(k, i).map(|(n, _)| n.to_owned())
-                            }
-                            _ => None,
-                        };
-                        let name = resolved_name
-                            .or_else(|| read_string(item_obj, &["name", "key", "id", "itemId"]));
-                        let qty = read_u64(item_obj, &["count", "num", "amount", "qty"]);
-                        if let (Some(name), Some(qty)) = (name, qty) {
+                        if let Some((name, qty, _)) = material_row(item_obj) {
                             self.record_inventory(key, name, qty);
                             changed = true;
                         }
@@ -1103,6 +1177,115 @@ impl WorldStateStore {
 
         changed
     }
+}
+
+fn material_row(row: &Map<String, Value>) -> Option<(String, u64, Option<u32>)> {
+    let kind = read_u32(row, &["type", "kind", "itemType", "t"]);
+    let id = read_u32(row, &["id", "itemId", "item_id", "i"]);
+    let name = kind.zip(id)
+        .and_then(|(k, i)| lookup_mypura_item(k, i).map(|(n, _)| n.to_owned()))
+        .or_else(|| read_string(row, &["name", "key", "id", "itemId"]))?;
+    let qty = read_u64(row, &["count", "num", "amount", "qty"])?;
+    Some((name, qty, id))
+}
+
+/// Session-local balances. Several different item IDs have the same catalog
+/// name, so changes must be compared by ID as well as display name.
+#[derive(Default)]
+pub struct RareBeastMonitor {
+    balances: std::collections::HashMap<(String, Option<u32>), (u64, u64)>,
+}
+
+impl RareBeastMonitor {
+    pub fn observe(&mut self, pkt: &XtPacket, keywords: &str) -> Option<String> {
+        if pkt.direction != aoqi_protocol::PacketDirection::Inbound
+            || !matches!((pkt.ext.as_str(), pkt.cmd.as_str()),
+                ("MaterialExtension", "3_0" | "3_1" | "3_2")
+                | ("UserExtension", "2_1_10") | ("SourceBeastExtension", "beast_list"))
+        {
+            return None;
+        }
+        let obj = unwrap_payload_object(&pkt.params)?;
+        if crate::daily::is_rejected(obj) { return None; }
+        let nested = ["user", "player", "role", "data", "info"].iter()
+            .find_map(|k| obj.get(*k)?.as_object());
+        let mut samples = std::collections::BTreeMap::new();
+        let mut record = |name: String, qty: u64, id: Option<u32>| {
+            if name.len() > 192 || !name.contains("源兽") || samples.len() >= MAX_WORLD_MATERIALS {
+                return;
+            }
+            samples.entry((name, id)).and_modify(|old| {
+                if *old != Some(qty) { *old = None; }
+            }).or_insert(Some(qty));
+        };
+        for source in std::iter::once(obj).chain(nested) {
+            if crate::daily::is_rejected(source) { return None; }
+            for field in ["materials", "inventory", "bag", "items"] {
+                if field == "items" && pkt.ext == "SourceBeastExtension" { continue; }
+                match source.get(field) {
+                    Some(Value::Object(entries)) => {
+                        for (key, value) in entries {
+                            if let Some(qty) = value_as_u64(value) {
+                                record(key.clone(), qty, None);
+                            }
+                        }
+                    }
+                    Some(Value::Array(entries)) => {
+                        for row in entries.iter().filter_map(Value::as_object) {
+                            if !crate::daily::is_rejected(row) {
+                                if let Some((name, qty, id)) = material_row(row) {
+                                    record(name, qty, id);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let keywords = if keywords.trim().is_empty() { "专属源兽,神器源兽,稀有源兽" } else { keywords };
+        let mut gains = Vec::new();
+        for (key, qty) in samples {
+            let Some(qty) = qty else { continue };
+            if self.balances.get(&key).is_some_and(|&(_, ts)| ts >= pkt.timestamp_ms) { continue; }
+            if self.balances.len() >= MAX_WORLD_MATERIALS && !self.balances.contains_key(&key) { continue; }
+            let Some((before, _)) = self.balances.insert(key.clone(), (qty, pkt.timestamp_ms)) else { continue };
+            let (name, id) = key;
+            if qty > before && keywords.split([',', '，', '、']).take(32)
+                .map(str::trim).any(|k| !k.is_empty() && name.contains(k))
+            {
+                let id = id.map(|n| format!("#{n}")).unwrap_or_default();
+                gains.push(format!("{name}{id} +{}（现有 {qty}）", qty - before));
+            }
+        }
+        if gains.is_empty() { return None; }
+        let more = gains.len().saturating_sub(2);
+        gains.truncate(2);
+        if more > 0 { gains.push(format!("另有 {more} 项")); }
+        Some(gains.join("、"))
+    }
+}
+
+fn parse_ride_balances(obj: &Map<String, Value>) -> Option<std::collections::BTreeMap<u32, u32>> {
+    let list = obj.get("rides")?.as_array()?;
+    if crate::daily::is_rejected(obj) || list.len() > 500 {
+        return None;
+    }
+    let mut rides = std::collections::BTreeMap::new();
+    for row in list {
+        let row = row.as_object()?;
+        let field = |keys: &[&str]| {
+            let value = read_u32(row, keys)?;
+            keys.iter().all(|key| !row.contains_key(*key) || read_u32(row, &[*key]) == Some(value))
+                .then_some(value)
+        };
+        let id = field(&["ride_id", "id"])?;
+        let balance = field(&["charges", "remaining"])?;
+        if id == 0 || balance > 500 || rides.insert(id, balance).is_some() {
+            return None;
+        }
+    }
+    Some(rides)
 }
 
 pub(crate) fn unwrap_payload_object(params: &Value) -> Option<&Map<String, Value>> {
@@ -1309,6 +1492,23 @@ pub fn formation_from_reply(pkt: &XtPacket) -> Option<FormationSpec> {
     Some(spec)
 }
 
+/// A partial flattened reply may still be previewed, but must not authorize
+/// running a queue or changing a saved team based on inferred positions.
+pub fn explicit_positions(pkt: &XtPacket, spec: &FormationSpec) -> bool {
+    let Some(obj) = unwrap_payload_object(&pkt.params) else { return false; };
+    if pkt.timestamp_ms == 0 { return false; }
+    if let Some(fis) = obj.get("fis") {
+        return fis.as_object().and_then(|f| read_u32(f, &["cfid", "fid"])).is_some_and(|id| id > 0);
+    }
+    let Some(pets) = obj.get("pets").and_then(Value::as_array) else { return false; };
+    read_u32(obj, &["formId", "fid"]).is_some_and(|id| id > 0)
+        && pets.len() == spec.slots.len()
+        && pets.iter().zip(&spec.slots).all(|(pet, slot)| {
+            pet.as_object().and_then(|p| read_u32(p, &["pos", "slot", "slot_index"]))
+                == Some(u32::from(slot.slot_index))
+        })
+}
+
 /// Parses an official Aoqi `PJXExtension/2_2_10` formation list packet
 /// (`{"fis":{"cfid":17,"fl":[{"id":1,"lv":10,"ps":"-1#2523#...","p":400025},...]}}`
 /// or a flattened `{"formId":1,"pets":[...]}` structure) into a [`FormationSpec`]
@@ -1316,9 +1516,11 @@ pub fn formation_from_reply(pkt: &XtPacket) -> Option<FormationSpec> {
 fn parse_pjx_live_formation(obj: &Map<String, Value>) -> Option<FormationSpec> {
     if let Some(fis) = obj.get("fis").and_then(Value::as_object) {
         let active_id = read_u32(fis, &["cfid", "fid"])?;
-        let chosen = fis.get("fl")?.as_array()?.iter()
+        let mut active = fis.get("fl")?.as_array()?.iter()
             .filter_map(Value::as_object)
-            .find(|f| read_u32(f, &["id"]) == Some(active_id))?;
+            .filter(|f| read_u32(f, &["id"]) == Some(active_id));
+        let chosen = active.next()?;
+        if active_id == 0 || active.next().is_some() { return None; }
 
         let fid = read_u32(chosen, &["id"]).unwrap_or(active_id);
         let level = read_u32(chosen, &["lv"]).unwrap_or(1);
@@ -1391,6 +1593,95 @@ mod inventory_tests {
     }
 
     #[test]
+    fn rare_beast_increases_require_inbound_inventory_and_a_matching_previous_id() {
+        let mut monitor = RareBeastMonitor::default();
+        let mut first = pkt("MaterialExtension", "3_0", json!({"items":[
+            {"type":24, "id":12, "count":3}, {"type":24, "id":13, "count":80},
+            {"type":24, "id":10, "count":0}
+        ]}));
+        assert!(monitor.observe(&first, "").is_none());
+        first.timestamp_ms += 1;
+        first.cmd = "3_1".into();
+        first.params = json!({"items":[{"type":24,"id":13,"count":70},{"type":24,"id":12,"count":3}]});
+        assert!(monitor.observe(&first, "").is_none());
+        first.timestamp_ms += 1;
+        first.cmd = "3_2".into();
+        first.params = json!({"items":[{"type":24,"id":12,"count":5},{"type":24,"id":10,"count":1}]});
+        first.direction = PacketDirection::Outbound;
+        assert!(monitor.observe(&first, "").is_none());
+        first.direction = PacketDirection::Inbound;
+        first.params["ok"] = json!(false);
+        assert!(monitor.observe(&first, "").is_none());
+        first.params["ok"] = json!(true);
+        let msg = monitor.observe(&first, "").unwrap();
+        assert!(msg.contains("专属源兽#12 +2") && msg.contains("神器源兽宝宝#10 +1"));
+        assert!(monitor.observe(&first, "").is_none());
+        first.timestamp_ms -= 1;
+        first.params = json!({"items":[{"type":24,"id":12,"count":100}]});
+        assert!(monitor.observe(&first, "").is_none());
+        let mut next_profile = RareBeastMonitor::default();
+        assert!(next_profile.observe(&first, "").is_none());
+    }
+
+    #[test]
+    fn rare_beast_custom_keywords_do_not_consider_other_players_shops_or_generic_goods() {
+        let mut monitor = RareBeastMonitor::default();
+        let mut bag = pkt("UserExtension", "2_1_10", json!({"data":{"bag":{"高级源兽宝宝":2,"金币":10}}}));
+        assert!(monitor.observe(&bag, "高级，金币").is_none());
+        bag.timestamp_ms += 1;
+        bag.params = json!({"data":{"bag":{"高级源兽宝宝":3,"金币":11}}});
+        assert!(monitor.observe(&bag, "").is_none());
+        bag.timestamp_ms += 1;
+        bag.params = json!({"data":{"bag":{"高级源兽宝宝":5,"金币":16}}});
+        for (ext, cmd) in [("UserExtension","query_player_info"),("LeagueExtension","league_shop_info"),("ChatExtension","msg")] {
+            let mut other = bag.clone();
+            other.ext = ext.into();
+            other.cmd = cmd.into();
+            assert!(monitor.observe(&other, "高级，金币").is_none());
+        }
+        let msg = monitor.observe(&bag, "高级，金币").unwrap();
+        assert!(msg.contains("高级源兽宝宝 +2") && !msg.contains("金币"));
+    }
+
+    #[test]
+    fn ride_balance_cannot_be_replayed_or_spent_twice() {
+        let mut world = WorldStateStore::new();
+        let mut p = pkt("RideExtension", "ride_list", json!({"rides":[{"ride_id":77,"remaining":498}]}));
+        world.observe_packet(&p);
+        assert_eq!(world.ride_balance(77, 499), None);
+        assert_eq!(world.ride_balance(77, 30_501), None);
+        assert!(!world.consume_ride_quote(77, 3, 498, 501));
+        assert!(!world.consume_ride_quote(77, 1, 97, 501));
+        assert!(!world.consume_ride_quote(78, 1, 498, 501));
+        assert!(world.consume_ride_quote(77, 2, 498, 501));
+        world.observe_packet(&p);
+        assert!(!world.consume_ride_quote(77, 2, 498, 502));
+        p.timestamp_ms = 504;
+        p.direction = PacketDirection::Outbound;
+        world.observe_packet(&p);
+        assert_eq!(world.ride_balance(77, 505), None);
+        p.direction = PacketDirection::Inbound;
+        p.ext = "ChatExtension".into();
+        world.observe_packet(&p);
+        assert_eq!(world.ride_balance(77, 505), None);
+        p.ext = "RideExtension".into();
+        world.observe_packet(&p);
+        assert_eq!(world.ride_balance(77, 505), Some(498));
+        for data in [
+            json!({"ok":false, "rides":[{"id":77,"charges":2}]}),
+            json!({"rides":[{"id":77,"charges":1},{"id":77,"charges":3}]}),
+            json!({"rides":[{"id":77,"ride_id":99,"charges":1}]}),
+            json!({"rides":[{"id":77,"charges":1},{"id":88}]}),
+            json!({"rides":[{"id":77,"charges":501}]}),
+        ] {
+            p.timestamp_ms += 1;
+            p.params = data;
+            world.observe_packet(&p);
+            assert!(world.snapshot.rides.is_empty());
+        }
+    }
+
+    #[test]
     fn current_lineup_never_substitutes_a_different_preset_or_wraps_positions() {
         let mut p = pkt("PJXExtension","2_2_10",json!({"fis":{"cfid":2,"fl":[
             {"id":1,"ps":"123#456","p":900},{"id":2,"ps":"-1#-1","p":0}]}}));
@@ -1415,6 +1706,37 @@ mod inventory_tests {
         assert_eq!(world.snapshot.rides[&42],7);
         world.observe_packet(&pkt("ChatExtension","msg",json!({"items":{"x":999}})));
         assert!(world.snapshot.materials.is_empty());
+    }
+
+    #[test]
+    fn unknown_goods_are_read_only_and_old_quotes_cannot_be_replayed() {
+        let mut world = WorldStateStore::new();
+        let item = SHOP_CATALOG_ITEMS[0];
+        let (ext, cmd, _) = item.shop.xt_extension_and_query();
+        let known = json!({"id":item.id,"name":item.name,"price":item.price,
+            "currency":item.shop.currency_label_zh(),"remaining":1});
+        let unknown = json!({"id":9999,"name":"test","price":1,"currency":"test","remaining":2});
+        let mut valid = pkt(ext, cmd, json!({"goods":[known, unknown]}));
+        world.observe_packet(&valid);
+        assert_eq!(world.snapshot.shop_listings.len(), 2);
+        assert_eq!(world.snapshot.shop_offers.len(), 1);
+        assert!(world.take_shop_offer(&item, 1, 501));
+        world.observe_packet(&valid);
+        assert!(!world.take_shop_offer(&item, 1, 502));
+        valid.timestamp_ms = 503;
+        world.observe_packet(&valid);
+        let mut duplicate = pkt(ext, cmd, json!({"goods":[known, known]}));
+        duplicate.timestamp_ms = 504;
+        world.observe_packet(&duplicate);
+        assert!(world.snapshot.shop_offers.is_empty());
+        assert!(world.snapshot.shop_listings.is_empty());
+        valid.timestamp_ms = 505;
+        world.observe_packet(&valid);
+        let mut err = pkt(ext, cmd, json!({"ok":false}));
+        err.timestamp_ms = 506;
+        world.observe_packet(&err);
+        assert!(world.snapshot.shop_offers.is_empty());
+        assert!(world.snapshot.shop_listings.is_empty());
     }
 
     #[test]

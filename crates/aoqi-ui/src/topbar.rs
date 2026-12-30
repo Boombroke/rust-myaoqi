@@ -53,7 +53,10 @@ pub fn draw_topbar(
                         } else {
                             palette.text_primary
                         }),
-                );
+                ).on_hover_ui(|ui| {
+                    ui.strong("主窗口帧表现");
+                    ui.label(pacing_text(view.telemetry));
+                });
 
                 // 2. Active account pill (auto-compacts on narrow windows to prevent collisions)
                 if show_account {
@@ -416,6 +419,18 @@ fn draw_speed_pill(
         });
 }
 
+fn pacing_text(t: &aoqi_protocol::TelemetrySnapshot) -> String {
+    let p = &t.present;
+    if p.interval_count == 0 {
+        return "等待游戏窗口呈现连续帧".to_owned();
+    }
+    format!(
+        "近 {:.1} 秒 · {} 个呈现间隔\n主窗口提交 {:.1} FPS · 舞台更新 {:.1} FPS · SWF 重绘 {:.1} FPS\n呈现间隔 P95 {:.1} / P99 {:.1} / 最长 {:.1} ms\n超过 50 ms 共 {} 次，其中超过 100 ms 共 {} 次\n按主窗口提交时间统计，包含重复帧，无法测量显示器实际刷新",
+        p.elapsed_ms / 1000.0, p.interval_count, p.present_fps, p.output_fps, p.swf_fps,
+        p.p95_ms, p.p99_ms, p.max_ms, p.over_50_ms, p.over_100_ms
+    )
+}
+
 fn draw_telemetry_pill(
     ui: &mut Ui,
     palette: &ThemePalette,
@@ -482,15 +497,14 @@ fn draw_telemetry_pill(
     };
 
     let tooltip = format!(
-        "私有内存 {} MB (软限 {} MB / 硬限 {} MB)\n工作集 {} MB · 内存斜率 {}\n合成帧率 {:.1} FPS · SWF 重绘 {:.1} FPS\n最近 120 帧内的引擎耗时 Avg {:.1} / P95 {:.1} / P99 {:.1} ms\n输出分辨率 {}\nGPU 纹理 {} 张 ({} MB)\n状态 {}",
+        "私有内存 {} MB (软限 {} MB / 硬限 {} MB)\n工作集 {} MB · 内存斜率 {}\n{}\n最近 120 帧内的引擎耗时 Avg {:.1} / P95 {:.1} / P99 {:.1} ms\n输出分辨率 {}\nGPU 纹理 {} 张 ({} MB)\n状态 {}",
         mem_str,
         view.settings.memory.soft_limit_mb,
         view.settings.memory.hard_limit_mb,
         format_mb(t.memory.working_set_bytes),
         if t.ram_slope_samples < 10 { "采样中".to_owned() }
         else { format!("{:+.1} MB/min ({slope_tag})", t.ram_slope_mb_per_min) },
-        t.fps,
-        t.swf_fps,
+        pacing_text(t),
         t.frame_time_avg_ms,
         t.frame_time_p95_ms,
         t.frame_time_p99_ms,

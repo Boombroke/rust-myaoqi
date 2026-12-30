@@ -1,5 +1,4 @@
-//! Tab 5 — 活动 (1:1 aligned with MyPura 2.0.1:
-//! 「精灵」挑战直达与一键入队 · 「周活」每周常驻活动与脚本 · 「特殊活动」砸金蛋/访客福袋/排位脚本/星神猎取/聊天红包).
+//! Activity catalog, single submissions and local chat notifications.
 
 use aoqi_protocol::{
     check_ranked_fairplay_guard, SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
@@ -60,9 +59,12 @@ pub fn draw(
     });
     ui.add_space(6.0);
 
+    if !view.automation.socket_connected {
+        ui.colored_label(palette.text_secondary, "离线可查看目录、准备队列。进入服务器后可提交请求。");
+    }
     match state.activity_sub_tab {
-        ActivitySubTab::Spirit => draw_spirit_activities(ui, palette, state, actions),
-        ActivitySubTab::Weekly => draw_weekly_activities(ui, palette, state, actions),
+        ActivitySubTab::Spirit => draw_spirit_activities(ui, palette, state, view, actions),
+        ActivitySubTab::Weekly => draw_weekly_activities(ui, palette, state, view, actions),
         ActivitySubTab::Special => draw_special_activities(ui, palette, state, view, actions),
     }
 }
@@ -71,9 +73,11 @@ fn draw_spirit_activities(
     ui: &mut Ui,
     palette: &ThemePalette,
     state: &mut UiState,
+    view: &UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("精灵活动"), None, |ui| {
+        ui.weak("活动开放情况以游戏为准。加入队列后默认停用，请先核对关卡与消耗。");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.activity_spirit_search)
@@ -106,10 +110,10 @@ fn draw_spirit_activities(
                         ui.label(RichText::new(entry.name).size(12.0).strong().color(palette.text_primary));
                         tag_badge(ui, palette.accent, entry.category);
                     });
-                    ui.label(RichText::new(entry.desc).size(10.5).color(palette.text_secondary));
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, palette, "打开精灵活动").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled_ui(view.automation.socket_connected, |ui|
+                            primary_button(ui, palette, "提交活动请求").clicked()).inner {
                             actions.push(UiAction::OpenActivityEntry {
                                 id: entry.id.to_owned(),
                                 name: entry.name.to_owned(),
@@ -139,9 +143,11 @@ fn draw_weekly_activities(
     ui: &mut Ui,
     palette: &ThemePalette,
     state: &mut UiState,
+    view: &UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
     card(ui, palette, Some("每周活动"), None, |ui| {
+        ui.weak("每次只提交一项查询。最新状态和可领取内容请在游戏内核对。");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.activity_weekly_search)
@@ -174,7 +180,8 @@ fn draw_weekly_activities(
                         ui.label(RichText::new(entry.name).size(12.0).strong().color(palette.text_primary));
                         tag_badge(ui, palette.secondary_accent, entry.category);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if mini_action_button(ui, palette, "打开活动").clicked() {
+                            if ui.add_enabled_ui(view.automation.socket_connected, |ui|
+                                mini_action_button(ui, palette, "查询").clicked()).inner {
                                 actions.push(UiAction::OpenActivityEntry {
                                     id: entry.id.to_owned(),
                                     name: entry.name.to_owned(),
@@ -184,7 +191,14 @@ fn draw_weekly_activities(
                             }
                         });
                     });
-                    ui.label(RichText::new(entry.desc).size(10.5).color(palette.text_secondary));
+                    let latest = match entry.id {
+                        "timeliness_daily" => view.world.active_daily_points.map(|v| format!("最近同步的活跃积分 {v}")),
+                        "arena_weekly" => view.world.arena_weekly_active.map(|v| format!("最近同步的周活跃 {v}")),
+                        _ => None,
+                    };
+                    if let Some(latest) = latest {
+                        ui.label(RichText::new(latest).size(11.5).color(palette.text_secondary));
+                    }
                 });
             ui.add_space(4.0);
         }
@@ -204,12 +218,13 @@ fn draw_special_activities(
     // 1. 砸金蛋
     card(ui, palette, Some("砸金蛋"), None, |ui| {
         ui.label(
-            RichText::new("一次处理今日剩余免费次数；有冷却时等待结束后自动继续。不购买次数、不付费复活、不自动兑换代币。")
+            RichText::new("仅提交一次免费砸蛋请求。剩余次数、冷却和奖励请在游戏内核对。")
                 .size(10.5)
                 .color(palette.text_secondary),
         );
         ui.add_space(4.0);
-        if primary_button(ui, palette, "完成今日砸蛋").clicked() {
+        if ui.add_enabled_ui(view.automation.socket_connected, |ui|
+            primary_button(ui, palette, "请求免费砸蛋一次").clicked()).inner {
             actions.push(UiAction::RunGoldenEgg);
         }
     });
@@ -219,7 +234,7 @@ fn draw_special_activities(
     // 2. 访客福袋 / 集卡分享领取
     card(ui, palette, Some("访客福袋"), None, |ui| {
         ui.label(
-            RichText::new("粘贴集卡活动分享链接，核验后领取当前可用福袋。")
+            RichText::new("仅检查分享链接的格式和官网域名。提交后请在游戏内核对领取结果。")
                 .size(10.5)
                 .color(palette.text_secondary),
         );
@@ -231,7 +246,8 @@ fn draw_special_activities(
                     .desired_width(input_w)
                     .hint_text("在这里粘贴官网活动的分享链接"),
             );
-            if primary_button(ui, palette, "核验并领取").clicked() {
+            if ui.add_enabled_ui(view.automation.socket_connected && !state.gift_share_url_input.trim().is_empty(), |ui|
+                primary_button(ui, palette, "提交领取").clicked()).inner {
                 actions.push(UiAction::ClaimGuestGiftBag(
                     state.gift_share_url_input.trim().to_owned(),
                 ));
@@ -262,12 +278,12 @@ fn draw_special_activities(
         });
         let guard = check_ranked_fairplay_guard(view.world.arena_rank_label.as_deref(), weekly);
         ui.label(
-            RichText::new("PS: 为保证PVP公平，传说段位及以上(排位当周活跃奖章已满)的用户无法使用脚本。")
+            RichText::new("未同步段位与周活跃、段位含「传说」或周活跃达到 100 时，不能提交匹配。")
                 .size(10.0)
                 .color(palette.warning),
         );
         ui.add_space(3.0);
-        ui.add_enabled_ui(guard.is_ok() && view.world.arena_rank_label.is_some() && weekly.is_some(), |ui| {
+        ui.add_enabled_ui(view.automation.socket_connected && guard.is_ok() && view.world.arena_rank_label.is_some() && weekly.is_some(), |ui| {
             if secondary_button(ui, palette, "提交一次匹配").clicked() {
                 actions.push(UiAction::RequestRankedMatch);
             }
@@ -281,16 +297,18 @@ fn draw_special_activities(
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("金币限制").size(11.0).color(palette.text_secondary));
+                ui.label(RichText::new("金币参数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut state.star_hunt_gold_limit).range(0..=999_999_999));
                 ui.end_row();
-                ui.label(RichText::new("停止编号").size(11.0).color(palette.text_secondary));
+                ui.label(RichText::new("目标编号").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut state.star_hunt_stop_id).range(0..=999_999));
                 ui.end_row();
             });
         ui.add_space(4.0);
+        ui.colored_label(palette.warning, "只提交一次请求。尚未确认服务器是否执行金币上限或按编号停止。");
         ui.horizontal_wrapped(|ui| {
-            if primary_button(ui, palette, "提交猎星请求").clicked() {
+            let ready = view.automation.socket_connected && state.star_hunt_gold_limit > 0 && state.star_hunt_stop_id > 0;
+            if ui.add_enabled_ui(ready, |ui| primary_button(ui, palette, "提交猎星请求").clicked()).inner {
                 actions.push(UiAction::RequestStarHunt {
                     gold_limit: state.star_hunt_gold_limit,
                     stop_id: state.star_hunt_stop_id,
@@ -300,7 +318,8 @@ fn draw_special_activities(
         ui.label(RichText::new("本地提醒仅匹配聊天中的“红包”字样，不自动领取。").size(11.5).color(palette.text_secondary));
         ui.horizontal_wrapped(|ui| {
             let on=state.red_packet_listening;
-            if (if on { danger_button(ui, palette, "停止提醒") } else { secondary_button(ui,palette,"开启红包提醒") }).clicked() {
+            if ui.add_enabled_ui(on || view.automation.socket_connected, |ui|
+                (if on { danger_button(ui, palette, "停止提醒") } else { secondary_button(ui,palette,"开启红包提醒") }).clicked()).inner {
                 actions.push(UiAction::ToggleRedPacketListen(!on));
             }
             ui.label(format!("已提醒 {} 次",state.red_packet_count));

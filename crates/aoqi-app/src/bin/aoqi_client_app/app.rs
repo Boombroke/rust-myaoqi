@@ -43,6 +43,8 @@ use super::capture::capture_composite_png;
 use super::external_page::ExternalPage;
 #[path = "window_scale.rs"]
 mod window_scale;
+#[path = "frame_pacing.rs"]
+mod frame_pacing;
 use window_scale::WindowSizing;
 use super::input::{
     ruffle_cursor_to_egui, window_pos_to_stage, window_pos_to_stage_clamped,
@@ -435,6 +437,8 @@ impl ApplicationHandler for ClientApp {
             .is_some_and(|tw| tw.window.id() == window_id)
         {
             rt.handle_tool_window_event(event);
+        } else if rt.companion.as_ref().is_some_and(|pet| pet.window.id() == window_id) {
+            rt.companion_input(event);
         }
     }
 
@@ -488,6 +492,8 @@ pub struct ClientRuntime {
     // 5. egui_winit State
     // 6. winit Window (HWND destroyed LAST!)
     pub tool_window: Option<ToolWindowRuntime>,
+    pub(super) card_images: [Option<egui::TextureHandle>; 2],
+    pub(super) companion: Option<super::companion::Companion>,
     pub engine: Option<AoqiFlashEngine>,
     pub egui_renderer: egui_wgpu::Renderer,
     pub surface: wgpu::Surface<'static>,
@@ -590,6 +596,8 @@ pub struct ClientRuntime {
     pub high_res_timer: Option<aoqi_win32::HighResTimerGuard>,
     pub eco_qos_throttled: bool,
     pub frame_times_ms: VecDeque<f32>,
+    frame_pacing: frame_pacing::FramePacing,
+    log_frame_pacing: bool,
     pub ram_slope_window: VecDeque<(f64, f64)>,
     pub mouse_pos: PhysicalPosition<f64>,
     pub modifiers: Modifiers,
@@ -842,6 +850,8 @@ impl ClientRuntime {
 
         let mut rt = Self {
             tool_window: None,
+            companion: None,
+            card_images: [None, None],
             window,
             hwnd,
             descriptors,
@@ -937,6 +947,9 @@ impl ClientRuntime {
             high_res_timer,
             eco_qos_throttled: false,
             frame_times_ms: VecDeque::with_capacity(128),
+            frame_pacing: Default::default(),
+            log_frame_pacing: crate::perf_xray_enabled()
+                || std::env::var_os("AOQI_FRAME_PACING").is_some_and(|s| s == "1"),
             ram_slope_window: VecDeque::with_capacity(128),
             mouse_pos: PhysicalPosition::new(0.0, 0.0),
             modifiers: Modifiers::default(),
@@ -1008,6 +1021,8 @@ impl ClientRuntime {
     }
 
     pub fn start_or_restart_engine(&mut self, is_restart: bool) {
+        self.frame_pacing.reset();
+        self.frame_times_ms.clear();
         self.sync_visual_rules();
         self.reset_web_login();
         if is_restart {
@@ -1111,6 +1126,8 @@ impl ClientRuntime {
     }
 
     pub fn reset_profile_view(&mut self) {
+        self.card_images = [None, None];
+        self.ui_app.state.evolution_record = None;
         self.external_page = None;
         self.feedback = Default::default();
         self.saved_replays.clear();
@@ -1167,6 +1184,7 @@ impl ClientRuntime {
 
     pub fn sync_visual_rules(&self) {
         let game = &self.settings.game;
+        self.cache.set_local_visual_pairs(game.local_visual_pairs);
         self.cache.set_visual_rules(
             game.model_rules.iter().filter(|_| game.model_battle).map(|r| (r.source_id,r.target_id)),
             game.bag_transmog_rules.iter().filter(|_| game.model_bag).map(|r| (r.source_id,r.target_id)),
@@ -2291,6 +2309,16 @@ impl ClientRuntime {
 
         let now = Instant::now();
 
+        self.sync_companion(event_loop, now);
+        if self.ui_app.state.battle_card.as_ref().is_some_and(|(end, _, _)| *end <= now) {
+            self.ui_app.state.battle_card = None;
+            self.ui_dirty = true;
+        }
+        if self.ui_app.state.battle_card.is_none() && self.card_images.iter().any(Option::is_some) {
+            self.card_images = [None, None];
+            self.ui_dirty = true;
+        }
+
         // Expire transient toast cleanly.
         if let Some((_, expires_at)) = &self.toast {
             if now >= *expires_at {
@@ -2327,12 +2355,15 @@ impl ClientRuntime {
         let minimized = self.is_window_minimized();
         let bg_sleep = minimized && self.settings.performance.background_sleep;
         let headless = self.is_headless_paused();
+        if headless || minimized || self.occluded || self.engine.is_none() {
+            self.frame_pacing.reset();
+        }
         self.sync_automation_eco_throttle();
         self.sync_win11_power_profile(headless || bg_sleep || (self.automation_eco_active && !self.window_focused));
 
         // Tick AoqiFlashEngine on drift-compensated precision 30/60/90/120 FPS schedule.
         let tick_interval = self.desired_tick_interval(headless, bg_sleep);
-        let mut engine_rendered = false;
+        let mut present_due = false;
 
         if now >= self.next_tick_at {
             // Flush any coalesced stage mouse hover before ticking Flash so button hover states stay crisp at 60 Hz!
@@ -2349,8 +2380,8 @@ impl ClientRuntime {
                 let work_t0 = Instant::now();
                 let report = engine.tick_and_render(dt_ms, minimized || self.occluded);
                 let work_ms = work_t0.elapsed().as_secs_f32() * 1000.0;
-                engine_rendered = report.rendered;
-                if report.rendered {
+                present_due = report.present_due;
+                if report.present_due {
                     if self.frame_times_ms.len() >= 120 {
                         self.frame_times_ms.pop_front();
                     }
@@ -2384,7 +2415,7 @@ impl ClientRuntime {
             let dirty_gate = tick_interval.min(Duration::from_millis(14));
             let want_urgent = self.ui_urgent_redraw && since_ui >= urgent_gate;
             let want_dirty = self.ui_dirty && since_ui >= dirty_gate;
-            if engine_rendered || want_urgent || want_dirty || since_ui >= ui_interval {
+            if present_due || want_urgent || want_dirty || since_ui >= ui_interval {
                 self.window.request_redraw();
             }
         }
@@ -2404,9 +2435,8 @@ impl ClientRuntime {
             }
         }
 
-        // Zero-stutter staged post-boot maintenance at 10s & 30s:
-        // Never call EmptyWorkingSet (`trim_current_process_working_set`) during active foreground
-        // gameplay (which evicts 1+ GB to standby and causes huge page-fault stutters!).
+        // Full AVM2 GC and forced heap compaction can stall a foreground battle.
+        // Reserve those for background maintenance or severe memory pressure.
         let uptime_s = now.duration_since(self.started_at).as_secs();
         if !self.post_boot_gc_done && uptime_s >= 10 {
             self.post_boot_gc_done = true;
@@ -2418,23 +2448,23 @@ impl ClientRuntime {
                 }
             }
             if minimized || headless {
-                let _ = aoqi_win32::trim_current_process_working_set();
-            } else {
                 crate::mimalloc_collect_now();
-                let _ = aoqi_win32::compact_current_process_heap();
+                let _ = aoqi_win32::trim_current_process_working_set();
             }
             self.logger.log_src(
                 LogLevel::Info,
                 "memory",
-                "已完成启动期 (10s) 零卡顿闲置 GPU 纹理回收与堆整理",
+                "已完成启动期 (10s) 闲置 GPU 纹理回收",
             );
         }
         if !self.post_boot_deep_gc_done && uptime_s >= 30 {
             self.post_boot_deep_gc_done = true;
             if let Some(engine) = self.engine.as_mut() {
-                // One-time post-boot full AVM2 GC + GPU cache trim to reclaim boot loader burst
-                // without evicting active working set (no EmptyWorkingSet page-fault storm!).
-                engine.trigger_gc();
+                if minimized || headless {
+                    engine.trigger_gc();
+                } else {
+                    engine.soft_maintenance_trim();
+                }
                 if !self.battle_mode_synced_live {
                     if let Ok(note) = engine.apply_battle_mode(self.settings.game.battle_mode.as_u8()) {
                         self.battle_mode_synced_live = true;
@@ -2447,10 +2477,9 @@ impl ClientRuntime {
                 }
             }
             if minimized || headless {
-                let _ = aoqi_win32::trim_current_process_working_set();
-            } else {
                 crate::mimalloc_collect_now();
                 let _ = aoqi_win32::compact_current_process_heap();
+                let _ = aoqi_win32::trim_current_process_working_set();
             }
             self.ram_slope_window.clear();
             self.sample_telemetry_now();
@@ -2945,9 +2974,14 @@ impl ClientRuntime {
         }
     }
 
+    pub(super) fn companion_connected(&self) -> bool {
+        self.cached_automation_snap.socket_connected
+    }
+
     pub(super) fn stage_load(&self) -> StageLoad {
         match &self.engine {
             Some(engine) if engine.last_download_error().is_some() => StageLoad::Failed,
+            Some(engine) if !engine.has_active_socket() && self.bridge.closed_movie_loaded() => StageLoad::Closed,
             Some(engine) if engine.root_movie_loaded() => StageLoad::Ready,
             None if self.engine_state == EngineState::Failed => StageLoad::Failed,
             None if self.engine_state == EngineState::Stopped => StageLoad::Stopped,
@@ -3288,6 +3322,11 @@ impl ClientRuntime {
             self.descriptors.queue.submit(command_buffers);
             self.window.pre_present_notify();
             self.descriptors.queue.present(surface_texture);
+            if !self.is_headless_paused() && !self.occluded && !self.is_window_minimized() {
+                if let Some(engine) = &self.engine {
+                    self.frame_pacing.record(Instant::now(), engine.frame_counts());
+                }
+            }
             let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
             self.egui_present_us_accum += t_pres.elapsed().as_micros() as u64;
             self.egui_frames_accum += 1;
@@ -3330,6 +3369,19 @@ impl ClientRuntime {
         let ram_slope_mb_per_min = compute_ram_slope_mb_per_min(&self.ram_slope_window);
 
         let (frame_avg, frame_p95, frame_p99) = compute_frame_percentiles(&self.frame_times_ms);
+        let present = self.frame_pacing.sample(self.last_telemetry_sample);
+        if self.log_frame_pacing {
+            if let Some(s) = &low_spec {
+                self.logger.log_src(LogLevel::Info, "frame_pacing", format!(
+                    "t={elapsed_s:.1}s focused={} stage={:?} headless={} internal={}x{} output={}x{} quality={} target={} interp={} n={} elapsed_ms={:.0} present_fps={:.1} output_fps={:.1} swf_fps={:.1} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} over_50_ms={} over_100_ms={} engine_work_p95_ms={frame_p95:.2}",
+                    self.window_focused, self.stage_load(), self.is_headless_paused(),
+                    s.internal_width, s.internal_height, s.present_width, s.present_height,
+                    s.effective_quality.as_str(), s.target_fps, s.frame_interp, present.interval_count,
+                    present.elapsed_ms, present.present_fps, present.output_fps, present.swf_fps,
+                    present.p95_ms, present.p99_ms, present.max_ms, present.over_50_ms, present.over_100_ms,
+                ));
+            }
+        }
 
         let snap = TelemetrySnapshot {
             timestamp_ms: unix_millis(),
@@ -3337,8 +3389,9 @@ impl ClientRuntime {
             pid: Some(std::process::id()),
             memory: mem,
             uptime_secs: self.started_at.elapsed().as_secs(),
-            fps: low_spec.as_ref().map_or(0.0, |s| s.estimated_fps),
-            swf_fps: low_spec.as_ref().map_or(0.0, |s| s.swf_fps),
+            fps: present.present_fps,
+            swf_fps: present.swf_fps,
+            present,
             target_fps: low_spec
                 .as_ref()
                 .map_or(self.settings.performance.target_fps, |s| s.target_fps),
@@ -3549,14 +3602,16 @@ impl ClientRuntime {
                     engine.soft_maintenance_trim();
                 }
             }
-            let _ = aoqi_win32::compact_current_process_heap();
+            if severe_over_soft {
+                let _ = aoqi_win32::compact_current_process_heap();
+            }
             self.logger.log_src(
                 LogLevel::Debug,
                 "memory",
                 if severe_over_soft {
                     "私有内存高于软限 +512 MB，已执行无工作集驱逐的 AVM2 GC 与堆整理"
                 } else {
-                    "已执行零卡顿前台增量 GPU 缓存回收与 Win32 堆整理"
+                    "已执行前台增量 GPU 缓存回收"
                 },
             );
         } else {
@@ -3745,7 +3800,7 @@ fn theme_border_rgb(theme: aoqi_protocol::ThemeKind) -> (u8, u8, u8) {
     }
 }
 
-fn extract_hwnd(window: &Window) -> Option<isize> {
+pub(super) fn extract_hwnd(window: &Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),

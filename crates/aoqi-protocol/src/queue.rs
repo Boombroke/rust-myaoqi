@@ -177,8 +177,10 @@ pub struct QueueConfig {
     /// 语音提示: Speak status via Windows SAPI voice synthesis when queue finishes.
     pub speak: bool,
     pub warned: bool,
-    /// 自动补充灵骑 (`auto_ride_charge`)
+    /// Check before each run. Spending always needs a separate confirmation.
     pub auto_ride_charge: bool,
+    /// Zero is intentionally unconfigured for imported presets.
+    pub ride_id: u32,
     /// 医院回血 (`hospital`)
     pub hospital_heal: bool,
     /// 一键送死间隔 (ms)
@@ -205,6 +207,7 @@ impl Default for QueueConfig {
             speak: false,
             warned: false,
             auto_ride_charge: false,
+            ride_id: 0,
             hospital_heal: false,
             suicide_interval_ms: 800,
             suicide_pet_id: 0,
@@ -248,6 +251,8 @@ pub struct QueueRuntimeSnapshot {
     pub total_wins: u32,
     pub consecutive_failures: u32,
     pub headless_active: bool,
+    #[serde(default)]
+    pub ride_id: Option<u32>,
     pub last_message: String,
     pub recovered_from_checkpoint: bool,
 }

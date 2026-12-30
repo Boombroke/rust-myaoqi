@@ -316,14 +316,17 @@ pub fn draw(
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
-                ui.label(RichText::new("灵骑请手动充能").size(12.0).color(palette.text_secondary))
-                    .on_hover_text("未确认充能状态和资源消耗，自动补充暂不可用");
+                ui.add_enabled_ui(!queue_active(q_snap.state), |ui| {
+                    ui.checkbox(&mut view.settings.queue.auto_ride_charge, "灵骑耗尽暂停")
+                        .on_hover_text("每场前读取剩余次数，耗尽或无法确认时暂停。充能需单独确认。");
+                });
                 ui.checkbox(
                     &mut view.settings.queue.hospital_heal,
                     RichText::new("医院回血").size(11.5).color(palette.text_primary),
                 )
                 .on_hover_text("战后前往精灵医院自动恢复血量");
             });
+            ride_controls(ui, palette, q_snap, &mut view.settings.queue, view.world, actions);
         },
     );
 
@@ -682,6 +685,19 @@ pub fn draw(
                                         }
                                     });
                             });
+                            if let Some(name) = stage.formation_name.as_deref() {
+                                if let Some(spec) = view.formations.iter().find(|f| f.name == name) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.weak("每场前核对站位，不符即暂停");
+                                        if q_snap.state != QueueRunState::Running
+                                            && mini_action_button(ui, palette, "应用此阵型").clicked() {
+                                            actions.push(UiAction::ApplyFormation(spec.name.clone()));
+                                        }
+                                    });
+                                } else {
+                                    ui.colored_label(palette.warning, "阵型已移除，请重新选择。");
+                                }
+                            }
                         }
                     });
                 ui.add_space(4.0);
@@ -696,6 +712,52 @@ pub fn draw(
             }
         },
     );
+}
+
+fn queue_active(state: QueueRunState) -> bool {
+    matches!(state, QueueRunState::Running | QueueRunState::Failed | QueueRunState::Paused)
+}
+
+fn ride_controls(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    snapshot: &aoqi_protocol::QueueRuntimeSnapshot,
+    cfg: &mut aoqi_protocol::QueueConfig,
+    world: &aoqi_protocol::WorldSnapshot,
+    actions: &mut Vec<UiAction>,
+) {
+    let active = queue_active(snapshot.state);
+    let Some(id) = (if active { snapshot.ride_id } else { cfg.auto_ride_charge.then_some(cfg.ride_id) }) else {
+        return;
+    };
+    ui.horizontal_wrapped(|ui| {
+        if active {
+            ui.label(format!("灵骑 #{id}"));
+        } else {
+            ComboBox::from_id_salt("queue_ride_id")
+                .selected_text(if id == 0 { "选择灵骑".into() } else { format!("灵骑 #{id}") })
+                .show_ui(ui, |ui| {
+                    if world.rides.is_empty() {
+                        ui.weak("请先刷新灵骑");
+                    }
+                    for (ride, count) in &world.rides {
+                        ui.selectable_value(&mut cfg.ride_id, *ride, format!("#{ride} · 余 {count} 次"));
+                    }
+                });
+        }
+        match world.recent_ride_balance(id, aoqi_telemetry::unix_millis()) {
+            Some(0) if snapshot.state != QueueRunState::Running => {
+                if mini_action_button(ui, palette, "已耗尽 · 补 1 次").clicked() {
+                    actions.push(UiAction::ChargeRide { ride_id: id, count: 1 });
+                }
+            }
+            Some(n) => { ui.label(format!("剩余 {n} 次")); }
+            None => { ui.weak("次数待核对"); }
+        }
+        if snapshot.state != QueueRunState::Running && mini_action_button(ui, palette, "刷新灵骑").clicked() {
+            actions.push(UiAction::RefreshRides);
+        }
+    });
 }
 
 fn draw_single_grind_controls(
@@ -733,7 +795,11 @@ fn draw_single_grind_controls(
         if !snapshot.last_message.is_empty() {
             ui.label(&snapshot.last_message);
         }
-        if matches!(snapshot.state, QueueRunState::Running | QueueRunState::Failed | QueueRunState::Paused) {
+        ride_controls(ui, palette, snapshot, &mut view.settings.queue, view.world, actions);
+        if queue_active(snapshot.state) {
+            if snapshot.state != QueueRunState::Running && primary_button(ui, palette, "继续队列").clicked() {
+                actions.push(UiAction::ResumeQueue);
+            }
             if danger_button(ui, palette, "停止当前队列").clicked() {
                 actions.push(UiAction::CancelQueue);
             }

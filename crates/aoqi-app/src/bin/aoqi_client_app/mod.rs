@@ -1,5 +1,8 @@
 mod profile;
+mod companion;
+mod battle_card;
 mod feedback;
+mod lineup;
 mod external_page;
 pub mod actions;
 pub mod app;

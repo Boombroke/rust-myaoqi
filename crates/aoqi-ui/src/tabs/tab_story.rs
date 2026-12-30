@@ -102,6 +102,17 @@ pub fn draw(
                 ui.colored_label(palette.warning, "日常正在执行，结束后可推进剧情。");
             } else if queue_busy {
                 ui.colored_label(palette.warning, "刷关队列仍在运行或暂停，停止后可推进剧情。");
+            } else if let Some((task_id, step)) = run.follow_up {
+                if view.world.tasks.iter().any(|t| t.story_id() == Some(task_id)
+                    && t.state == Some(1) && t.cur_step_id == Some(step))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("剧情 #{task_id} · 当前步骤 {step}"));
+                        if secondary_button(ui, palette, "继续下一步").clicked() {
+                            actions.push(UiAction::ContinueStoryTask { task_id, step });
+                        }
+                    });
+                }
             }
             ui.horizontal(|ui| {
                 if ui

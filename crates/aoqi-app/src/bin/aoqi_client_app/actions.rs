@@ -21,7 +21,7 @@ use aoqi_ipc::{EngineControlCmd, EngineEvent};
 use aoqi_protocol::{
     check_ranked_fairplay_guard, decode_formation_code, decode_model_rules_code,
     encode_formation_code, encode_model_rules_code, format_mb, validate_furnace_recipe,
-    validate_gift_share_url, AccountProfileSummary, AutomationCommand, BagCodePreset, BattleMode,
+    validate_gift_share_url, AccountProfileSummary, AutomationCommand, BattleMode,
     CommandPriority, CultivationCheckEntry, EngineBackendKind, EngineState, FrameRateTarget,
     GrindAction, PacketDirection, PacketRecordMode, QueueRunState, QueueStage, ResolutionTarget,
     LEGEND_STONE_NAMES, TREASURE_VAULT_MODES,
@@ -419,6 +419,13 @@ impl ClientRuntime {
             }
 
             // --- Resources, Cultivation & Exchange Center (资源) ---
+            UiAction::PreviewBattleCard => {
+                self.show_battle_card("战前预览".into(), true);
+            }
+            UiAction::ScanVisualAssets => {
+                self.ui_app.state.local_assets = Some(self.cache.visual_catalog());
+                self.mark_tool_window_dirty();
+            }
             UiAction::RefreshResources => {
                 self.submit_action("材料", "MaterialExtension", "3_0", json!({}));
                 self.submit_action("背包", "UserExtension", "2_1_10", json!({}));
@@ -458,6 +465,8 @@ impl ClientRuntime {
             }
             UiAction::RefreshShop(shop) => {
                 let (ext, cmd, _) = shop.xt_extension_and_query();
+                self.hub.invalidate_shop(shop);
+                self.ui_snapshots_dirty = true;
                 self.submit_action(shop.label_zh(), ext, cmd, json!({}));
             }
             UiAction::ExchangeShopItem {shop, item_id, item_name, count} => {
@@ -598,6 +607,10 @@ impl ClientRuntime {
                     self.show_toast("请先添加并启用一个阶段".to_owned());
                     return;
                 }
+                if cfg.auto_ride_charge && cfg.ride_id == 0 {
+                    self.show_toast("请先在刷关队列刷新并选择要检查的灵骑".into());
+                    return;
+                }
                 if let Some(stage) = cfg.stages.iter().find(|s| s.enabled && s.recorded_summary().is_none()
                     && (s.target_code.trim().is_empty() || s.target_code == "ArenaExtension/16_24_A")) {
                     self.show_toast(format!("「{}」没有可用的挑战目标，请先录制", stage.name));
@@ -606,7 +619,15 @@ impl ClientRuntime {
                 self.queue_in_flight = None;
                 self.queue_next_step_at = None;
                 self.queue_notified_terminal = false;
+                let show_card = self.settings.game.show_queue_card && !cfg.headless;
                 self.hub.start_queue(cfg);
+                if show_card {
+                    let name = self.hub.queue_snapshot().current_stage_name.unwrap_or_else(|| "刷关队列".into());
+                    if let Some(deadline) = self.show_battle_card(name, false) {
+                        self.queue_next_step_at = Some(deadline);
+                    }
+                }
+                self.feedback.queue_checks_due = true;
                 self.sync_queue_headless();
                 self.show_toast(self.hub.queue_snapshot().last_message);
             }
@@ -622,6 +643,9 @@ impl ClientRuntime {
                 }
                 self.queue_notified_terminal = false;
                 self.hub.resume_queue();
+                if self.queue_in_flight.is_none() {
+                    self.feedback.queue_checks_due = true;
+                }
                 self.sync_queue_headless();
                 self.show_toast(self.hub.queue_snapshot().last_message);
             }
@@ -671,6 +695,10 @@ impl ClientRuntime {
             UiAction::SendStageReset(idx) => {
                 if let Some(stage) = self.settings.queue.stages.get(idx).cloned() {
                     if let (Some(ext), Some(cmd)) = (stage.reset_ext, stage.reset_cmd) {
+                        if aoqi_automation::QueueDirective::requires_manual_action(&ext, &cmd) {
+                            self.show_toast("该操作不能用作重置，请重新录制".into());
+                            return;
+                        }
                         let params = stage.reset_params.unwrap_or_else(|| json!({}));
                         self.submit_action("重置当前关卡", &ext, &cmd, params);
                     } else {
@@ -720,6 +748,7 @@ impl ClientRuntime {
                         Duration::from_millis(suicide_cfg.suicide_interval_ms.clamp(200, 10_000)));
                     self.queue_notified_terminal = false;
                     self.hub.start_queue(suicide_cfg);
+                    self.feedback.queue_checks_due = true;
                     self.show_toast("单次挑战已排队，开始前可停止队列".to_owned());
                 }
             }
@@ -809,9 +838,38 @@ impl ClientRuntime {
 
             // --- Activity (活动) ---
             UiAction::OpenActivityEntry { id, name, ext, cmd } => {
-                self.submit_action(&name, &ext, &cmd, json!({ "activity_id": id }));
+                let matches = |entry: &aoqi_protocol::ActivityCatalogEntry| {
+                    entry.id == id && entry.name == name && entry.ext == ext && entry.cmd == cmd
+                };
+                let challenge = aoqi_protocol::SPIRIT_ACTIVITY_CATALOG.iter().any(matches);
+                if !challenge && !aoqi_protocol::WEEKLY_ACTIVITY_CATALOG.iter().any(matches) {
+                    self.show_toast("活动目录不匹配，未提交".into());
+                    return;
+                }
+                let status = self.hub.status_snapshot();
+                if status.daily.active || status.story.active
+                    || matches!(status.queue.state, QueueRunState::Running | QueueRunState::Paused)
+                {
+                    self.show_toast("日常、剧情或队列尚未结束，请稍后再提交活动请求".into());
+                    return;
+                }
+                if challenge && !self.confirm_cost(&format!("提交一次「{name}」请求？该活动可能开始挑战并消耗次数。")) {
+                    return;
+                }
+                let params = match id.as_str() {
+                    // Match the existing daily activity and arena query shapes.
+                    "timeliness_daily" | "arena_weekly" => json!({}),
+                    _ => json!({ "activity_id": id }),
+                };
+                self.submit_action(&name, &ext, &cmd, params);
             }
             UiAction::EnqueueActivityStage { id, name, ext, cmd } => {
+                if !aoqi_protocol::SPIRIT_ACTIVITY_CATALOG.iter().any(|entry|
+                    entry.id == id && entry.name == name && entry.ext == ext && entry.cmd == cmd)
+                {
+                    self.show_toast("活动目录不匹配，未加入队列".into());
+                    return;
+                }
                 let params=json!({"activity_id":id});
                 if self.settings.queue.stages.iter().any(|stage| stage.recorded_ext.as_ref()==Some(&ext)
                     && stage.recorded_cmd.as_ref()==Some(&cmd) && stage.recorded_params.as_ref()==Some(&params)) {
@@ -860,6 +918,14 @@ impl ClientRuntime {
             }
 
             // --- Lineup, Formation Codes & Bag Codes (阵容) ---
+            UiAction::ApplyPreview { .. } | UiAction::ApplyFormation(_)
+            | UiAction::ApplyBagCode(_) | UiAction::ClearBag
+                if self.hub.queue_snapshot().state == QueueRunState::Running
+                    || self.queue_in_flight.is_some() || self.lineup_write_pending()
+                    || self.feedback.waiting("PJXExtension", "2_2_10")
+                    || self.ui_app.state.record_mode != PacketRecordMode::Idle => {
+                self.show_toast("请先暂停刷关、停止录制并等待当前操作结算".into());
+            }
             UiAction::ParseFormationCode(raw) => match decode_formation_code(&raw) {
                 Ok(spec) => {
                     let count = spec.slots.len();
@@ -884,67 +950,49 @@ impl ClientRuntime {
                     params["chain_mode"] = json!(true);
                 }
                 let label = if chain { "连战布阵" } else { "布阵" };
+                self.hub.discard_lineup();
                 self.submit_action(&format!("{label}「{}」", spec.name), &ext, &cmd, params);
             }
             UiAction::SaveBagCode(name) => {
-                let clean_name = name.trim();
-                if clean_name.is_empty() {
-                    self.show_toast("请输入背包名称，请检查！".to_owned());
-                } else {
-                    let pet_ids: Vec<u32> = self
-                        .hub
-                        .live_formation()
-                        .map(|f| f.slots.iter().map(|s| s.pet_id).collect())
-                        .unwrap_or_default();
-                    if pet_ids.is_empty() || pet_ids.contains(&0) || clean_name.contains('|') {
-                        self.show_toast("需要有效的当前阵容，名称不能包含分隔符 |".into());
-                        return;
-                    }
-                    let code = format!(
-                        "AOQI-BAG|{}|{}",
-                        clean_name,
-                        pet_ids
-                            .iter()
-                            .map(|id| id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                    let entry = BagCodePreset {
-                        name: clean_name.to_owned(),
-                        code,
-                        pet_ids,
-                        updated_at_ms: unix_millis(),
-                    };
-                    if let Some(ex) = self
-                        .settings
-                        .game
-                        .bag_presets
-                        .iter_mut()
-                        .find(|b| b.name == clean_name)
-                    {
-                        *ex = entry;
-                    } else {
-                        self.settings.game.bag_presets.push(entry);
-                    }
-                    match self.profile.save(&self.paths, &self.settings) {
-                        Ok(()) => self.show_toast(format!("背包码「{clean_name}」已保存")),
-                        Err(err) => self.show_toast(format!("写入失败，背包码仅保留在内存中：{err}")),
-                    }
+                let name = name.trim();
+                if name.is_empty() || name.contains('|') || name.chars().any(char::is_control) {
+                    self.show_toast("请填写背包名称，不能包含分隔符 | 或换行".into());
+                    return;
                 }
+                self.request_lineup(super::lineup::LineupRequest::SaveBag(name.to_owned()));
             }
             UiAction::ApplyBagCode(name) => {
-                if let Some(bp) = self.settings.game.bag_presets.iter().find(|b| b.name==name && !b.pet_ids.is_empty() && !b.pet_ids.contains(&0)) {
+                let Some(bp) = self.settings.game.bag_presets.iter().find(|b| b.name == name).cloned() else {
+                    self.show_toast("未找到背包码".into());
+                    return;
+                };
+                if aoqi_protocol::BagCodePreset::from_pets(&bp.name, bp.pet_ids.clone(), bp.updated_at_ms)
+                    .as_ref() != Some(&bp) {
+                    self.show_toast("背包码和精灵编号不一致，请重新保存".into());
+                } else if self.confirm_cost(&format!("确认替换游戏内出战背包？\n{}", bp.code)) {
+                    self.hub.discard_lineup();
                     self.submit_action(&format!("应用背包码「{name}」"),"UserExtension","2_1_11",json!({"pet_ids":bp.pet_ids}));
-                } else { self.show_toast("未找到有效的背包码".into()); }
+                }
             }
             UiAction::ClearBag => {
                 if self.confirm_cost("确认清空当前游戏出战背包？") {
+                    self.hub.discard_lineup();
                     self.submit_action("清空背包","UserExtension","2_1_12",json!({"clear":true}));
                 }
             }
             UiAction::RemoveBagCode(name) => {
-                self.settings.game.bag_presets.retain(|b| b.name != name);
-                self.show_toast("背包码删除成功，已从本设备移除。".to_owned());
+                if !self.confirm_local(&format!("确认删除本地背包码「{name}」？")) {
+                    return;
+                }
+                let mut next = self.settings.clone();
+                next.game.bag_presets.retain(|b| b.name != name);
+                match self.profile.save(&self.paths, &next) {
+                    Ok(()) => {
+                        self.settings.game.bag_presets = next.game.bag_presets;
+                        self.show_toast(format!("已移除本地背包码「{name}」"));
+                    }
+                    Err(e) => self.show_toast(format!("删除失败，已保留原背包码：{e}")),
+                }
             }
 
             // --- Story Tasks (剧情) ---
@@ -958,17 +1006,37 @@ impl ClientRuntime {
             UiAction::AdvanceStoryTaskStep(tid) => {
                 self.handle_single_ui_action(UiAction::RunStoryTasks(vec![tid]));
             }
+            UiAction::ContinueStoryTask { task_id, step } => match self.hub.continue_story(task_id, step) {
+                Ok(_) => self.show_toast(format!("剧情 #{task_id} 已从步骤 {step} 继续，等待确认。")),
+                Err(msg) => self.show_toast(msg.to_owned()),
+            },
             UiAction::CancelStoryTasks => {
                 self.hub.stop_story("已停止后续剧情。已发送的步骤请刷新核对。".into());
                 self.ui_dirty = true;
             }
 
             // --- Other: Ride, Beast, Clothes, Alliance Power, Lucky DID (其它) ---
-            UiAction::RefreshRides => self.submit_action("刷新灵骑","RideExtension","ride_list",json!({})),
+            UiAction::RefreshRides => self.refresh_rides(),
             UiAction::ChargeRide { ride_id, count } => {
-                if ride_id==0 || !(1..=500).contains(&count) {
-                    self.show_toast("灵骑编号或充能次数无效".into());
-                } else if self.confirm_cost(&format!("为灵骑 #{ride_id} 提交 {count} 次充能？可能消耗经验与卡牌。")) {
+                if self.feedback.waiting("RideExtension", "ride_charge")
+                    || self.feedback.waiting("RideExtension", "ride_list")
+                    || self.queue_in_flight.is_some() || self.hub.queue_snapshot().state == QueueRunState::Running
+                    || self.ui_app.state.record_mode != PacketRecordMode::Idle {
+                    self.show_toast("请先停止录制或暂停队列，并等待当前操作完成".into());
+                    return;
+                }
+                let Some(before) = self.hub.world_snapshot().recent_ride_balance(ride_id, unix_millis()) else {
+                    self.show_toast("缺少最近 30 秒内的灵骑回包，请刷新后重试".into());
+                    return;
+                };
+                if count == 0 || count > 500 - before {
+                    self.show_toast("充能次数无效或将超过 500 次".into());
+                } else if self.confirm_cost(&format!("灵骑 #{ride_id} 当前剩余 {before} 次，确认提交 {count} 次充能？可能消耗经验与卡牌，实际消耗以游戏为准。")) {
+                    if !self.hub.consume_ride_quote(ride_id, count, before) {
+                        self.show_toast("灵骑次数已变动或过期，请刷新后重新核对".into());
+                        return;
+                    }
+                    self.ui_snapshots_dirty = true;
                     self.submit_action("灵骑充能","RideExtension","ride_charge",json!({"ride_id":ride_id,"count":count}));
                 }
             }
@@ -992,17 +1060,17 @@ impl ClientRuntime {
                 }
             }
             UiAction::ReadLiveFormation => {
-                if let Some(live)=self.hub.live_formation() {
-                    self.ui_app.state.formation_code_input=encode_formation_code(&live);
-                    self.ui_app.state.parsed_formation_preview=Some(live);
-                    self.show_toast("当前阵型已载入预览，保存前可核对站位".into());
-                } else {
-                    self.feedback.formation_input=Some(self.ui_app.state.formation_code_input.clone());
-                    self.submit_action("读取当前阵型","PJXExtension","2_2_10",json!({}));
-                }
+                self.request_lineup(super::lineup::LineupRequest::Preview(self.ui_app.state.formation_code_input.clone()));
             }
+            UiAction::RecordBeforeEvolution => self.request_lineup(super::lineup::LineupRequest::Before),
+            UiAction::CompareAfterEvolution => self.request_lineup(super::lineup::LineupRequest::After),
+            UiAction::ClearEvolutionRecord => self.clear_evolution_record(),
             UiAction::ApplyFormation(name) => {
                 if let Some((ext,cmd,params))=self.hub.resolve_formation_apply_xt(&name) {
+                    if !self.confirm_cost(&format!("确认将「{name}」应用到游戏内？提交后请核对实际站位。")) {
+                        return;
+                    }
+                    self.hub.discard_lineup();
                     self.submit_action(&format!("布阵「{name}」"),&ext,&cmd,params);
                 } else {self.show_toast(format!("未找到阵型「{name}」"));}
             }
@@ -1414,6 +1482,7 @@ impl ClientRuntime {
                 && self.ui_app.state.record_mode != PacketRecordMode::Idle
                 && !pkt.ext.is_empty()
                 && !pkt.cmd.is_empty()
+                && !aoqi_automation::QueueDirective::requires_manual_action(&pkt.ext, &pkt.cmd)
                 && !matches!(pkt.cmd.as_str(), "ping" | "heartbeat" | "keepAlive" | "2_0_1")
             {
                 match self.ui_app.state.record_mode {
@@ -1467,6 +1536,7 @@ impl ClientRuntime {
                         let was_queued = self.queue_in_flight.is_some();
                         if let Some((dir, _)) = self.queue_in_flight.take() {
                             self.hub.settle_queue_battle(&summary);
+                            self.feedback.queue_checks_due = true;
                             self.queue_next_step_at =
                                 Some(Instant::now() + Duration::from_millis(dir.cooldown_ms));
                         }
@@ -1521,13 +1591,23 @@ impl ClientRuntime {
             self.ui_dirty = true;
         }
 
-        // The hub accepts one task at a time and waits for the matching 6_4.
+        // One step at a time. A missing 6_4 triggers one read-only list check.
         if let Some(tid) = self.hub.next_story_step(now) {
             let sent = self.engine.as_ref()
                 .ok_or_else(|| anyhow::anyhow!("引擎未运行"))
                 .and_then(|e| e.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid })));
             if let Err(err) = sent {
                 self.hub.stop_story(format!("剧情 #{tid} 发送失败，已停止。{err}"));
+            }
+            self.ui_dirty = true;
+        }
+
+        if self.hub.request_story_readback(now) {
+            let sent = self.engine.as_ref().filter(|e| e.has_active_socket())
+                .ok_or_else(|| anyhow::anyhow!("服务器未连接"))
+                .and_then(|e| e.send_xt("TaskExtension", "6_0", &json!({})));
+            if let Err(err) = sent {
+                self.hub.stop_story(format!("任务复核失败，请在游戏内核对。{err}"));
             }
             self.ui_dirty = true;
         }
@@ -1613,22 +1693,10 @@ impl ClientRuntime {
                 );
                 self.show_toast(self.hub.queue_snapshot().last_message);
                 self.ui_dirty = true;
+            } else if self.queue_checks_waiting() {
+                // Run checks after cooldown so a long delay cannot expire the readings.
+                return;
             } else if let Some(dir) = self.hub.step_queue() {
-                // Do not challenge immediately after an unconfirmed formation write.
-                if let Some(ref form_name) = dir.formation_name {
-                    let saved = self.hub.list_formations().into_iter().find(|f| f.name == *form_name);
-                    let live = self.hub.live_formation();
-                    let matches = saved.zip(live).is_some_and(|(saved, live)| {
-                        !saved.slots.is_empty() && saved.slots.len() == live.slots.len()
-                            && saved.slots.iter().all(|slot| live.slots.iter().any(|actual|
-                                slot.slot_index == actual.slot_index && slot.pet_id == actual.pet_id))
-                    });
-                    if !matches {
-                        self.hub.suspend_queue("当前阵容与所选配置不符，请先布阵并读取当前阵容");
-                        self.ui_dirty = true;
-                        return;
-                    }
-                }
                 let (ext, cmd_name, params) = dir.resolve_xt_command();
                 if (dir.target_code.trim().is_empty() && dir.recorded_cmd.is_none())
                     || (ext == "ArenaExtension" && cmd_name == "16_24_A") {
@@ -2154,11 +2222,57 @@ impl ClientRuntime {
         }
     }
 
-    fn confirm_cost(&mut self, question: &str) -> bool {
+    fn queue_checks_waiting(&mut self) -> bool {
+        if self.hub.queue_snapshot().state != QueueRunState::Running {
+            return false;
+        }
+        let needs_lineup = self.hub.queue_needs_lineup();
+        if self.lineup_write_pending() {
+            return true;
+        }
+        let needs_ride = self.hub.queue_ride_target().is_some();
+        if std::mem::take(&mut self.feedback.queue_checks_due) {
+            if needs_lineup {
+                self.hub.discard_lineup();
+                if !self.feedback.waiting("PJXExtension", "2_2_10") {
+                    self.submit_action("核对出战阵容", "PJXExtension", "2_2_10", json!({}));
+                }
+            }
+            if needs_ride {
+                self.refresh_rides();
+            }
+        }
+        (needs_lineup && self.feedback.waiting("PJXExtension", "2_2_10"))
+            || (needs_ride && (self.feedback.waiting("RideExtension", "ride_list")
+                || self.feedback.waiting("RideExtension", "ride_charge")))
+    }
+
+    fn refresh_rides(&mut self) {
+        if self.feedback.waiting("RideExtension", "ride_list")
+            || self.feedback.waiting("RideExtension", "ride_charge") {
+            self.show_toast("灵骑操作等待回包中，请勿重复提交".into());
+            return;
+        }
+        self.hub.discard_rides();
+        self.ui_snapshots_dirty = true;
+        self.submit_action("刷新灵骑", "RideExtension", "ride_list", json!({}));
+    }
+
+    pub(super) fn lineup_write_pending(&self) -> bool {
+        self.feedback.waiting("PJXExtension", "2_2_11")
+            || self.feedback.waiting("UserExtension", "2_1_11")
+            || self.feedback.waiting("UserExtension", "2_1_12")
+    }
+
+    pub(super) fn confirm_cost(&mut self, question: &str) -> bool {
         if !self.engine.as_ref().is_some_and(|e| e.has_active_socket()) {
             self.show_toast("请先登录并进入服务器".into());
             return false;
         }
+        self.confirm_local(question)
+    }
+
+    fn confirm_local(&self, question: &str) -> bool {
         let owner=self.tool_window.as_ref().and_then(|tw|tw.hwnd).or(self.hwnd).unwrap_or(0);
         aoqi_win32::dialogs::confirm(owner, "核对操作",question)
     }

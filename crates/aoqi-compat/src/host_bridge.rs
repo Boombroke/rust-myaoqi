@@ -280,6 +280,7 @@ pub enum HostAction {
 
 #[derive(Debug)]
 struct HostBridgeState {
+    closed_movie: Arc<std::sync::atomic::AtomicBool>,
     page_url: String,
     base_url: String,
     referrer: String,
@@ -323,6 +324,7 @@ impl AoqiHostBridge {
                 cache,
                 logger,
                 state: Mutex::new(HostBridgeState {
+                    closed_movie: Default::default(),
                     page_url: page_url.into(),
                     base_url: base_url.into(),
                     referrer: String::new(),
@@ -336,6 +338,17 @@ impl AoqiHostBridge {
                 }),
             }),
         }
+    }
+
+    /// Give each movie its own flag so an old fetch cannot affect a reloaded game.
+    pub fn begin_movie(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let mut state = self.lock_state();
+        state.closed_movie = Arc::default();
+        state.closed_movie.clone()
+    }
+
+    pub fn closed_movie_loaded(&self) -> bool {
+        self.lock_state().closed_movie.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns a cloned handle to the backing [`AssetCache`].

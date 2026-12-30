@@ -485,6 +485,23 @@ pub struct BagCodePreset {
     pub updated_at_ms: u64,
 }
 
+impl BagCodePreset {
+    pub fn from_pets(name: &str, pet_ids: Vec<u32>, updated_at_ms: u64) -> Option<Self> {
+        let name = name.trim();
+        if name.is_empty() || name.contains('|') || name.chars().any(char::is_control)
+            || pet_ids.is_empty() || pet_ids.len() > 9 || pet_ids.contains(&0) {
+            return None;
+        }
+        let ids = pet_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        Some(Self {
+            name: name.to_owned(),
+            code: format!("AOQI-BAG|{name}|{ids}"),
+            pet_ids,
+            updated_at_ms,
+        })
+    }
+}
+
 /// Looks up an authentic Chinese resource name and [`ResourceCategory`] from official
 /// Aoqi `(kind, id)` item identifiers (e.g. `(8, 1) -> ("金币", Currency)`).
 pub fn lookup_mypura_item(kind: u32, id: u32) -> Option<(&'static str, ResourceCategory)> {

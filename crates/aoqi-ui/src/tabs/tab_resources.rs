@@ -59,9 +59,28 @@ pub fn draw(
 
     match state.resource_sub_tab {
         ResourceSubTab::Panel => draw_resource_panel(ui, palette, state, view, actions),
-        ResourceSubTab::Logs => draw_resource_logs(ui, palette, view, actions),
+        ResourceSubTab::Logs => draw_resource_logs(ui, palette, state, view, actions),
         ResourceSubTab::Exchange => draw_cultivation_and_exchange(ui, palette, state, view, actions),
     }
+}
+
+const RESOURCE_PAGE_SIZE: usize = 30;
+
+fn page_start(ui: &mut Ui, page: &mut usize, total: usize) -> usize {
+    let pages = total.div_ceil(RESOURCE_PAGE_SIZE).max(1);
+    *page = (*page).min(pages - 1);
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(*page > 0, Button::new("上一页")).clicked() {
+                *page -= 1;
+            }
+            ui.label(format!("{} / {pages} 页 · 共 {total} 条", *page + 1));
+            if ui.add_enabled(*page + 1 < pages, Button::new("下一页")).clicked() {
+                *page += 1;
+            }
+        });
+    }
+    *page * RESOURCE_PAGE_SIZE
 }
 
 fn draw_resource_panel(
@@ -89,13 +108,16 @@ fn draw_resource_panel(
 
             // Search box ("搜索资源名称")
             ui.horizontal(|ui| {
-                ui.add(
+                if ui.add(
                     egui::TextEdit::singleline(&mut state.resource_search)
                         .desired_width((ui.available_width() - 48.0).max(120.0))
                         .hint_text("搜索资源名称"),
-                );
+                ).changed() {
+                    state.resource_page = 0;
+                }
                 if !state.resource_search.is_empty() && mini_action_button(ui, palette, "清空").clicked() {
                     state.resource_search.clear();
+                    state.resource_page = 0;
                 }
             });
 
@@ -132,6 +154,7 @@ fn draw_resource_panel(
                         .clicked()
                     {
                         state.resource_category = cat;
+                        state.resource_page = 0;
                     }
                 }
             });
@@ -163,6 +186,7 @@ fn draw_resource_panel(
                     .color(palette.text_muted),
                 );
             } else {
+                let start = page_start(ui, &mut state.resource_page, rows.len());
                 Frame::new()
                     .fill(palette.canvas_bg)
                     .stroke(Stroke::new(1.0, palette.border))
@@ -179,7 +203,7 @@ fn draw_resource_panel(
                                 ui.label(RichText::new("分类").size(11.0).strong().color(palette.text_secondary));
                                 ui.label(RichText::new("持有").size(11.0).strong().color(palette.text_secondary));
                                 ui.end_row();
-                                for (name, qty, cat) in rows.into_iter().take(60) {
+                                for (name, qty, cat) in rows.into_iter().skip(start).take(RESOURCE_PAGE_SIZE) {
                                     ui.add(egui::Label::new(RichText::new(name).size(11.5).color(palette.text_primary)).truncate());
                                     tag_badge(ui, palette.secondary_accent, cat.label_zh());
                                     ui.label(RichText::new(format!("{qty}")).size(11.5).strong().color(palette.accent));
@@ -195,6 +219,7 @@ fn draw_resource_panel(
 fn draw_resource_logs(
     ui: &mut Ui,
     palette: &ThemePalette,
+    state: &mut UiState,
     view: &UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -222,7 +247,8 @@ fn draw_resource_logs(
                 if secondary_button(ui, palette, "打开目录").clicked() {
                     actions.push(UiAction::OpenLogsFolder);
                 }
-                if danger_button(ui, palette, "清除历史日志").clicked() {
+                if danger_button(ui, palette, "清除本次记录").clicked() {
+                    state.resource_log_page = 0;
                     actions.push(UiAction::ClearResourceLogs);
                 }
             });
@@ -230,11 +256,12 @@ fn draw_resource_logs(
             ui.add_space(6.0);
             if view.world.material_changes.is_empty() {
                 ui.label(
-                    RichText::new("暂无资源变更。执行日常、刷关或领取奖励时将自动记录每笔增减。")
+                    RichText::new("暂无资源变更。收到同一资源的新余额时将记录与上次的差额。")
                         .size(11.5)
                         .color(palette.text_muted),
                 );
             } else {
+                let start = page_start(ui, &mut state.resource_log_page, view.world.material_changes.len());
                 Frame::new()
                     .fill(palette.canvas_bg)
                     .stroke(Stroke::new(1.0, palette.border))
@@ -251,7 +278,7 @@ fn draw_resource_logs(
                                 ui.label(RichText::new("资源名称").size(10.5).strong().color(palette.text_secondary));
                                 ui.label(RichText::new("变动数量").size(10.5).strong().color(palette.text_secondary));
                                 ui.end_row();
-                                for entry in view.world.material_changes.iter().rev().take(50) {
+                                for entry in view.world.material_changes.iter().rev().skip(start).take(RESOURCE_PAGE_SIZE) {
                                     ui.label(RichText::new(&entry.time_label).size(10.5).color(palette.text_muted));
                                     ui.add(egui::Label::new(RichText::new(&entry.item_name).size(11.0).color(palette.text_primary)).truncate());
                                     let col = if entry.delta >= 0 {
@@ -260,7 +287,7 @@ fn draw_resource_logs(
                                         palette.danger
                                     };
                                     ui.label(
-                                        RichText::new(format!("{:+}", entry.delta))
+                                        RichText::new(format!("{:+} → {}", entry.delta, entry.balance))
                                             .size(11.0)
                                             .strong()
                                             .color(col),
@@ -377,15 +404,31 @@ fn draw_cultivation_and_exchange(
             });
 
             ui.add_space(4.0);
-            ui.label(RichText::new("本地参考目录，实际价格与余量以游戏为准").size(11.5).color(palette.warning));
+            let now = aoqi_telemetry::unix_millis();
+            let mut remote = view.world.shop_listings.iter().filter(|row| row.shop == state.selected_shop).peekable();
+            let received = remote.peek().is_some();
+            if received {
+                ui.label(RichText::new("服务器商品 · 仅展示已识别的条目").size(11.5).strong().color(palette.text_primary));
+                for row in remote {
+                    let stale = now.checked_sub(row.observed_ms).is_none_or(|age| age > 30_000);
+                    let text = format!("{} · {} {} · 余 {}{}", row.name, row.price, row.currency,
+                        row.remaining, if stale { " · 已过期" } else { "" });
+                    ui.label(RichText::new(text).size(11.5).color(if stale { palette.text_muted } else { palette.text_secondary }));
+                }
+                ui.add_space(5.0);
+            }
             let items: Vec<_> = SHOP_CATALOG_ITEMS
                 .iter()
                 .filter(|it| it.shop == state.selected_shop)
                 .collect();
 
             if items.is_empty() {
+                if received {
+                    ui.colored_label(palette.warning, "该商店暂不支持核价兑换，请在游戏内操作。");
+                    return;
+                }
                 ui.label(
-                    RichText::new("点击右上角「刷新商店」同步当前商店商品与剩余限购次数。")
+                    RichText::new("未收到可识别的商品列表。刷新可查询，本店仅支持查看。")
                         .size(11.0)
                         .color(palette.text_muted),
                 );
@@ -399,6 +442,7 @@ fn draw_cultivation_and_exchange(
                     actions.push(UiAction::RefreshShop(state.selected_shop));
                 }
             } else {
+                ui.label(RichText::new("本地参考目录 · 仅匹配近期报价后可兑换").size(11.5).color(palette.warning));
                 for item in items {
                     Frame::new()
                         .fill(palette.card_elevated_bg)
@@ -437,7 +481,7 @@ fn draw_cultivation_and_exchange(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let offer=view.world.shop_offers.iter().find(|o| o.shop==item.shop && o.item_id==item.id);
-                                        let available=offer.is_some_and(|o|o.matches(item,state.shop_buy_count,aoqi_telemetry::unix_millis()));
+                                        let available=view.automation.socket_connected && offer.is_some_and(|o|o.matches(item,state.shop_buy_count,now));
                                         if ui.add_enabled_ui(available,|ui| mini_action_button(ui,palette,"核对兑换")).inner.clicked() {
                                             actions.push(UiAction::ExchangeShopItem {
                                                 shop: item.shop,

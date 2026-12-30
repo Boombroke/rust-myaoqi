@@ -158,6 +158,63 @@ pub fn draw_stage(
             output.stage_hovered = resp.hovered();
         }
 
+        if let Some((until, images, title)) = &state.battle_card {
+            if *until > std::time::Instant::now() {
+                let size = Vec2::new(stage_rect.width().min(680.) * 0.86, stage_rect.height().min(350.) * 0.84);
+                let rect = Rect::from_center_size(stage_rect.center(),size);
+                let p = ui.painter().with_clip_rect(rect);
+                let game = &view.settings.game;
+                let accent = match game.card_surface {
+                    1=>Color32::from_rgb(134,214,255), 2=>Color32::from_rgb(255,175,191),
+                    3=>Color32::from_rgb(255,207,121), 4=>Color32::from_rgb(100,242,186),
+                    5=>Color32::from_rgb(218,179,255), 6=>Color32::from_rgb(255,125,104),
+                    7=>Color32::from_rgb(225,236,255), 8=>Color32::from_rgb(255,177,232),
+                    9=>Color32::from_rgb(248,238,120), _=>palette.accent,
+                };
+                p.rect_filled(rect, 12, Color32::from_rgb(15,30,55));
+                let uv=Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.));
+                if let Some((id,dim))=images[0] {
+                    let scale = (rect.size() / dim).max_elem();
+                    p.image(id,Rect::from_center_size(rect.center(), dim*scale),uv,Color32::from_gray(125));
+                }
+                let text_area=Rect::from_min_max(rect.min,rect.right_bottom()-Vec2::new(rect.width()*0.34,0.));
+                if let Some((id,dim))=images[1] {
+                    let area = Rect::from_min_max(text_area.right_top(),rect.max);
+                    let scale = (area.size() / dim).min_elem();
+                    p.image(id,Rect::from_center_size(area.center(),dim*scale),uv,Color32::WHITE);
+                } else {
+                    let area = Rect::from_min_max(text_area.right_top(),rect.max);
+                    let mark = p.with_clip_rect(area);
+                    for radius in [72., 83., 124.] {
+                        mark.circle_stroke(area.center(), radius, Stroke::new(1.,accent.gamma_multiply(0.15)));
+                    }
+                    for i in 0..18 {
+                        let direction = Vec2::angled(i as f32 * 2.4);
+                        let pos = area.center() + direction * (56. + 4.1 * i as f32);
+                        mark.circle_filled(pos, if i%3==0 { 1.8 } else { 1. }, accent.gamma_multiply(0.65));
+                    }
+                    draw_compass(&mark,area.center(),accent);
+                }
+                p.rect_filled(text_area, 8, Color32::from_black_alpha(115));
+                let text=p.with_clip_rect(text_area.shrink(12.));
+                let base=rect.left_center()+Vec2::new(24.,0.);
+                let skin=aoqi_protocol::USER_SKIN_PRESETS.iter().find(|(i,_)|*i==game.user_skin && *i>0)
+                    .map_or("我的队伍",|(_,name)|*name);
+                let rank=if game.ranking>0 {format!(" · 自定义段位 {}",game.ranking)}else{String::new()};
+                text.text(base-Vec2::new(0.,65.),Align2::LEFT_CENTER,format!("本地名片   /   {skin}{rank}"),FontId::proportional(15.),accent);
+                text.text(base-Vec2::new(0.,16.),Align2::LEFT_CENTER,title,FontId::proportional(26.),Color32::WHITE);
+                text.text(base+Vec2::new(0.,23.),Align2::LEFT_CENTER,view.world.player.nickname.as_deref().unwrap_or("奥奇传说"),FontId::proportional(16.),Color32::LIGHT_GRAY);
+                text.text(base+Vec2::new(0.,76.),Align2::LEFT_CENTER,"点击收起",FontId::proportional(13.),accent);
+                output.stage_overlay_rects.push(rect);
+                if ui.ctx().pointer_hover_pos().is_some_and(|pos| rect.contains(pos)) {
+                    output.stage_hovered = false;
+                }
+                if ui.interact(rect,ui.scope_id().with("queue-card"),Sense::click()).clicked() {
+                    state.battle_card=None;
+                }
+            }
+        }
+
         // Compact translucent top-right exit chip in 1080P fullscreen cinema mode ONLY when
         // the pointer approaches the top edge (keeps the game canvas 100% unobstructed during play).
         let mut exit_chip_visible = false;
@@ -278,6 +335,24 @@ pub fn draw_stage(
                 .pointer_hover_pos()
                 .is_some_and(|p| rect.contains(p))
             {
+                output.stage_hovered = false;
+            }
+        }
+
+        if view.stage_load == StageLoad::Closed && !playing && !login && !is_headless {
+            let rect = Rect::from_min_size(
+                full_rect.left_bottom() + Vec2::new(12., -56.),
+                Vec2::new(310., 42.),
+            );
+            ui.painter().rect_filled(rect, 12, palette.card_bg);
+            ui.painter().text(rect.left_center() + Vec2::new(14., 0.), Align2::LEFT_CENTER,
+                "游戏暂未开放 · 请稍后刷新", FontId::proportional(14.), palette.text_primary);
+            let button = Rect::from_center_size(rect.right_center() - Vec2::new(54., 0.), Vec2::new(92., 28.));
+            if ui.put(button, Button::new("重新检查")).clicked() {
+                output.actions.push(UiAction::ReloadMovie);
+            }
+            output.stage_overlay_rects.push(rect);
+            if ui.ctx().pointer_hover_pos().is_some_and(|pos| rect.contains(pos)) {
                 output.stage_hovered = false;
             }
         }

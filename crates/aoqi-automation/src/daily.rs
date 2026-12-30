@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 pub fn is_rejected(obj: &Map<String, Value>) -> bool {
     rejected_fields(obj)
-        || ["task", "data"]
+        || ["task", "data", "info"]
             .iter()
             .filter_map(|key| obj.get(*key).and_then(Value::as_object))
             .any(rejected_fields)
@@ -37,12 +37,9 @@ fn rejected_fields(obj: &Map<String, Value>) -> bool {
 /// A read response can carry data without an explicit success flag. For writes
 /// keep waiting unless the server has explicitly confirmed the operation.
 fn confirmed(cmd: &str, obj: &Map<String, Value>) -> bool {
-    if ["ok", "success"]
+    let success = ["ok", "success"]
         .iter()
-        .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true))
-    {
-        return true;
-    }
+        .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true));
     match cmd {
         "6_0" => ["tasks", "tl", "list", "data"]
             .iter()
@@ -54,15 +51,39 @@ fn confirmed(cmd: &str, obj: &Map<String, Value>) -> bool {
             .get("leagueId")
             .and_then(Value::as_i64)
             .is_some_and(|v| v > 0),
-        "39_0" => obj.get("signed").and_then(Value::as_bool) == Some(true),
+        "39_0" => sign_in_confirmed(obj) == Some(true),
         "1008_20170623_dt_0" => ["av", "active", "active_daily_points"]
             .iter()
             .any(|k| obj.get(*k).is_some_and(Value::is_number)),
         "16_24_A" => ["rank", "score", "chances"]
             .iter()
             .any(|k| obj.get(*k).is_some_and(Value::is_number)),
-        _ => false,
+        _ => success,
     }
+}
+
+/// A successful query by itself says nothing about whether today was signed.
+/// Check the same fields the world snapshot consumes. A negative status wins
+/// over another alias that says the opposite.
+pub(crate) fn sign_in_confirmed(obj: &Map<String, Value>) -> Option<bool> {
+    let mut signed = None;
+    for source in std::iter::once(obj)
+        .chain(["data", "info"].iter().filter_map(|key| obj.get(*key)?.as_object()))
+    {
+        if source.get("ret").is_some_and(|v| v != 0 && v != "0") {
+            return Some(false);
+        }
+        for key in ["signed", "signed_today", "signedToday", "isSigned", "isSign", "hasSigned", "todaySign", "signState"] {
+            let Some(v) = source.get(key) else { continue };
+            if v == false || v == 0 || v == "0" || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("false")) {
+                return Some(false);
+            }
+            if v == true || v == 1 || v == "1" || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+                signed = Some(true);
+            }
+        }
+    }
+    signed
 }
 
 /// Maximum number of retries per step before marking a daily item `Failed` and
@@ -352,10 +373,7 @@ impl DailyEngine {
         let Some(obj) = unwrap_payload_object(&pkt.params) else {
             return false;
         };
-        let unsigned = pkt.cmd == "39_0"
-            && ["signed", "signed_today", "signedToday"]
-                .iter()
-                .any(|k| obj.get(*k).is_some_and(|v| v == false || v == 0));
+        let unsigned = pkt.cmd == "39_0" && sign_in_confirmed(obj) == Some(false);
         if (is_rejected(obj) || unsigned) && (pkt.cmd == *cmd || pkt.cmd == *expected_cmd) {
             self.stop_unconfirmed(format!(
                 "服务器未确认 {}/{}，已停止，请核对游戏内状态",

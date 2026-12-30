@@ -306,8 +306,12 @@ impl LowSpecState {
 
         let interval_ms = 1000.0 / f64::from(fps);
         *render_accum_ms += real_dt_ms;
-        if *render_accum_ms + 0.0001 >= interval_ms {
-            *render_accum_ms = (*render_accum_ms - interval_ms).clamp(0.0, interval_ms);
+        // The window and renderer are both paced. Small wake-up jitter must not
+        // turn one slightly early tick into an entire additional frame of lag.
+        // Keep the negative balance so this cannot increase sustained FPS.
+        let tolerance = (interval_ms * 0.08).min(1.0);
+        if *render_accum_ms + tolerance >= interval_ms {
+            *render_accum_ms = (*render_accum_ms - interval_ms).clamp(-tolerance, interval_ms);
             true
         } else {
             false
@@ -319,6 +323,9 @@ impl LowSpecState {
 #[derive(Debug, Clone, Default)]
 pub struct TickReport {
     pub avm_ticked: bool,
+    /// A presentation slot is due, even when the existing texture is reused.
+    pub present_due: bool,
+    /// Flash redrew or a temporal pass produced a new output texture.
     pub rendered: bool,
     pub skipped_render: bool,
     pub gc_ran: bool,
@@ -405,6 +412,7 @@ pub struct AoqiFlashEngine {
     swf_fps_window_frames: u32,
     swf_frame_elapsed_ms: f64,
     swf_frame_period_ms: f64,
+    transition_pending: bool,
     has_rendered_first_frame: bool,
     gc_accum_ms: f64,
     last_gc_live_textures: u64,
@@ -613,6 +621,7 @@ impl AoqiFlashEngine {
             swf_fps_window_frames: 0,
             swf_frame_elapsed_ms: 0.0,
             swf_frame_period_ms: 40.0,
+            transition_pending: false,
             has_rendered_first_frame: false,
             gc_accum_ms: 0.0,
             last_gc_live_textures: 0,
@@ -662,10 +671,10 @@ impl AoqiFlashEngine {
         self.extra_pool_us += t_pool0.elapsed().as_micros() as u64;
 
         // 2. Advance AVM1/AVM2 timeline, sockets, timers, and audio.
-        let (current_frame, swf_needs_render) = {
+        let current_frame = {
             let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
             player.tick(FloatDuration::from_millis(effective_dt_ms));
-            (player.current_frame(), player.needs_render())
+            player.current_frame()
         };
 
         // 2b. Drain any intercepted plaintext outbound `SocketClient.sendXtMessage` calls
@@ -711,7 +720,9 @@ impl AoqiFlashEngine {
             }
         }
         if !invoked_callbacks.is_empty() {
-            self.local_pool.run_until_stalled();
+            let started = std::time::Instant::now();
+            self.poll_local_pool_budgeted(Duration::from_millis(1));
+            self.extra_pool_us += started.elapsed().as_micros() as u64;
         }
 
         // 5. Decoupled 60 FPS presentation gate + smart dirty-frame Flash rendering.
@@ -722,11 +733,15 @@ impl AoqiFlashEngine {
             &mut self.render_accum_ms,
         );
 
-        let (rendered, skipped_render) = if should_present {
-            let do_swf_render = swf_needs_render || !self.has_rendered_first_frame;
+        let rendered = if should_present {
+            // The network pump and callback handlers above can also dirty the stage.
+            let do_swf_render = !self.has_rendered_first_frame
+                || self.player.lock().unwrap_or_else(|e| e.into_inner()).needs_render();
             if do_swf_render {
                 // Snapshot previous stage frame on GPU before Ruffle overwrites it (~0.03 ms).
-                if self.has_rendered_first_frame && self.low_spec.frame_interp > 0 {
+                self.transition_pending = false;
+                if self.has_rendered_first_frame && self.low_spec.frame_interp > 0
+                    && self.swf_frame_elapsed_ms < 120.0 {
                     if let (EngineRenderMode::Wgpu { descriptors, .. }, Some(post)) =
                         (&self.render_mode, self.postprocess.as_mut())
                     {
@@ -741,6 +756,7 @@ impl AoqiFlashEngine {
                                 &descriptors.queue,
                                 renderer.target().texture(),
                             );
+                            self.transition_pending = true;
                         }
                     }
                 }
@@ -766,20 +782,21 @@ impl AoqiFlashEngine {
                 self.swf_fps_window_frames = self.swf_fps_window_frames.saturating_add(1);
             }
 
-            // Execute single-pass WGSL 1080p CAS sharpening + temporal frame interpolation
-            // so even 25 FPS Flash SWFs present at razor-sharp locked 60 FPS!
-            // Skip redundant post-process passes when the SWF frame didn't change and interp is off.
-            if self.uses_postprocess() && (do_swf_render || self.low_spec.frame_interp > 0) {
+            // Finish a blend exactly once. A static stage can then reuse the previous
+            // GPU output, even when temporal smoothing is enabled.
+            let update_output = do_swf_render || self.transition_pending;
+            if self.uses_postprocess() && update_output {
                 let t_post = std::time::Instant::now();
                 if let (EngineRenderMode::Wgpu { descriptors, .. }, Some(post)) =
                     (&self.render_mode, self.postprocess.as_mut())
                 {
-                    let alpha = if self.low_spec.frame_interp > 0 {
+                    let alpha = if self.transition_pending {
                         (self.swf_frame_elapsed_ms / self.swf_frame_period_ms.max(8.33))
                             .clamp(0.0, 1.0) as f32
                     } else {
                         1.0
                     };
+                    self.transition_pending = alpha < 0.995;
                     let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(renderer) =
                         <dyn Any>::downcast_ref::<WgpuRenderBackend<StageTextureTarget>>(
@@ -809,9 +826,13 @@ impl AoqiFlashEngine {
                 self.extra_post_calls += 1;
             }
 
+            update_output
+        } else {
+            false
+        };
+        if rendered {
             self.low_spec.rendered_frames = self.low_spec.rendered_frames.saturating_add(1);
             self.fps_window_frames = self.fps_window_frames.saturating_add(1);
-            (true, false)
         } else {
             self.low_spec.skipped_renders = self.low_spec.skipped_renders.saturating_add(1);
             if self.low_spec.effective_render_fps(window_minimized) == 0 {
@@ -821,11 +842,13 @@ impl AoqiFlashEngine {
                 self.fps_window_frames = 0;
                 self.swf_fps_window_frames = 0;
             }
-            (false, true)
-        };
+        }
 
-        // Update rolling Display FPS & SWF FPS estimates every 500 ms.
-        self.fps_window_ms += clamped_dt;
+        // Count actual elapsed time including stalls, not the capped AVM time step.
+        // Neither engine output nor SWF redraw rates measure swapchain presentation.
+        if real_dt_ms.is_finite() && real_dt_ms > 0.0 {
+            self.fps_window_ms += real_dt_ms;
+        }
         if self.fps_window_ms >= 500.0 {
             self.low_spec.estimated_fps =
                 (f64::from(self.fps_window_frames) * 1000.0 / self.fps_window_ms) as f32;
@@ -912,8 +935,9 @@ impl AoqiFlashEngine {
 
         TickReport {
             avm_ticked: true,
+            present_due: should_present,
             rendered,
-            skipped_render,
+            skipped_render: !rendered,
             gc_ran,
             invoked_callbacks,
             ui_actions,
@@ -951,6 +975,10 @@ impl AoqiFlashEngine {
             player.render();
         }
         self.swf_frame_elapsed_ms = 0.0;
+        // Never blend stale history back in after a direct mouse/keyboard update.
+        self.transition_pending = false;
+        self.low_spec.rendered_frames = self.low_spec.rendered_frames.saturating_add(1);
+        self.fps_window_frames = self.fps_window_frames.saturating_add(1);
         self.has_rendered_first_frame = true;
         self.low_spec.swf_rendered_frames = self.low_spec.swf_rendered_frames.saturating_add(1);
         self.swf_fps_window_frames = self.swf_fps_window_frames.saturating_add(1);
@@ -1122,12 +1150,19 @@ impl AoqiFlashEngine {
 
     /// Toggles WGSL Contrast-Adaptive Sharpening (`display.enhance`) live.
     pub fn set_enhance(&mut self, enabled: bool) {
+        if self.low_spec.enhance != enabled {
+            self.has_rendered_first_frame = false;
+        }
         self.low_spec.enhance = enabled;
         self.cfg.enhance = enabled;
     }
 
     /// Configures temporal frame interpolation mode (`0=off, 1=smooth 60fps, 2=high dynamic`).
     pub fn set_frame_interp(&mut self, mode: i32) {
+        if self.low_spec.frame_interp != mode.clamp(0, 2) {
+            self.has_rendered_first_frame = false;
+            self.transition_pending = false;
+        }
         self.low_spec.frame_interp = mode.clamp(0, 2);
         self.cfg.frame_interp = self.low_spec.frame_interp;
     }
@@ -1478,7 +1513,7 @@ impl AoqiFlashEngine {
             let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
             player.call_internal_interface(name, ext_args)
         };
-        self.local_pool.run_until_stalled();
+        self.poll_local_pool_budgeted(Duration::from_millis(1));
         external_to_host(&res)
     }
 
@@ -1656,6 +1691,12 @@ impl AoqiFlashEngine {
 
     pub fn low_spec_state(&self) -> LowSpecState {
         self.low_spec.clone()
+    }
+
+    /// Cumulative Flash redraws and updated stage textures, including immediate
+    /// input renders and excluding skipped render work on an unchanged stage.
+    pub fn frame_counts(&self) -> (u64, u64) {
+        (self.low_spec.swf_rendered_frames, self.low_spec.rendered_frames)
     }
 
     pub fn cursor(&self) -> MouseCursor {
@@ -2126,6 +2167,14 @@ mod tests {
         let mut accum = 0.0;
         assert!(!state.evaluate_render_gate(25.0, false, &mut accum));
         assert!(state.evaluate_render_gate(25.0, false, &mut accum));
+
+        // The host and renderer each run a cadence gate. Carry sub-millisecond
+        // jitter between early and late host ticks instead of skipping one.
+        accum = 0.0;
+        assert!(state.evaluate_render_gate(49.6, false, &mut accum));
+        assert!(accum < 0.0);
+        assert!(state.evaluate_render_gate(50.4, false, &mut accum));
+        assert!(accum.abs() < 0.0001);
 
         // Background sleep at 1 FPS (1000 ms interval): 500ms skips, next 500ms renders.
         accum = 0.0;

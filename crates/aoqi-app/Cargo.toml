@@ -40,7 +40,7 @@ egui-wgpu = { workspace = true }
 egui-winit = { workspace = true }
 fontdb = { workspace = true }
 futures = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
 mimalloc = { workspace = true }
 ruffle_core = { workspace = true }
 ruffle_render = { workspace = true }

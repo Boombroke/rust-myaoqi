@@ -540,7 +540,7 @@ fn draw_telemetry_submetrics(ui: &mut Ui, palette: &ThemePalette, view: &UiViewD
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
                     RichText::new(format!(
-                        "帧耗时 Avg {:.1} / P95 {:.1} / P99 {:.1} ms",
+                        "引擎耗时 Avg {:.1} / P95 {:.1} / P99 {:.1} ms",
                         t.frame_time_avg_ms, t.frame_time_p95_ms, t.frame_time_p99_ms
                     ))
                     .size(11.0)
@@ -590,7 +590,7 @@ fn draw_frame_interp_selector(
         (
             1,
             "1 · 丝滑 60 帧 (推荐)",
-            "运动保护 60 FPS 插帧，丝滑流畅且避免画面重影",
+            "混合相邻画面，减少低帧动画跳动",
         ),
         (
             2,
@@ -606,7 +606,7 @@ fn draw_frame_interp_selector(
             .size(12.0)
             .color(palette.text_secondary),
     )
-    .on_hover_text("基于运动保护的帧插值技术，将原生低帧动画平滑提升至 60 FPS");
+    .on_hover_text("只平滑显示，不改变游戏逻辑更新速度。快速移动时可能出现残影");
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;

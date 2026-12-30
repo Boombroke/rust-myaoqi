@@ -55,11 +55,21 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-// Ultra-fast single-pass GPU pipeline:
+// Filter the same footprint on both frames. Using a single unfiltered sample
+// for the history causes stationary fine detail to shimmer during a transition.
+fn ssaa(tex: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let q = params.texel_size * 0.25;
+    return (textureSampleLevel(tex, linear_sampler, uv + vec2<f32>(-q.x, -q.y), 0.0).rgb
+          + textureSampleLevel(tex, linear_sampler, uv + vec2<f32>( q.x, -q.y), 0.0).rgb
+          + textureSampleLevel(tex, linear_sampler, uv + vec2<f32>(-q.x,  q.y), 0.0).rgb
+          + textureSampleLevel(tex, linear_sampler, uv + vec2<f32>( q.x,  q.y), 0.0).rgb) * 0.25;
+}
+
+// Single-pass GPU pipeline:
 //   - scale_mode == 1 (upscale e.g. 720P->1080P/2K): 5-tap Catmull-Rom bicubic + CAS
 //   - scale_mode == 2 (supersample e.g. 2K/4K->1080P): 4-tap box SSAA downscale + mild CAS
 //   - scale_mode == 0 (native 1:1 720P/1080P/2K/4K): 5-tap AMD FidelityFX CAS
-//   plus ONLY 1 tap on `prev_tex` for edge-aware zero-ghosting 60/90/120 FPS interpolation!
+//   with optional edge-aware temporal smoothing.
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
@@ -104,14 +114,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mx_bc = max(mid, max(max(n, s), max(w, e)));
         c = clamp((n * wt + w * wl + mid * wm + e * wr + s * wb) / max(total_w, 0.0001), mn_bc, mx_bc);
     } else if (params.scale_mode == 2u) {
-        // 4-tap supersampling (SSAA) box filter across the exact output pixel footprint
-        // (here params.texel_size = 1.0 / out_size) eliminating moire on 2K/4K -> 1080P.
-        let q = params.texel_size * 0.25;
-        n = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>(-q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-        e = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>( q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-        w = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>(-q.x,  q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-        s = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>( q.x,  q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-        c = (n + e + w + s) * 0.25;
+        c = ssaa(curr_tex, in.uv);
+        if (params.sharpness <= 0.001 && (params.interp_mode == 0u || params.has_prev == 0u || params.interp_alpha >= 0.995)) {
+            return vec4<f32>(c, 1.0);
+        }
+        // Independent taps one output pixel away. Reusing the four taps that
+        // average to c makes the sharpening numerator cancel its denominator.
+        let dx = vec2<f32>(params.texel_size.x, 0.0);
+        let dy = vec2<f32>(0.0, params.texel_size.y);
+        n = textureSampleLevel(curr_tex, linear_sampler, in.uv - dy, 0.0).rgb;
+        s = textureSampleLevel(curr_tex, linear_sampler, in.uv + dy, 0.0).rgb;
+        w = textureSampleLevel(curr_tex, linear_sampler, in.uv - dx, 0.0).rgb;
+        e = textureSampleLevel(curr_tex, linear_sampler, in.uv + dx, 0.0).rgb;
     } else {
         let dx = vec2<f32>(params.texel_size.x, 0.0);
         let dy = vec2<f32>(0.0, params.texel_size.y);
@@ -137,9 +151,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = clamp((c + (n + s + w + e) * weight) * rcp_w, mn, mx);
     }
 
-    // Single-tap edge-aware zero-ghosting temporal frame interpolation (1 extra fetch total).
+    // Reject large differences on scene changes and high-contrast edges.
     if (params.interp_mode != 0u && params.has_prev != 0u && params.interp_alpha < 0.995) {
-        let prev = textureSampleLevel(prev_tex, linear_sampler, in.uv, 0.0).rgb;
+        var prev: vec3<f32>;
+        if (params.scale_mode == 2u) {
+            prev = ssaa(prev_tex, in.uv);
+        } else {
+            prev = textureSampleLevel(prev_tex, linear_sampler, in.uv, 0.0).rgb;
+        }
         let diff = abs(c - prev);
         let max_diff = max(diff.r, max(diff.g, diff.b));
 
@@ -151,7 +170,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let cut_hi = base_cut * text_tighten;
         let cut_lo = cut_hi * 0.30;
         let motion_trust = 1.0 - smoothstep(cut_lo, cut_hi, max_diff);
-        let prev_weight = (1.0 - smooth_a) * motion_trust * select(0.58, 0.76, params.interp_mode >= 2u);
+        let prev_weight = (1.0 - smooth_a) * motion_trust * select(0.58, 0.76, params.interp_mode >= 2u)
+            * smoothstep(0.001, 0.012, max_diff);
         color = mix(color, prev, prev_weight);
     }
 
@@ -659,6 +679,44 @@ mod tests {
     use super::*;
     use crate::renderer::{select_wgpu_descriptors, StageTextureTarget};
     use aoqi_protocol::GraphicsBackendPref;
+
+    #[test]
+    fn downscaled_cas_changes_detail_without_shimmer_on_identical_history() {
+        let (gpu, _, _, _) =
+            select_wgpu_descriptors(GraphicsBackendPref::Software, true, None)
+                .expect("software wgpu adapter");
+        let src = StageTextureTarget::new(&gpu.device, 12, 6);
+        let mut post = StagePostProcessor::new(&gpu.device, 12, 6, 6, 3);
+        let mut data = Vec::new();
+        for _ in 0..6 {
+            for v in [64, 64, 64, 64, 140, 140, 150, 150, 150, 150, 150, 150] {
+                data.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        gpu.queue.write_texture(
+            src.texture().as_image_copy(), &data,
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(48),
+                ..Default::default()
+            },
+            src.texture().size(),
+        );
+        post.snapshot_prev_frame(&gpu.device, &gpu.queue, src.texture());
+        let mut render = |enhance, mode| {
+            post.render(
+                &gpu.device, &gpu.queue, src.texture(), src.texture_view(), src.generation(),
+                6, 3, enhance, mode, 0.0, true,
+            );
+            let (_, _, png) = post.capture_png(&gpu.device, &gpu.queue).unwrap();
+            image::load_from_memory(&png).unwrap().into_rgba8()
+        };
+        let plain = render(false, 0);
+        let enhanced = render(true, 0);
+        assert_eq!(plain.get_pixel(2, 1)[0], 140);
+        assert!((141..=150).contains(&enhanced.get_pixel(2, 1)[0]));
+        assert_eq!(enhanced.get_pixel(0, 1), plain.get_pixel(0, 1));
+        assert_eq!(render(true, 2), enhanced);
+    }
 
     #[test]
     fn postprocessor_upscales_to_1080p_with_cas_and_interp() {

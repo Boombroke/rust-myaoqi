@@ -17,12 +17,14 @@ struct Pending {
     step: Option<i64>,
     sent_ms: u64,
     deadline: Instant,
+    readback_ms: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct StoryRun {
     remaining: VecDeque<i64>,
     pending: Option<Pending>,
+    expected_step: Option<i64>,
     pub snapshot: StoryRunSnapshot,
 }
 
@@ -44,15 +46,19 @@ impl StoryRun {
             total: ids.len(),
             confirmed: 0,
             message: "已排队，每项仅推进一步".into(),
+            follow_up: None,
         };
         self.remaining = ids;
+        self.expected_step = None;
         Ok(self.snapshot.total)
     }
 
     pub fn stop(&mut self, reason: String) {
         self.snapshot.active = false;
+        self.snapshot.follow_up = None;
         self.snapshot.message = reason;
         self.pending = None;
+        self.expected_step = None;
         self.remaining.clear();
     }
 
@@ -71,22 +77,53 @@ impl StoryRun {
             self.stop(format!("剧情 #{id} 状态已变化，已停止。请刷新核对。"));
             return None;
         };
+        if self.expected_step.take().is_some_and(|step| task.state != Some(1) || task.cur_step_id != Some(step)) {
+            self.stop(format!("剧情 #{id} 的步骤已变化，请刷新后核对。"));
+            return None;
+        }
         self.pending = Some(Pending {
             id,
             state: task.state,
             step: task.cur_step_id,
             sent_ms,
             deadline: now + REPLY_TIMEOUT,
+            readback_ms: None,
         });
         self.snapshot.message = format!("剧情 #{id} 等待服务器更新");
         Some(id)
+    }
+
+    /// A 6_2 response can be just an echo. Ask for a fresh task list once,
+    /// without resending the write or extending its deadline.
+    pub fn request_readback(&mut self, now: Instant, sent_ms: u64) -> bool {
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.readback_ms.is_some() || now >= p.deadline
+            || p.deadline.saturating_duration_since(now) > Duration::from_secs(6)
+        {
+            return false;
+        }
+        p.readback_ms = Some(sent_ms);
+        self.snapshot.message = format!("剧情 #{} 等待任务列表复核，未重复提交", p.id);
+        true
+    }
+
+    pub fn continue_task(&mut self, id: i64, step: i64, tasks: &[TaskItem]) -> Result<(), &'static str> {
+        if self.snapshot.follow_up != Some((id, step))
+            || !current_task(tasks, id).is_some_and(|t| t.state == Some(1) && t.cur_step_id == Some(step))
+        {
+            return Err("步骤已变化，请先刷新剧情。");
+        }
+        self.start(vec![id], tasks)?;
+        self.expected_step = Some(step);
+        Ok(())
     }
 
     pub fn observe(&mut self, pkt: &XtPacket) {
         let Some(p) = &self.pending else { return };
         if pkt.direction != PacketDirection::Inbound
             || pkt.ext != "TaskExtension"
-            || !matches!(pkt.cmd.as_str(), "6_4" | "6_2")
+            || !matches!(pkt.cmd.as_str(), "6_4" | "6_2" | "6_0")
+            || (pkt.cmd == "6_0" && !p.readback_ms.is_some_and(|sent| pkt.timestamp_ms >= sent))
             || pkt.timestamp_ms < p.sent_ms
             || pkt.timestamp_ms >= p.sent_ms.saturating_add(REPLY_TIMEOUT.as_millis() as u64)
         {
@@ -96,16 +133,17 @@ impl StoryRun {
             return;
         };
         let is_match = |t: &TaskItem| t.story_id() == Some(p.id);
-        let update = ["tasks", "tl", "list", "data"]
+        let mut updates = ["tasks", "tl", "list", "data"]
             .iter()
             .filter_map(|k| obj.get(*k).and_then(Value::as_array))
             .flatten()
-            .chain(obj.get("task"))
+            .chain(obj.get("task").filter(|_| pkt.cmd != "6_0"))
             .filter_map(|row| {
                 parse_task_item(row).map(|task| (task, row.as_object().is_some_and(is_rejected)))
             })
-            .find(|(task, _)| is_match(task))
-            .or_else(|| {
+            .filter(|(task, _)| is_match(task));
+        let update = updates.next().or_else(|| {
+                if pkt.cmd == "6_0" { return None; }
                 parse_task_item(&Value::Object(obj.clone()))
                     .filter(is_match)
                     .map(|task| (task, false))
@@ -114,12 +152,16 @@ impl StoryRun {
             return;
         };
         let id = p.id;
+        if updates.next().is_some() {
+            self.stop(format!("剧情 #{id} 收到重复记录，请重新同步。"));
+            return;
+        }
         if row_rejected || is_rejected(obj) || matches!(task.state, Some(-1 | 4)) {
             self.stop(format!("剧情 #{id} 被拒绝或已放弃，已停止。"));
             return;
         }
         // A 6_2 echo, repeated 6_4, or a missing field isn't a state transition.
-        if pkt.cmd != "6_4" {
+        if pkt.cmd == "6_2" {
             return;
         }
         let advanced = matches!(task.state, Some(2 | 3))
@@ -132,6 +174,9 @@ impl StoryRun {
         self.pending = None;
         self.snapshot.confirmed += 1;
         self.snapshot.active = !self.remaining.is_empty();
+        if self.snapshot.total == 1 && task.state == Some(1) {
+            self.snapshot.follow_up = task.cur_step_id.filter(|step| *step >= 0).map(|step| (id, step));
+        }
         self.snapshot.message = if self.snapshot.active {
             format!("剧情 #{id} 已更新，准备下一项")
         } else {
@@ -190,6 +235,39 @@ mod tests {
         assert_eq!(run.snapshot.confirmed, 1);
         run.observe(&reply("6_4", json!({"tl":[{"task_id":2,"s":2}]})));
         assert_eq!(run.snapshot.confirmed, 2);
+        assert!(!run.snapshot.active);
+    }
+
+    #[test]
+    fn readback_is_once_only_and_continuation_is_bound_to_the_observed_step() {
+        let mut run = StoryRun::default();
+        let mut tasks = tasks();
+        let now = Instant::now();
+        run.start(vec![1], &tasks).unwrap();
+        assert_eq!(run.poll(now, 100, &tasks), Some(1));
+        let mut list = reply("6_0", json!({"tl":[{"tid":1, "s":1, "t":3}]}));
+        run.observe(&list);
+        assert!(!run.request_readback(now + Duration::from_secs(3), 3100));
+        assert!(run.request_readback(now + Duration::from_secs(4), 4100));
+        assert!(!run.request_readback(now + Duration::from_secs(5), 5100));
+        run.observe(&list);
+        assert_eq!(run.snapshot.confirmed, 0);
+        list.timestamp_ms = 4200;
+        run.observe(&list);
+        assert_eq!(run.snapshot.follow_up, Some((1, 3)));
+        assert_eq!(run.poll(now, 4300, &tasks), None);
+        assert!(run.continue_task(1, 3, &tasks).is_err());
+        tasks[0].cur_step_id = Some(3);
+        assert!(run.continue_task(1, 3, &tasks).is_ok());
+        assert!(run.continue_task(1, 3, &tasks).is_err());
+        assert_eq!(run.poll(now, 4300, &tasks), Some(1));
+        let mut update = reply("6_4", json!({"tid":1,"s":1,"t":4}));
+        update.timestamp_ms = 4400;
+        run.observe(&update);
+        tasks[0].cur_step_id = Some(4);
+        run.continue_task(1, 4, &tasks).unwrap();
+        tasks[0].cur_step_id = Some(5);
+        assert_eq!(run.poll(now, 4500, &tasks), None);
         assert!(!run.snapshot.active);
     }
 

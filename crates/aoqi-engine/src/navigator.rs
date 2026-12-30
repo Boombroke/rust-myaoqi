@@ -311,6 +311,7 @@ pub fn is_cacheable_get_response(url: &Url, content_type: Option<&str>) -> bool 
 /// Custom `NavigatorBackend` with live cookie/Referer injection, local LRU disk
 /// cache, SHA-256 verified compatibility patches, and full SmartFox TCP tapping.
 pub struct AoqiNavigatorBackend {
+    closed_movie: Arc<std::sync::atomic::AtomicBool>,
     spawner: futures::executor::LocalSpawner,
     runtime: tokio::runtime::Handle,
     client: reqwest::Client,
@@ -372,6 +373,7 @@ impl AoqiNavigatorBackend {
             upgrade_to_https: config.upgrade_to_https,
             socket_mode: config.socket_mode,
             extra_allowed_hosts: config.extra_allowed_hosts,
+            closed_movie: bridge.begin_movie(),
             bridge,
             packet_tap,
             cache,
@@ -489,6 +491,11 @@ impl NavigatorBackend for AoqiNavigatorBackend {
             });
         }
 
+        let closed_movie = (resolved_url.host_str() == Some("aoqi.100bt.com")
+            && resolved_url.path().strip_prefix("/play/closed~")
+                .and_then(|v| v.strip_suffix(".swf"))
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| self.closed_movie.clone());
         let requested_url_str = resolved_url.to_string();
         let method = request.method();
         let body = request.body().clone();
@@ -505,6 +512,14 @@ impl NavigatorBackend for AoqiNavigatorBackend {
         // Non-blocking multi-core cache lookup + network fallback: NEVER block the main
         // UI/render thread on disk I/O or SHA-256 verification during 200-SWF burst loads!
         Box::pin(async move {
+            let observe_movie = |data: &[u8]| {
+                if let Some(flag) = &closed_movie {
+                    if data.len() >= 8 && matches!(&data[..3], b"FWS" | b"CWS" | b"ZWS") {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        logger.log_src(LogLevel::Info, "availability", "游戏已加载官方休息画面");
+                    }
+                }
+            };
             if method == NavigationMethod::Get && body.is_none() {
                 let cache_for_read = cache.clone();
                 let url_for_read = requested_url_str.clone();
@@ -516,6 +531,7 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                 })
                 .await;
                 if let Some(cached_bytes) = cached {
+                    observe_movie(&cached_bytes);
                     let served = apply_patch_override(
                         &manifest,
                         &requested_url_str,
@@ -668,6 +684,7 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                     })?
                     .to_vec();
 
+                if !redirected { observe_movie(&raw_bytes); }
                 if should_cache {
                     // Persist newly downloaded SWFs asynchronously off the hot load path
                     // so Flash receives the response immediately without waiting for disk flush.

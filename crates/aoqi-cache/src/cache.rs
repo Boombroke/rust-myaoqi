@@ -104,6 +104,19 @@ pub struct AssetCache {
 struct VisualRules {
     battle: HashMap<u32, u32>,
     icons: HashMap<u32, u32>,
+    pairs: [[u32; 2]; 3],
+}
+
+// Concrete file families observed in the client cache. Preserve path, numeric
+// revision and padding; resource IDs are independent across families.
+const EXTRA_VISUALS: [&str; 3] = ["skin/a", "nicknamecard/view/nicknamecard", "battleeffect/effect"];
+fn extra_asset(rest: &str) -> Option<(usize, u32, &str)> {
+    let (k, file) = EXTRA_VISUALS.iter().enumerate()
+        .find_map(|(k, prefix)| rest.strip_prefix(prefix).map(|file| (k, file)))?;
+    let (id, revision) = file.strip_suffix(".swf")?.split_once('~')?;
+    if id.is_empty() || (k == 0 && id.len() != 6) || revision.is_empty()
+        || !id.bytes().chain(revision.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    Some((k, id.parse().ok()?,revision))
 }
 
 impl VisualRules {
@@ -111,6 +124,14 @@ impl VisualRules {
     fn candidate(&self, url: &str) -> Option<String> {
         let rest = url.strip_prefix("http://aoqi.100bt.com/play/")
             .or_else(|| url.strip_prefix("https://aoqi.100bt.com/play/"))?;
+        if let Some((k, id, revision)) = extra_asset(rest) {
+            let [src, dst] = self.pairs[k];
+            if src == 0 || dst == 0 || src == dst || id != src { return None; }
+            let base = url.strip_suffix(rest)?;
+            let prefix = EXTRA_VISUALS[k];
+            let width = if k == 0 { 6 } else { 1 };
+            return Some(format!("{base}{prefix}{dst:0width$}~{revision}.swf"));
+        }
         let (file, rules) = if let Some(file) = rest.strip_prefix("battleaction/action") {
             (file, &self.battle)
         } else {
@@ -128,8 +149,33 @@ impl VisualRules {
 
 impl AssetCache {
     pub fn set_visual_rules(&self, battle: impl Iterator<Item=(u32,u32)>, icons: impl Iterator<Item=(u32,u32)>) {
-        let rules = VisualRules { battle: battle.collect(), icons: icons.collect() };
-        *self.visuals.lock().unwrap_or_else(|e| e.into_inner()) = rules;
+        let mut rules = self.visuals.lock().unwrap_or_else(|e| e.into_inner());
+        rules.battle = battle.collect();
+        rules.icons = icons.collect();
+    }
+
+    pub fn set_local_visual_pairs(&self, pairs: [[u32; 2]; 3]) {
+        self.visuals.lock().unwrap_or_else(|e| e.into_inner()).pairs = pairs;
+    }
+
+    /// Only offer pairs actually present in the same origin and revision.
+    pub fn visual_catalog(&self) -> [Vec<Vec<u32>>; 3] {
+        let mut groups = BTreeMap::<(usize, bool, String), Vec<u32>>::new();
+        for key in self.lock_state().entries.keys() {
+            let Some(url) = key.strip_prefix(URL_KEY_PREFIX) else { continue };
+            let Some(rest) = url.strip_prefix("http://aoqi.100bt.com/play/")
+                .or_else(|| url.strip_prefix("https://aoqi.100bt.com/play/")) else { continue };
+            if let Some((k, id, rev)) = extra_asset(rest) {
+                groups.entry((k,url.starts_with("https:"),rev.into())).or_default().push(id);
+            }
+        }
+        let mut result: [Vec<Vec<u32>>; 3] = Default::default();
+        for ((k,_,_), mut ids) in groups {
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len()>1 { result[k].push(ids); }
+        }
+        result
     }
 
     pub fn get_display_bytes(&self, url: &str) -> Option<Vec<u8>> {
