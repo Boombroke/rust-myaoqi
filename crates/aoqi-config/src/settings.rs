@@ -7,9 +7,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use aoqi_protocol::{
-    AccountProfileSummary, BattleMode, DailyPresetConfig, EngineBackendKind, GraphicsBackendPref,
-    ModelTransmogRule, PanelTab, PerformancePreset, QueueConfig, StageQualityPref, StrategyConfig,
-    ThemeKind,
+    AccountProfileSummary, BagCodePreset, BattleMode, DailyPresetConfig, EngineBackendKind,
+    FrameRateTarget, GraphicsBackendPref, ModelTransmogRule, PanelTab, PerformancePreset,
+    QueueConfig, ResolutionTarget, StageQualityPref, StrategyConfig, ThemeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +78,7 @@ impl Default for EngineSettings {
     }
 }
 
-/// Performance tuning, hardware auto-tuning, frame-rate caps, and GPU options.
+/// Performance tuning, hardware auto-tuning, resolution & frame-rate targets, and GPU options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceSettings {
@@ -86,9 +86,18 @@ pub struct PerformanceSettings {
     pub hardware_auto_tuned: bool,
     pub graphics_backend: GraphicsBackendPref,
     pub quality: StageQualityPref,
+    /// Target display/internal resolution tier (`Auto` / `720P` / `1080P` / `1440P` / `4K`).
+    pub resolution: ResolutionTarget,
+    /// Target presentation FPS tier (`Auto` / `30` / `60` / `90` / `120`).
+    pub fps_target: FrameRateTarget,
+    /// Effective numeric target FPS (0 = paused/headless, 10..=120).
     pub target_fps: u32,
     pub speed: u8,
     pub slim_effects: bool,
+    /// Runtime dynamic resolution & load protection when frames approach budget.
+    pub auto_adapt: bool,
+    /// Automatically lowers background/low-spec render overhead while Daily/Queue automation runs.
+    pub automation_eco_throttle: bool,
     pub background_sleep: bool,
     pub background_fps: u32,
     pub headless_grind_0fps: bool,
@@ -104,9 +113,13 @@ impl Default for PerformanceSettings {
             hardware_auto_tuned: false,
             graphics_backend: GraphicsBackendPref::Auto,
             quality: preset.recommended_quality(),
+            resolution: ResolutionTarget::Auto,
+            fps_target: FrameRateTarget::Auto,
             target_fps: preset.recommended_fps(),
             speed: 1,
             slim_effects: preset.recommended_slim_effects(),
+            auto_adapt: true,
+            automation_eco_throttle: true,
             background_sleep: true,
             background_fps: 5,
             headless_grind_0fps: false,
@@ -142,6 +155,10 @@ pub struct GameSettings {
     pub function_window_scale: u32,
     pub model_rules: Vec<ModelTransmogRule>,
     pub bag_transmog_rules: Vec<ModelTransmogRule>,
+    /// 同步改模通灵兽
+    pub sync_transmog_spirit: bool,
+    /// 本地保存的背包码方案列表
+    pub bag_presets: Vec<BagCodePreset>,
 }
 
 impl Default for GameSettings {
@@ -169,6 +186,8 @@ impl Default for GameSettings {
             function_window_scale: 100,
             model_rules: Vec::new(),
             bag_transmog_rules: Vec::new(),
+            sync_transmog_spirit: false,
+            bag_presets: Vec::new(),
         }
     }
 }
@@ -309,7 +328,14 @@ impl AppSettings {
     pub fn apply_preset(&mut self, preset: PerformancePreset) {
         self.performance.preset = preset;
         self.performance.quality = preset.recommended_quality();
-        self.performance.target_fps = preset.recommended_fps();
+        self.performance.target_fps = if matches!(preset, PerformancePreset::HeadlessGrind) {
+            0
+        } else {
+            self.performance
+                .fps_target
+                .as_fps()
+                .unwrap_or_else(|| preset.recommended_fps())
+        };
         self.performance.slim_effects = preset.recommended_slim_effects();
         self.performance.low_power_gpu = preset.recommended_low_power_gpu();
 
@@ -319,6 +345,7 @@ impl AppSettings {
                 self.performance.background_fps = 1;
                 self.performance.headless_grind_0fps = false;
                 self.performance.gc_interval_secs = 25;
+                self.performance.auto_adapt = true;
                 self.display.enhance = true;
                 self.display.frame_interp = 0;
                 self.game.full_battle_effects = false;
@@ -332,6 +359,7 @@ impl AppSettings {
                 self.performance.background_fps = 5;
                 self.performance.headless_grind_0fps = false;
                 self.performance.gc_interval_secs = 45;
+                self.performance.auto_adapt = true;
                 self.display.enhance = true;
                 self.display.frame_interp = 0;
                 self.game.full_battle_effects = false;
@@ -346,7 +374,7 @@ impl AppSettings {
                 self.performance.headless_grind_0fps = false;
                 self.performance.gc_interval_secs = 60;
                 self.display.enhance = true;
-                self.display.frame_interp = 0;
+                self.display.frame_interp = if self.performance.target_fps >= 90 { 1 } else { 0 };
                 self.game.full_battle_effects = true;
                 self.memory.soft_limit_mb = 4_608;
                 self.memory.hard_limit_mb = 7_680;
@@ -369,9 +397,21 @@ impl AppSettings {
         self.normalize();
     }
 
-    /// Auto-tune performance settings from a detected [`HardwareProfile`].
+    /// Auto-tune performance settings (preset, resolution, FPS, quality, interp)
+    /// from a detected [`HardwareProfile`] (CPU/RAM + live Intel/AMD/NVIDIA GPU + monitor).
     pub fn apply_hardware_profile(&mut self, hw: &HardwareProfile) {
+        self.performance.resolution = ResolutionTarget::Auto;
+        self.performance.fps_target = FrameRateTarget::Auto;
         self.apply_preset(hw.recommended_preset);
+        self.performance.quality = hw.recommended_quality;
+        self.performance.target_fps = hw.resolve_fps(FrameRateTarget::Auto, hw.recommended_preset);
+        self.performance.auto_adapt = true;
+        self.performance.automation_eco_throttle = true;
+        self.display.frame_interp = hw.recommended_frame_interp;
+        // Never force LowPower if the detected adapter is already a high/mid discrete GPU.
+        if let Some(ref gpu) = hw.gpu {
+            self.performance.low_power_gpu = gpu.tier.is_integrated_or_software();
+        }
         self.performance.hardware_auto_tuned = true;
         if let Some(acc) = self
             .accounts

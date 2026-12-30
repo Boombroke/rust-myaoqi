@@ -72,6 +72,7 @@ pub const WAIT_TIMEOUT: u32 = 258;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 
 pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001;
+#[allow(dead_code)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const MEM_COMMIT: u32 = 0x0000_1000;

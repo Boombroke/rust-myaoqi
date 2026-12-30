@@ -979,4 +979,116 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn accounts_display_card_renders_720p_to_4k_and_30_to_120fps_cleanly() {
+        use aoqi_protocol::{
+            DisplaySpec, FrameRateTarget, GpuClass, GpuInfoSummary, GpuTier, GpuVendor,
+            ResolutionTarget,
+        };
+
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.hardware = HardwareProfile::with_gpu_and_display(
+            16_384,
+            12,
+            GpuInfoSummary {
+                vendor: GpuVendor::Intel,
+                class: GpuClass::Integrated,
+                tier: GpuTier::MainstreamIgpu,
+                vendor_id: 0x8086,
+                name: "Intel(R) Iris(R) Xe Graphics".to_owned(),
+                backend: "Vulkan".to_owned(),
+            },
+            DisplaySpec {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 144,
+            },
+        );
+        fx.settings.display.panel_tab = PanelTab::Accounts;
+        fx.settings.display.sidebar_collapsed = false;
+        fx.settings.performance.resolution = ResolutionTarget::P1440;
+        fx.settings.performance.fps_target = FrameRateTarget::Fps90;
+
+        for _ in 0..3 {
+            let out = fx.run_frame(&ctx, &mut app, default_input(1280.0, 760.0));
+            assert!(out.stage_rect.is_some());
+            assert!(app.state.sidebar_width <= 381.0);
+        }
+    }
+
+    #[test]
+    fn all_eight_mypura_tabs_and_every_subtab_render_cleanly_within_bounds() {
+        use crate::state::{
+            ActivitySubTab, DailySubTab, GrindSubTab, LineupSubTab, ResourceSubTab, StoryFilter,
+        };
+
+        let ctx = Context::default();
+        let mut app = AoqiUiApp::new();
+        let mut fx = TestFixture::rich();
+        fx.settings.display.sidebar_collapsed = false;
+        app.state.dev_mode = false;
+
+        let (win_w, win_h) = (1280.0, 760.0);
+        for tab in PanelTab::CONSUMER_EIGHT {
+            fx.settings.display.panel_tab = tab;
+            match tab {
+                PanelTab::Resources => {
+                    for sub in ResourceSubTab::ALL {
+                        app.state.resource_sub_tab = sub;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                PanelTab::Daily => {
+                    for sub in DailySubTab::ALL {
+                        app.state.daily_sub_tab = sub;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                PanelTab::Queue => {
+                    for sub in GrindSubTab::ALL {
+                        app.state.grind_sub_tab = sub;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                PanelTab::Activity => {
+                    for sub in ActivitySubTab::ALL {
+                        app.state.activity_sub_tab = sub;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                PanelTab::Battle => {
+                    for sub in LineupSubTab::ALL {
+                        app.state.lineup_sub_tab = sub;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                PanelTab::Story => {
+                    for f in StoryFilter::ALL {
+                        app.state.story_filter = f;
+                        let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                        assert!(out.stage_rect.is_some());
+                        assert!(app.state.sidebar_width <= 381.0);
+                    }
+                }
+                _ => {
+                    let out = fx.run_frame(&ctx, &mut app, default_input(win_w, win_h));
+                    assert!(out.stage_rect.is_some());
+                    assert!(app.state.sidebar_width <= 381.0);
+                }
+            }
+        }
+    }
 }

@@ -8,7 +8,7 @@ pub mod mypura_import;
 pub mod paths;
 pub mod settings;
 
-pub use hardware::HardwareProfile;
+pub use hardware::{classify_gpu, detect_primary_display, HardwareProfile};
 pub use paths::{sanitize_account_id, RuntimePaths};
 pub use settings::{
     detect_default_browser_path, split_args, AppSettings, DisplaySettings, EngineSettings,
@@ -761,5 +761,164 @@ memory_csv=false
         assert!(paths.profiles_dir.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_classifier_covers_intel_amd_nvidia_and_software_accurately() {
+        use aoqi_protocol::{DisplaySpec, FrameRateTarget, GpuClass, GpuInfoSummary, GpuTier, GpuVendor, ResolutionTarget};
+
+        // Intel iGPUs & Arc dGPUs
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Integrated, "Intel(R) HD Graphics 620"),
+            (GpuVendor::Intel, GpuTier::EntryIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Integrated, "Intel(R) UHD Graphics 630"),
+            (GpuVendor::Intel, GpuTier::EntryIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Integrated, "Intel(R) UHD Graphics 770"),
+            (GpuVendor::Intel, GpuTier::MainstreamIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Integrated, "Intel(R) Iris(R) Xe Graphics"),
+            (GpuVendor::Intel, GpuTier::MainstreamIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Integrated, "Intel(R) Arc(TM) 140V GPU"),
+            (GpuVendor::Intel, GpuTier::HighIgpuOrEntryDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x8086, GpuClass::Discrete, "Intel(R) Arc(TM) B580 Graphics"),
+            (GpuVendor::Intel, GpuTier::MidHighDgpu)
+        );
+
+        // AMD iGPUs & RX dGPUs
+        assert_eq!(
+            classify_gpu(0x1002, GpuClass::Integrated, "AMD Radeon(TM) Vega 3 Graphics"),
+            (GpuVendor::Amd, GpuTier::EntryIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x1002, GpuClass::Integrated, "AMD Radeon(TM) 610M"),
+            (GpuVendor::Amd, GpuTier::MainstreamIgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x1002, GpuClass::Integrated, "AMD Radeon(TM) 780M Graphics"),
+            (GpuVendor::Amd, GpuTier::HighIgpuOrEntryDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x1002, GpuClass::Discrete, "AMD Radeon RX 7800 XT"),
+            (GpuVendor::Amd, GpuTier::MidHighDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x1002, GpuClass::Discrete, "AMD Radeon RX 9070 XT"),
+            (GpuVendor::Amd, GpuTier::FlagshipDgpu)
+        );
+
+        // NVIDIA GTX/RTX & Software fallback
+        assert_eq!(
+            classify_gpu(0x10DE, GpuClass::Discrete, "NVIDIA GeForce GTX 1650"),
+            (GpuVendor::Nvidia, GpuTier::HighIgpuOrEntryDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x10DE, GpuClass::Discrete, "NVIDIA GeForce RTX 5070 Laptop GPU"),
+            (GpuVendor::Nvidia, GpuTier::MidHighDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x10DE, GpuClass::Discrete, "NVIDIA GeForce RTX 5090"),
+            (GpuVendor::Nvidia, GpuTier::FlagshipDgpu)
+        );
+        assert_eq!(
+            classify_gpu(0x1414, GpuClass::Cpu, "Microsoft Basic Render Driver"),
+            (GpuVendor::Software, GpuTier::Software)
+        );
+
+        // End-to-end HardwareProfile recommendations across low/mid/high machines:
+        let mon_1080_60 = DisplaySpec { width: 1920, height: 1080, refresh_hz: 60 };
+        let mon_2k_144 = DisplaySpec { width: 2560, height: 1440, refresh_hz: 144 };
+        let mon_4k_120 = DisplaySpec { width: 3840, height: 2160, refresh_hz: 120 };
+
+        // 1. Old Intel UHD 620 laptop (8 GB / 4 cores) -> Potato 720P @ 30 FPS
+        let intel_old = HardwareProfile::with_gpu_and_display(
+            8_192,
+            4,
+            GpuInfoSummary {
+                vendor: GpuVendor::Intel,
+                class: GpuClass::Integrated,
+                tier: GpuTier::EntryIgpu,
+                vendor_id: 0x8086,
+                name: "Intel(R) UHD Graphics 620".to_owned(),
+                backend: "Vulkan".to_owned(),
+            },
+            mon_1080_60,
+        );
+        assert_eq!(intel_old.recommended_preset, PerformancePreset::Potato);
+        assert_eq!(intel_old.recommended_resolution, ResolutionTarget::P720);
+        assert_eq!(intel_old.recommended_fps, FrameRateTarget::Fps30);
+
+        // 2. Modern AMD 610M / Intel Iris Xe (16 GB / 12 cores on 2K 144Hz panel) -> Balanced 1080P @ 60 FPS
+        let amd_610m = HardwareProfile::with_gpu_and_display(
+            16_384,
+            12,
+            GpuInfoSummary {
+                vendor: GpuVendor::Amd,
+                class: GpuClass::Integrated,
+                tier: GpuTier::MainstreamIgpu,
+                vendor_id: 0x1002,
+                name: "AMD Radeon(TM) 610M".to_owned(),
+                backend: "Vulkan".to_owned(),
+            },
+            mon_2k_144,
+        );
+        assert_eq!(amd_610m.recommended_preset, PerformancePreset::Balanced);
+        assert_eq!(amd_610m.recommended_resolution, ResolutionTarget::P1080);
+        assert_eq!(amd_610m.recommended_fps, FrameRateTarget::Fps60);
+        assert_eq!(amd_610m.recommended_quality, StageQualityPref::Low);
+
+        // 3. AMD 780M high-end iGPU (32 GB / 16 cores on 2K 144Hz) -> Balanced 1440P @ 90 FPS
+        let amd_780m = HardwareProfile::with_gpu_and_display(
+            32_768,
+            16,
+            GpuInfoSummary {
+                vendor: GpuVendor::Amd,
+                class: GpuClass::Integrated,
+                tier: GpuTier::HighIgpuOrEntryDgpu,
+                vendor_id: 0x1002,
+                name: "AMD Radeon(TM) 780M".to_owned(),
+                backend: "Vulkan".to_owned(),
+            },
+            mon_2k_144,
+        );
+        assert_eq!(amd_780m.recommended_resolution, ResolutionTarget::P1440);
+        assert_eq!(amd_780m.recommended_fps, FrameRateTarget::Fps90);
+
+        // 4. RTX 5070 dGPU on 4K 120Hz display -> HighQuality 4K @ 120 FPS (2x MSAA for VRAM balance)
+        let rtx_4k = HardwareProfile::with_gpu_and_display(
+            32_768,
+            16,
+            GpuInfoSummary {
+                vendor: GpuVendor::Nvidia,
+                class: GpuClass::Discrete,
+                tier: GpuTier::MidHighDgpu,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 5070 Laptop GPU".to_owned(),
+                backend: "Vulkan".to_owned(),
+            },
+            mon_4k_120,
+        );
+        assert_eq!(rtx_4k.recommended_preset, PerformancePreset::HighQuality);
+        assert_eq!(rtx_4k.recommended_resolution, ResolutionTarget::P2160);
+        assert_eq!(rtx_4k.recommended_fps, FrameRateTarget::Fps120);
+        assert_eq!(rtx_4k.recommended_quality, StageQualityPref::Medium);
+        assert_eq!(rtx_4k.recommended_frame_interp, 1);
+
+        // 5. Partial TOML backwards compatibility for Wave 20 fields
+        let mut s = AppSettings::default();
+        s.apply_hardware_profile(&rtx_4k);
+        assert_eq!(s.performance.resolution, ResolutionTarget::Auto);
+        assert_eq!(s.performance.fps_target, FrameRateTarget::Auto);
+        assert_eq!(s.performance.target_fps, 120);
+        assert!(s.performance.auto_adapt);
+        assert!(s.performance.automation_eco_throttle);
     }
 }

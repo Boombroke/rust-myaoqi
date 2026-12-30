@@ -1,21 +1,20 @@
-//! Tab 4 — 战斗与策略 (BattleMode 0/1/2, 1x..10x speed, full MyPura gameplay
-//! toggles & cosmetics, Interactive Battle Replay Inspector, Strategy &
-//! Formation Library editor).
+//! Tab 6 — 阵容 (1:1 aligned with MyPura 2.0.1:
+//! 3 sub-tabs 「阵型解析」官方/My阵型码+九宫格预览+连战布阵 · 「阵型管理」本地阵型库+背包码管理 · 「攻略封印」关卡搜索+封印精灵管理).
+//! Also exports `draw_replay_inspector` used by `刷关 -> 战斗回放`.
 
 use aoqi_protocol::{
-    BattleMode, BattleSummary, FormationSlot, FormationSpec, ModelTransmogRule,
-    CARD_SURFACE_PRESETS, FORMATION_TYPE_PRESETS, USER_SKIN_PRESETS,
+    BattleSummary, FormationSlot, FormationSpec, FORMATION_TYPE_PRESETS,
 };
 use egui::{
     Align2, Button, Color32, ComboBox, CornerRadius, DragValue, FontId, Frame, Grid, Margin, Pos2,
-    Rect, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, Ui, Vec2,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::state::{UiAction, UiState, UiViewData};
+use crate::state::{LineupSubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    card, format_damage_zh, metric_tile, mini_action_button, primary_button, secondary_button,
-    section_label, status_pill, tag_badge, toggle_row,
+    card, danger_button, format_damage_zh, metric_tile, mini_action_button, primary_button,
+    secondary_button, section_label, status_pill, tag_badge, toggle_row,
 };
 
 pub fn draw(
@@ -25,355 +24,332 @@ pub fn draw(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    // 1. Battle Mode & Speed Control Card
-    card(ui, palette, Some("战斗模式与倍速"), None, |ui| {
-        ui.columns(3, |cols| {
-            for (idx, mode) in BattleMode::ALL.iter().copied().enumerate() {
-                let selected = view.settings.game.battle_mode == mode;
-                let fill = if selected {
-                    palette.accent
-                } else {
-                    palette.card_elevated_bg
-                };
-                let stroke = if selected {
-                    Stroke::new(1.0, palette.accent_hover)
-                } else {
-                    Stroke::new(1.0, palette.border)
-                };
-                let color = if selected {
-                    palette.on_accent
-                } else {
-                    palette.text_secondary
-                };
-                let short_label = match mode {
-                    BattleMode::Full => "完整动画",
-                    BattleMode::Simplified => "精简加速",
-                    BattleMode::UltraFast => "极速跳过",
-                };
-                if cols[idx]
-                    .add_sized(
-                        Vec2::new(cols[idx].available_width(), 26.0),
-                        Button::new(RichText::new(short_label).size(11.5).strong().color(color))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(5)),
+    // Sub-tab switcher: 阵型解析 | 阵型管理 | 攻略封印 (exact MyPura 2.0.1 阵容 layout)
+    ui.columns(LineupSubTab::ALL.len(), |cols| {
+        for (idx, sub) in LineupSubTab::ALL.iter().copied().enumerate() {
+            let selected = state.lineup_sub_tab == sub;
+            if cols[idx]
+                .add_sized(
+                    Vec2::new(cols[idx].available_width(), 24.0),
+                    Button::new(
+                        RichText::new(sub.label_zh())
+                            .size(11.5)
+                            .strong()
+                            .color(if selected {
+                                palette.on_accent
+                            } else {
+                                palette.text_secondary
+                            }),
                     )
-                    .clicked()
-                {
-                    view.settings.game.battle_mode = mode;
-                    actions.push(UiAction::SetBattleMode(mode));
-                }
-            }
-        });
-
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("倍速").size(11.5).color(palette.text_secondary));
-            if ui
-                .add(Slider::new(&mut view.settings.performance.speed, 1..=10).suffix("x"))
-                .changed()
-            {
-                actions.push(UiAction::SetSpeed(view.settings.performance.speed));
-            }
-        });
-        ui.columns(6, |cols| {
-            for (idx, sp) in [1u8, 2, 3, 5, 8, 10].iter().copied().enumerate() {
-                let sel = view.settings.performance.speed == sp;
-                if cols[idx]
-                    .add_sized(
-                        Vec2::new(cols[idx].available_width(), 22.0),
-                        Button::new(
-                            RichText::new(format!("{sp}x"))
-                                .size(11.0)
-                                .strong()
-                                .color(if sel {
-                                    palette.on_accent
-                                } else {
-                                    palette.text_secondary
-                                }),
-                        )
-                        .fill(if sel {
-                            palette.accent
+                    .fill(if selected {
+                        palette.secondary_accent
+                    } else {
+                        palette.card_elevated_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            palette.secondary_accent
                         } else {
-                            palette.card_elevated_bg
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if sel { palette.accent_hover } else { palette.border },
-                        ))
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
-                    view.settings.performance.speed = sp;
-                    actions.push(UiAction::SetSpeed(sp));
-                }
-            }
-        });
-    });
-
-    ui.add_space(6.0);
-
-    // 2. Authentic MyPura 2.0.1 Battle, Evolution, Model Transmog & Cosmetics Card
-    card(ui, palette, Some("战斗 · 进化与外观"), None, |ui| {
-        let g = &mut view.settings.game;
-        Grid::new("aoqi_battle_toggles_grid")
-            .num_columns(2)
-            .spacing(Vec2::new(6.0, 4.0))
-            .show(ui, |ui| {
-                toggle_row(
-                    ui,
-                    palette,
-                    "自动回血",
-                    Some("手动和刷关战斗自动回血"),
-                    &mut g.auto_recovery,
-                );
-                toggle_row(
-                    ui,
-                    palette,
-                    "完整战斗特效",
-                    Some("保留全部战斗技能与粒子特效"),
-                    &mut g.full_battle_effects,
-                );
-                ui.end_row();
-
-                toggle_row(
-                    ui,
-                    palette,
-                    "自动回溯原位",
-                    Some("精灵选择继承进化时保持背包顺序"),
-                    &mut g.restore,
-                );
-                toggle_row(
-                    ui,
-                    palette,
-                    "自动设置精英",
-                    Some("精灵选择领取或进化时自动设置为精英"),
-                    &mut g.auto_elite,
-                );
-                ui.end_row();
-
-                toggle_row(
-                    ui,
-                    palette,
-                    "继承同步背包码",
-                    Some("精灵选择继承进化时同步更新背包码"),
-                    &mut g.sync_evolved_packages,
-                );
-                toggle_row(
-                    ui,
-                    palette,
-                    "稀有源兽提醒",
-                    Some("执行日常期间获得稀有源兽将会通知"),
-                    &mut g.rare_reminder,
-                );
-                ui.end_row();
-
-                toggle_row(
-                    ui,
-                    palette,
-                    "背包 H5 模型",
-                    Some("即时切换，缺少资源时使用原模型"),
-                    &mut g.backpack_hd,
-                );
-                toggle_row(
-                    ui,
-                    palette,
-                    "滚轮调整控件",
-                    Some("兼容 Pro 滚轮操作"),
-                    &mut g.wheel_adjust_controls,
-                );
-                ui.end_row();
-
-                toggle_row(
-                    ui,
-                    palette,
-                    "战斗改模",
-                    Some("在战斗中按下方改模规则替换精灵外观"),
-                    &mut g.model_battle,
-                );
-                toggle_row(
-                    ui,
-                    palette,
-                    "背包改模",
-                    Some("在背包中按改模规则替换精灵外观"),
-                    &mut g.model_bag,
-                );
-                ui.end_row();
-            });
-
-        ui.add_space(5.0);
-        let sel_w = (ui.available_width() - 78.0).clamp(110.0, 200.0);
-        Grid::new("aoqi_cosmetic_presets_grid")
-            .num_columns(2)
-            .spacing(Vec2::new(6.0, 4.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("荣誉卡面").size(11.5).color(palette.text_secondary));
-                let cur_card = CARD_SURFACE_PRESETS
-                    .iter()
-                    .find(|&&(id, _)| id == g.card_surface)
-                    .map(|&(_, n)| n)
-                    .unwrap_or("自定义");
-                ComboBox::from_id_salt("combo_card_surface")
-                    .width(sel_w)
-                    .selected_text(cur_card)
-                    .show_ui(ui, |ui| {
-                        for &(id, label) in CARD_SURFACE_PRESETS {
-                            ui.selectable_value(&mut g.card_surface, id, label);
-                        }
-                    });
-                ui.end_row();
-
-                ui.label(RichText::new("形象卡").size(11.5).color(palette.text_secondary));
-                let cur_skin = USER_SKIN_PRESETS
-                    .iter()
-                    .find(|&&(id, _)| id == g.user_skin)
-                    .map(|&(_, n)| n)
-                    .unwrap_or("自定义");
-                ComboBox::from_id_salt("combo_user_skin")
-                    .width(sel_w)
-                    .selected_text(cur_skin)
-                    .show_ui(ui, |ui| {
-                        for &(id, label) in USER_SKIN_PRESETS {
-                            ui.selectable_value(&mut g.user_skin, id, label);
-                        }
-                    });
-                ui.end_row();
-
-                ui.label(RichText::new("自定义段位").size(11.5).color(palette.text_secondary));
-                ui.add(DragValue::new(&mut g.ranking).range(0..=9999));
-                ui.end_row();
-            });
-
-        // Compact MyPura Model Transmog Rule Editor & Code Import/Share
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if state.model_rules_for_bag {
-                    "背包改模规则"
-                } else {
-                    "战斗改模规则"
-                })
-                .size(11.5)
-                .strong()
-                .color(palette.secondary_accent),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if mini_action_button(
-                    ui,
-                    palette,
-                    if state.model_rules_for_bag { "切战斗" } else { "切背包" },
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4)),
                 )
                 .clicked()
-                {
-                    state.model_rules_for_bag = !state.model_rules_for_bag;
+            {
+                state.lineup_sub_tab = sub;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    match state.lineup_sub_tab {
+        LineupSubTab::Parse => draw_formation_parser(ui, palette, state, actions),
+        LineupSubTab::Manage => {
+            draw_strategy_and_formations(ui, palette, state, view, actions);
+            ui.add_space(6.0);
+            draw_bag_codes_card(ui, palette, state, view, actions);
+        }
+        LineupSubTab::Strategy => draw_strategy_seal_card(ui, palette, state, view, actions),
+    }
+}
+
+fn draw_formation_parser(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    card(ui, palette, Some("阵型解析与一键布阵"), None, |ui| {
+        ui.add(
+            egui::TextEdit::multiline(&mut state.formation_code_input)
+                .desired_rows(2)
+                .desired_width(ui.available_width())
+                .hint_text("粘贴官方阵型码、My 阵型码 (AOQI-F1|...) 或 站位:精灵ID"),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, palette, "解析阵型").clicked() {
+                let raw = state.formation_code_input.trim().to_owned();
+                if let Ok(spec) = aoqi_protocol::decode_formation_code(&raw) {
+                    state.parsed_formation_preview = Some(spec);
                 }
-                if mini_action_button(ui, palette, "分享码").clicked() {
-                    actions.push(UiAction::CopyModelRulesCode {
-                        for_bag: state.model_rules_for_bag,
-                    });
+                actions.push(UiAction::ParseFormationCode(raw));
+            }
+            if secondary_button(ui, palette, "复制当前阵容").clicked() {
+                actions.push(UiAction::ReadLiveFormation);
+            }
+            if let Some(ref spec) = state.parsed_formation_preview.clone() {
+                if secondary_button(ui, palette, "保存到本地").clicked() {
+                    actions.push(UiAction::AddFormation(spec.clone()));
+                }
+                if secondary_button(ui, palette, "复制阵型码").clicked() {
+                    actions.push(UiAction::CopyFormationCode(spec.clone()));
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        if let Some(ref spec) = state.parsed_formation_preview.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&spec.name).size(12.0).strong().color(palette.text_primary));
+                if !spec.tag.is_empty() {
+                    tag_badge(ui, palette.accent, &spec.tag);
+                }
+                if let Some(&(_, _, buff)) = FORMATION_TYPE_PRESETS
+                    .iter()
+                    .find(|&&(_, n, _)| n == spec.tag)
+                {
+                    ui.label(RichText::new(buff).size(10.5).color(palette.secondary_accent));
                 }
             });
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add(
-                DragValue::new(&mut state.new_model_src_id)
-                    .range(0..=99_999)
-                    .prefix("原:"),
-            );
-            ui.label("→");
-            ui.add(
-                DragValue::new(&mut state.new_model_dst_id)
-                    .range(0..=99_999)
-                    .prefix("目标:"),
-            );
-            if mini_action_button(ui, palette, "添加").clicked()
-                && state.new_model_src_id > 0
-                && state.new_model_dst_id > 0
-                && state.new_model_src_id != state.new_model_dst_id
-            {
-                let target_list = if state.model_rules_for_bag {
-                    &mut g.bag_transmog_rules
-                } else {
-                    &mut g.model_rules
-                };
-                if let Some(ex) = target_list
-                    .iter_mut()
-                    .find(|r| r.source_id == state.new_model_src_id)
+            ui.add_space(4.0);
+            // Visual 3x3 九宫格 preview (slots 1..=9)
+            Frame::new()
+                .fill(palette.canvas_bg)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    let cell_w = ((ui.available_width() - 12.0) / 3.0).clamp(64.0, 96.0);
+                    Grid::new("aoqi_formation_3x3_grid")
+                        .num_columns(3)
+                        .spacing(Vec2::new(4.0, 4.0))
+                        .show(ui, |ui| {
+                            for slot_num in 1u8..=9 {
+                                let found = spec
+                                    .slots
+                                    .iter()
+                                    .find(|s| s.slot_index == slot_num || (slot_num == 1 && s.slot_index == 0));
+                                Frame::new()
+                                    .fill(if found.is_some() {
+                                        palette.tint_bg(palette.accent)
+                                    } else {
+                                        palette.card_elevated_bg
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if found.is_some() {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_size(Vec2::new(cell_w, 34.0));
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{slot_num}号位"))
+                                                    .size(9.5)
+                                                    .color(palette.text_muted),
+                                            );
+                                            if let Some(s) = found {
+                                                ui.label(
+                                                    RichText::new(&s.pet_name)
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(palette.text_primary),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("空位")
+                                                        .size(10.0)
+                                                        .color(palette.text_muted),
+                                                );
+                                            }
+                                        });
+                                    });
+                                if slot_num % 3 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, "应用此阵型").clicked() {
+                    actions.push(UiAction::AddFormation(spec.clone()));
+                    actions.push(UiAction::ApplyFormation(spec.name.clone()));
+                }
+                if secondary_button(ui, palette, "应用到连战")
+                    .on_hover_text("应用到双阵挑战页；只清理无关精灵，保护另一阵及其关联精灵")
+                    .clicked()
                 {
-                    ex.target_id = state.new_model_dst_id;
-                } else {
-                    target_list.push(ModelTransmogRule {
-                        source_id: state.new_model_src_id,
-                        target_id: state.new_model_dst_id,
+                    actions.push(UiAction::AddFormation(spec.clone()));
+                    actions.push(UiAction::ApplyFormationChain(spec.name.clone()));
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("保存站位、战术加成与携带/契约关系；粘贴阵型码后点击「解析阵型」即可预览九宫格并一键布阵。")
+                    .size(11.0)
+                    .color(palette.text_muted),
+            );
+        }
+    });
+}
+
+fn draw_bag_codes_card(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    card(ui, palette, Some("背包码管理"), None, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.bag_preset_name_input)
+                    .desired_width((ui.available_width() - 150.0).max(90.0))
+                    .hint_text("请输入背包名称"),
+            );
+            if primary_button(ui, palette, "保存背包").clicked() {
+                actions.push(UiAction::SaveBagCode(
+                    state.bag_preset_name_input.trim().to_owned(),
+                ));
+            }
+            if danger_button(ui, palette, "清空背包").clicked() {
+                actions.push(UiAction::ClearBag);
+            }
+        });
+
+        ui.add_space(4.0);
+        if view.settings.game.bag_presets.is_empty() {
+            ui.label(
+                RichText::new("暂无本地背包码，点击「保存背包」即可记录当前出战精灵背包。")
+                    .size(11.0)
+                    .color(palette.text_muted),
+            );
+        } else {
+            let presets = view.settings.game.bag_presets.clone();
+            for bp in &presets {
+                Frame::new()
+                    .fill(palette.card_elevated_bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&bp.name).size(11.5).strong().color(palette.text_primary));
+                            tag_badge(ui, palette.secondary_accent, &format!("{} 只", bp.pet_ids.len()));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if mini_action_button(ui, palette, "删除").clicked() {
+                                    actions.push(UiAction::RemoveBagCode(bp.name.clone()));
+                                }
+                                if mini_action_button(ui, palette, "应用选中").clicked() {
+                                    actions.push(UiAction::ApplyBagCode(bp.name.clone()));
+                                }
+                            });
+                        });
                     });
+                ui.add_space(3.0);
+            }
+        }
+    });
+}
+
+fn draw_strategy_seal_card(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    _actions: &mut Vec<UiAction>,
+) {
+    card(ui, palette, Some("攻略筛选与封印精灵管理"), None, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.strategy_stage_search)
+                    .desired_width((ui.available_width() - 90.0).max(110.0))
+                    .hint_text("搜索关卡或大组名"),
+            );
+            ui.checkbox(
+                &mut state.strategy_only_usable,
+                RichText::new("只看我能用的").size(10.5).color(palette.text_primary),
+            );
+        });
+        ui.add_space(4.0);
+        toggle_row(
+            ui,
+            palette,
+            "自动保存刷关达标回放",
+            None,
+            &mut view.settings.strategy.auto_save_matched_replays,
+        );
+
+        ui.add_space(5.0);
+        section_label(ui, palette, "已封印精灵（攻略查询中自动排除）");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_exclusion_input)
+                    .desired_width((ui.available_width() - 108.0).max(100.0))
+                    .hint_text("输入要封印的精灵名或ID"),
+            );
+            if primary_button(ui, palette, "封印").clicked() {
+                let s = state.new_exclusion_input.trim();
+                if !s.is_empty() && !view.settings.strategy.exclusions.iter().any(|x| x == s) {
+                    view.settings.strategy.exclusions.push(s.to_owned());
+                    state.new_exclusion_input.clear();
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            let code_w = (ui.available_width() - 62.0).max(90.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.model_code_input)
-                    .desired_width(code_w)
-                    .hint_text("导入改模码 (如 1001>2523)"),
-            );
-            if mini_action_button(ui, palette, "导入").clicked()
-                && !state.model_code_input.trim().is_empty()
+            if !view.settings.strategy.exclusions.is_empty()
+                && danger_button(ui, palette, "清空").clicked()
             {
-                actions.push(UiAction::ImportModelRulesCode {
-                    code: state.model_code_input.trim().to_owned(),
-                    for_bag: state.model_rules_for_bag,
-                });
+                view.settings.strategy.exclusions.clear();
             }
         });
-        let active_rules = if state.model_rules_for_bag {
-            &mut g.bag_transmog_rules
+        ui.add_space(4.0);
+        if view.settings.strategy.exclusions.is_empty() {
+            ui.label(RichText::new("暂无封印精灵。").size(11.0).color(palette.text_muted));
         } else {
-            &mut g.model_rules
-        };
-        if !active_rules.is_empty() {
-            let mut rm_rule: Option<usize> = None;
+            let mut rm: Option<usize> = None;
             ui.horizontal_wrapped(|ui| {
-                for (i, r) in active_rules.iter().enumerate() {
+                for (i, ex) in view.settings.strategy.exclusions.iter().enumerate() {
                     Frame::new()
                         .fill(palette.card_elevated_bg)
-                        .stroke(Stroke::new(1.0, palette.border))
+                        .stroke(Stroke::new(1.0, palette.warning))
                         .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(5, 2))
+                        .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{}>{}", r.source_id, r.target_id))
-                                    .size(10.5)
-                                    .color(palette.text_primary),
-                            );
-                            if ui
-                                .small_button(RichText::new("×").color(palette.danger))
-                                .clicked()
-                            {
-                                rm_rule = Some(i);
+                            ui.label(RichText::new(ex).size(11.0).color(palette.text_primary));
+                            if ui.small_button(RichText::new("×").color(palette.danger)).clicked() {
+                                rm = Some(i);
                             }
                         });
                 }
             });
-            if let Some(i) = rm_rule {
-                active_rules.remove(i);
+            if let Some(i) = rm {
+                view.settings.strategy.exclusions.remove(i);
             }
         }
     });
-
-    ui.add_space(6.0);
-
-    // 3. Interactive Battle Replay Inspector Card
-    draw_replay_inspector(ui, palette, state, view, actions);
-
-    ui.add_space(6.0);
-
-    // 4. Strategy Matching & Formation Presets Card
-    draw_strategy_and_formations(ui, palette, state, view, actions);
 }
 
-fn draw_replay_inspector(
+pub(crate) fn draw_replay_inspector(
     ui: &mut Ui,
     palette: &ThemePalette,
     state: &mut UiState,

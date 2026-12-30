@@ -12,14 +12,18 @@ use aoqi_auth::{account_session_path, CookieJarStore, EphemeralLoginSession};
 use aoqi_automation::{AutomationHub, QueueDirective, ReplayStore};
 use aoqi_cache::AssetCache;
 use aoqi_compat::{AoqiHostBridge, PacketTap, PatchManifest};
-use aoqi_config::{sanitize_account_id, AppSettings, HardwareProfile, RuntimePaths};
+use aoqi_config::{
+    detect_primary_display, sanitize_account_id, AppSettings, HardwareProfile, RuntimePaths,
+};
 use aoqi_engine::{
-    load_chinese_font_database, select_wgpu_descriptors, AoqiFlashEngine, EngineLaunchConfig,
+    load_chinese_font_database, select_wgpu_descriptors_with_info, AoqiFlashEngine,
+    EngineLaunchConfig,
 };
 use aoqi_ipc::{generate_session_token, EngineEvent, IpcServer};
 use aoqi_protocol::{
-    AccountProfileSummary, BattleSummary, EngineState, FormationSpec, MemorySample,
-    PerformancePreset, TelemetrySnapshot, XtPacket,
+    AccountProfileSummary, BattleSummary, DisplaySpec, EngineState, FormationSpec, FrameRateTarget,
+    GpuTier, MemorySample, PerformancePreset, QueueRunState, ResolutionTarget, TelemetrySnapshot,
+    XtPacket,
 };
 use aoqi_telemetry::{unix_millis, LogLevel, Logger, TelemetryHistory};
 use aoqi_ui::fonts::install_cjk_fonts;
@@ -71,21 +75,7 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
         AppSettings::load_or_create(&paths).context("failed to load or create settings.toml")?;
     let hardware = HardwareProfile::detect();
 
-    // Auto-upgrade stale pre-1080P60 auto-tuned configs (30 FPS / CAS off / tiny 2GB soft limit)
-    // so existing portable installs immediately get locked 60 FPS sharp native rendering.
-    if !created
-        && settings.performance.hardware_auto_tuned
-        && settings.performance.preset != PerformancePreset::HeadlessGrind
-        && settings.performance.target_fps > 0
-        && settings.performance.target_fps <= 30
-        && args.preset.is_none()
-    {
-        let cur_preset = settings.performance.preset;
-        settings.apply_preset(cur_preset);
-        let _ = settings.save(&paths.settings_file);
-    }
-
-    // Apply optional CLI account/preset/URL/smoke overrides in memory.
+    // Apply optional CLI account/preset/resolution/fps/URL/smoke overrides in memory.
     if let Some(ref account_raw) = args.account {
         let acc_id = sanitize_account_id(account_raw);
         if !settings.accounts.iter().any(|a| a.id == acc_id) {
@@ -101,9 +91,27 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
         settings.active_account_id = acc_id;
     }
 
-    if let Some(ref preset_raw) = args.preset {
-        if let Some(preset) = parse_preset(preset_raw) {
-            settings.apply_preset(preset);
+    let cli_preset_override = args.preset.as_deref().and_then(parse_preset);
+    if let Some(preset) = cli_preset_override {
+        settings.apply_preset(preset);
+    }
+
+    let cli_resolution_override = args
+        .resolution
+        .as_deref()
+        .and_then(ResolutionTarget::from_cli_str);
+    if let Some(res) = cli_resolution_override {
+        settings.performance.resolution = res;
+    }
+
+    let cli_fps_override = args.fps.as_deref().and_then(FrameRateTarget::from_cli_str);
+    if let Some(fps_t) = cli_fps_override {
+        settings.performance.fps_target = fps_t;
+        if let Some(fps_val) = fps_t.as_fps() {
+            settings.performance.target_fps = fps_val;
+            if fps_val >= 90 && settings.display.frame_interp == 0 {
+                settings.display.frame_interp = 1;
+            }
         }
     }
 
@@ -307,6 +315,11 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
 
     let initial_size_override = args.smoke_size.as_deref().and_then(parse_smoke_size);
     let initial_fullscreen = args.smoke_fullscreen;
+    let first_run = created;
+    let has_cli_preset_override = cli_preset_override.is_some() || args.smoke_headless;
+    let has_cli_res_override = cli_resolution_override.is_some();
+    let has_cli_fps_override = cli_fps_override.is_some();
+    let has_cli_gpu_power_override = args.gpu_power.is_some();
 
     let bootstrap = ClientBootstrap {
         paths,
@@ -326,6 +339,11 @@ pub fn run_client(args: ClientLaunchArgs) -> anyhow::Result<()> {
         smoke_replay: args.smoke_replay,
         initial_size_override,
         initial_fullscreen,
+        first_run,
+        has_cli_preset_override,
+        has_cli_res_override,
+        has_cli_fps_override,
+        has_cli_gpu_power_override,
     };
 
     let event_loop = EventLoop::new().context("failed to create winit EventLoop")?;
@@ -363,6 +381,11 @@ struct ClientBootstrap {
     smoke_replay: Option<PathBuf>,
     initial_size_override: Option<(u32, u32)>,
     initial_fullscreen: bool,
+    first_run: bool,
+    has_cli_preset_override: bool,
+    has_cli_res_override: bool,
+    has_cli_fps_override: bool,
+    has_cli_gpu_power_override: bool,
 }
 
 struct ClientApp {
@@ -527,6 +550,9 @@ pub struct ClientRuntime {
     pub mouse_pos: PhysicalPosition<f64>,
     pub modifiers: Modifiers,
     pub occluded: bool,
+    pub window_focused: bool,
+    pub surface_target_fps: u32,
+    pub automation_eco_active: bool,
     pub ui_dirty: bool,
     pub ui_urgent_redraw: bool,
     pub rendered_ui_frames: u64,
@@ -543,7 +569,7 @@ pub struct ClientRuntime {
 }
 
 impl ClientRuntime {
-    fn init(event_loop: &ActiveEventLoop, boot: ClientBootstrap) -> anyhow::Result<Self> {
+    fn init(event_loop: &ActiveEventLoop, mut boot: ClientBootstrap) -> anyhow::Result<Self> {
         let (init_w, init_h) = if let Some((w, h)) = boot.initial_size_override {
             (f64::from(w), f64::from(h))
         } else if boot.initial_fullscreen {
@@ -590,15 +616,71 @@ impl ClientRuntime {
             WindowLevel::Normal
         });
 
-        let (descriptors, surface_opt, gpu_adapter_name, gpu_backend_name) =
-            select_wgpu_descriptors(
-                boot.settings.performance.graphics_backend,
-                boot.settings.performance.low_power_gpu,
-                Some(Arc::clone(&window)),
-            )
-            .context("failed to initialize shared wgpu device and surface")?;
+        let (descriptors, surface_opt, gpu_info) = select_wgpu_descriptors_with_info(
+            boot.settings.performance.graphics_backend,
+            boot.settings.performance.low_power_gpu,
+            Some(Arc::clone(&window)),
+        )
+        .context("failed to initialize shared wgpu device and surface")?;
+        let gpu_adapter_name = gpu_info.name.clone();
+        let gpu_backend_name = gpu_info.backend.clone();
         let surface =
             surface_opt.ok_or_else(|| anyhow!("wgpu initialization did not create a surface"))?;
+
+        // Detect live monitor resolution & refresh rate (winit monitor first, Win32 fallback),
+        // then enrich HardwareProfile with the real Intel/AMD/NVIDIA GPU tier & monitor!
+        let display_spec = detect_window_display_spec(&window);
+        boot.hardware
+            .apply_live_gpu_and_display(gpu_info.clone(), display_spec);
+        boot.logger.log_src(
+            LogLevel::Info,
+            "hardware",
+            format!("实时硬件自适应评估完成: {}", boot.hardware.summary_zh()),
+        );
+
+        // Apply live GPU+Display auto-tuning on first run or auto-tuned installs while
+        // strictly preserving any explicit CLI overrides (--preset / --resolution / --fps / --gpu-power).
+        if (boot.first_run || boot.settings.performance.hardware_auto_tuned)
+            && !boot.has_cli_preset_override
+        {
+            let saved_res = boot.settings.performance.resolution;
+            let saved_fps_t = boot.settings.performance.fps_target;
+            let saved_fps_v = boot.settings.performance.target_fps;
+            let saved_low_power = boot.settings.performance.low_power_gpu;
+            boot.settings.apply_hardware_profile(&boot.hardware);
+            if boot.has_cli_res_override || saved_res != ResolutionTarget::Auto {
+                boot.settings.performance.resolution = saved_res;
+            }
+            if boot.has_cli_fps_override || saved_fps_t != FrameRateTarget::Auto {
+                boot.settings.performance.fps_target = saved_fps_t;
+                if let Some(v) = saved_fps_t.as_fps() {
+                    boot.settings.performance.target_fps = v;
+                } else {
+                    boot.settings.performance.target_fps = saved_fps_v;
+                }
+            }
+            if boot.has_cli_gpu_power_override {
+                boot.settings.performance.low_power_gpu = saved_low_power;
+            }
+            if boot.first_run && boot.smoke_cfg.is_none() {
+                let _ = boot.settings.save(&boot.paths.settings_file);
+            }
+        } else if boot.settings.performance.fps_target == FrameRateTarget::Auto
+            && boot.settings.performance.preset != PerformancePreset::HeadlessGrind
+        {
+            boot.settings.performance.target_fps = boot.hardware.resolve_fps(
+                FrameRateTarget::Auto,
+                boot.settings.performance.preset,
+            );
+        }
+
+        let initial_target_fps = boot.hardware.resolve_fps(
+            boot.settings.performance.fps_target,
+            boot.settings.performance.preset,
+        );
+        if !boot.settings.performance.headless_grind_0fps && initial_target_fps > 0 {
+            boot.settings.performance.target_fps = initial_target_fps;
+        }
 
         let caps = surface.get_capabilities(&descriptors.adapter);
         // Prefer standard 8-bit SDR formats before any HDR Rgba16Float format so Windows 11
@@ -620,14 +702,36 @@ impl ClientRuntime {
         } else {
             PhysicalSize::new(raw_size.width.max(1), raw_size.height.max(1))
         };
-        configure_surface(&surface, &descriptors.adapter, &descriptors.device, surface_format, size);
+        configure_surface(
+            &surface,
+            &descriptors.adapter,
+            &descriptors.device,
+            surface_format,
+            size,
+            boot.settings.performance.target_fps,
+            display_spec.refresh_hz,
+        );
 
         boot.logger.log_src(
             LogLevel::Info,
             "gpu",
             format!(
-                "单 GPU 共享渲染就绪: {} ({}) | surface={:?} {}x{}",
-                gpu_adapter_name, gpu_backend_name, surface_format, size.width, size.height
+                "单 GPU 共享渲染就绪: {} ({}, {:?}/{:?}/{:?}) | surface={:?} {}x{} | monitor={}x{}@{}Hz | res={:?}->{:?} fps={:?}({}fps)",
+                gpu_adapter_name,
+                gpu_backend_name,
+                gpu_info.vendor,
+                gpu_info.class,
+                gpu_info.tier,
+                surface_format,
+                size.width,
+                size.height,
+                display_spec.width,
+                display_spec.height,
+                display_spec.refresh_hz,
+                boot.settings.performance.resolution,
+                boot.hardware.resolve_resolution(boot.settings.performance.resolution),
+                boot.settings.performance.fps_target,
+                boot.settings.performance.target_fps,
             ),
         );
 
@@ -681,6 +785,7 @@ impl ClientRuntime {
         let last_background_fps = boot.settings.performance.background_fps;
         let last_gc_interval_secs = boot.settings.performance.gc_interval_secs;
         let last_strategy = boot.settings.strategy.clone();
+        let surface_target_fps = boot.settings.performance.target_fps;
         let cached_automation_snap = boot.hub.status_snapshot();
         let cached_world_snap = boot.hub.world_snapshot();
 
@@ -776,6 +881,9 @@ impl ClientRuntime {
             mouse_pos: PhysicalPosition::new(0.0, 0.0),
             modifiers: Modifiers::default(),
             occluded: false,
+            window_focused: true,
+            surface_target_fps,
+            automation_eco_active: false,
             ui_dirty: true,
             ui_urgent_redraw: true,
             rendered_ui_frames: 0,
@@ -853,6 +961,15 @@ impl ClientRuntime {
         launch_cfg.width = stage_w.max(64);
         launch_cfg.height = stage_h.max(64);
         launch_cfg.scale_factor = self.window.scale_factor();
+        launch_cfg.gpu_tier = self
+            .hardware
+            .gpu
+            .as_ref()
+            .map_or(GpuTier::MainstreamIgpu, |g| g.tier);
+        launch_cfg.resolved_resolution = self
+            .hardware
+            .resolve_resolution(self.settings.performance.resolution);
+        launch_cfg.performance.target_fps = self.effective_target_fps();
 
         match AoqiFlashEngine::new_with_wgpu(
             launch_cfg,
@@ -1010,6 +1127,77 @@ impl ClientRuntime {
         }
     }
 
+    pub fn effective_target_fps(&self) -> u32 {
+        if self.settings.performance.headless_grind_0fps
+            || matches!(self.settings.performance.preset, PerformancePreset::HeadlessGrind)
+        {
+            return 0;
+        }
+        match self.settings.performance.fps_target {
+            FrameRateTarget::Auto => self
+                .hardware
+                .resolve_fps(FrameRateTarget::Auto, self.settings.performance.preset),
+            explicit => explicit.as_fps().unwrap_or(self.settings.performance.target_fps),
+        }
+    }
+
+    pub fn reconfigure_surface_if_fps_changed(&mut self) {
+        let target_fps = self.effective_target_fps();
+        if target_fps == self.surface_target_fps {
+            return;
+        }
+        self.surface_target_fps = target_fps;
+        if self.size.width > 0 && self.size.height > 0 {
+            configure_surface(
+                &self.surface,
+                &self.descriptors.adapter,
+                &self.descriptors.device,
+                self.surface_format,
+                self.size,
+                target_fps,
+                self.hardware.display.refresh_hz,
+            );
+        }
+    }
+
+    fn sync_automation_eco_throttle(&mut self) {
+        let daily_running =
+            self.cached_automation_snap.daily.active && !self.cached_automation_snap.daily.paused;
+        let queue_running = self.cached_automation_snap.queue.state == QueueRunState::Running;
+        let active_automation = daily_running || queue_running;
+
+        let desired_cap = if active_automation
+            && self.settings.performance.automation_eco_throttle
+            && !self.is_headless_paused()
+        {
+            if !self.window_focused {
+                // Unfocused automation: drop GPU presentation to 15 FPS so Daily & Queue Xt
+                // packets run at 100% speed with ~75% lower GPU/CPU footprint.
+                Some(15)
+            } else if self
+                .hardware
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.tier.is_low_spec_tier())
+                || matches!(self.settings.performance.preset, PerformancePreset::Potato)
+            {
+                // Foreground automation on entry Intel/AMD iGPU or Potato PCs: cap to 30 FPS
+                // so AVM2 & socket automation stay silky responsive with zero jitter.
+                Some(30)
+            } else {
+                // High-spec / mainstream foreground play: keep full 60/90/120 FPS!
+                None
+            }
+        } else {
+            None
+        };
+
+        self.automation_eco_active = desired_cap.is_some();
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_automation_fps_cap(desired_cap);
+        }
+    }
+
     fn is_headless_paused(&self) -> bool {
         self.settings.performance.headless_grind_0fps
             || self
@@ -1039,6 +1227,8 @@ impl ClientRuntime {
                         &self.descriptors.device,
                         self.surface_format,
                         self.size,
+                        self.effective_target_fps(),
+                        self.hardware.display.refresh_hz,
                     );
                     self.ui_dirty = true;
                 }
@@ -1087,6 +1277,15 @@ impl ClientRuntime {
                 return;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                // Re-query current monitor in case window moved between 1080p/2K/4K/60Hz/120Hz screens.
+                let new_display = detect_window_display_spec(&self.window);
+                if new_display != self.hardware.display {
+                    if let Some(gpu) = self.hardware.gpu.clone() {
+                        self.hardware.apply_live_gpu_and_display(gpu, new_display);
+                    } else {
+                        self.hardware.display = new_display;
+                    }
+                }
                 let inner = self.window.inner_size();
                 if inner.width > 0 && inner.height > 0 && inner != self.size {
                     self.size = inner;
@@ -1096,6 +1295,8 @@ impl ClientRuntime {
                         &self.descriptors.device,
                         self.surface_format,
                         self.size,
+                        self.effective_target_fps(),
+                        self.hardware.display.refresh_hz,
                     );
                 }
                 self.ui_dirty = true;
@@ -1112,6 +1313,8 @@ impl ClientRuntime {
                 self.modifiers = *mods;
             }
             WindowEvent::Focused(focused) => {
+                self.window_focused = *focused;
+                self.sync_automation_eco_throttle();
                 if let Some(engine) = self.engine.as_mut() {
                     let _ = engine.handle_event(if *focused {
                         PlayerEvent::FocusGained
@@ -1449,9 +1652,10 @@ impl ClientRuntime {
         let minimized = self.is_window_minimized();
         let bg_sleep = minimized && self.settings.performance.background_sleep;
         let headless = self.is_headless_paused();
-        self.sync_win11_power_profile(headless || bg_sleep);
+        self.sync_automation_eco_throttle();
+        self.sync_win11_power_profile(headless || bg_sleep || (self.automation_eco_active && !self.window_focused));
 
-        // Tick AoqiFlashEngine on drift-compensated precision 60 FPS schedule.
+        // Tick AoqiFlashEngine on drift-compensated precision 30/60/90/120 FPS schedule.
         let tick_interval = self.desired_tick_interval(headless, bg_sleep);
         let mut engine_rendered = false;
 
@@ -1488,8 +1692,8 @@ impl ClientRuntime {
         }
 
         // Request UI redraws cleanly without VSync-stalling on 1000Hz mouse moves:
-        // - Urgent discrete UI interactions (clicks/typing/scroll) present within <= 8 ms.
-        // - Hover/dirty updates & Flash renders coalesce cleanly onto the locked 60 FPS cadence.
+        // - Urgent discrete UI interactions (clicks/typing/scroll) present within <= 6 ms.
+        // - Hover/dirty updates & Flash renders coalesce cleanly onto the active 30/60/90/120 FPS cadence.
         let should_present = !minimized && !self.occluded;
         if should_present {
             let ui_interval = if headless || self.engine.is_none() {
@@ -1498,8 +1702,10 @@ impl ClientRuntime {
                 tick_interval
             };
             let since_ui = now.duration_since(self.last_ui_draw);
-            let want_urgent = self.ui_urgent_redraw && since_ui >= Duration::from_millis(6);
-            let want_dirty = self.ui_dirty && since_ui >= Duration::from_millis(14);
+            let urgent_gate = tick_interval.min(Duration::from_millis(6));
+            let dirty_gate = tick_interval.min(Duration::from_millis(14));
+            let want_urgent = self.ui_urgent_redraw && since_ui >= urgent_gate;
+            let want_dirty = self.ui_dirty && since_ui >= dirty_gate;
             if engine_rendered || want_urgent || want_dirty || since_ui >= ui_interval {
                 self.window.request_redraw();
             }
@@ -1713,8 +1919,28 @@ impl ClientRuntime {
                             self.settings.display.sidebar_collapsed = false;
                             self.ui_dirty = true;
                         }
-                        "tab_accounts" => {
+                        "tab_accounts" | "tab_settings" => {
                             self.settings.display.panel_tab = aoqi_protocol::PanelTab::Accounts;
+                            self.settings.display.sidebar_collapsed = false;
+                            self.ui_dirty = true;
+                        }
+                        "tab_resources" => {
+                            self.settings.display.panel_tab = aoqi_protocol::PanelTab::Resources;
+                            self.settings.display.sidebar_collapsed = false;
+                            self.ui_dirty = true;
+                        }
+                        "tab_activity" => {
+                            self.settings.display.panel_tab = aoqi_protocol::PanelTab::Activity;
+                            self.settings.display.sidebar_collapsed = false;
+                            self.ui_dirty = true;
+                        }
+                        "tab_story" => {
+                            self.settings.display.panel_tab = aoqi_protocol::PanelTab::Story;
+                            self.settings.display.sidebar_collapsed = false;
+                            self.ui_dirty = true;
+                        }
+                        "tab_other" => {
+                            self.settings.display.panel_tab = aoqi_protocol::PanelTab::Other;
                             self.settings.display.sidebar_collapsed = false;
                             self.ui_dirty = true;
                         }
@@ -1828,8 +2054,13 @@ impl ClientRuntime {
             let smoke_deadline = self.started_at + Duration::from_secs(smoke.duration_secs);
             wakeup = wakeup.min(smoke_deadline);
         }
-        // Sub-millisecond wakeup clamp so locked 60 FPS (16.67ms) never drifts to 20ms.
-        let min_sleep = now + Duration::from_millis(1);
+        // Sub-millisecond wakeup clamp so locked 60 / 90 / 120 FPS never drifts.
+        let min_sleep_dur = if tick_interval <= Duration::from_millis(12) {
+            Duration::from_micros(400)
+        } else {
+            Duration::from_millis(1)
+        };
+        let min_sleep = now + min_sleep_dur;
         event_loop.set_control_flow(ControlFlow::WaitUntil(wakeup.max(min_sleep)));
     }
 
@@ -1849,9 +2080,15 @@ impl ClientRuntime {
             let ns = 1_000_000_000u64 / u64::from(bg_fps.clamp(1, 60));
             return Duration::from_nanos(ns);
         }
-        let fps = self.settings.performance.target_fps;
+        let mut fps = self.effective_target_fps();
         if fps == 0 {
             return HEADLESS_UI_REFRESH;
+        }
+        if self.automation_eco_active && !self.window_focused {
+            // Keep AVM2 & Xt sockets ticking cleanly at 25 Hz while unfocused GPU presentation is 15 FPS.
+            fps = fps.min(25);
+        } else if self.automation_eco_active {
+            fps = fps.min(30);
         }
         let ns = 1_000_000_000u64 / u64::from(fps.clamp(10, 120));
         Duration::from_nanos(ns)
@@ -1885,17 +2122,32 @@ impl ClientRuntime {
             .first()
             .and_then(|s| Some(format!("{}/{}", s.recorded_ext.as_deref()?, s.recorded_cmd.as_deref()?)))
             .unwrap_or_else(|| "none".to_owned());
+        let ls = self.engine.as_ref().map(|e| e.low_spec_state());
+        let (int_w, int_h, eff_q) = ls.as_ref().map_or((0, 0, "none"), |s| {
+            (s.internal_width, s.internal_height, s.effective_quality.as_str())
+        });
+        let gpu_tier_str = self
+            .hardware
+            .gpu
+            .as_ref()
+            .map_or("Unknown".to_owned(), |g| format!("{:?}/{:?}", g.vendor, g.tier));
         self.logger.log_src(
             LogLevel::Info,
             "smoke_summary",
             format!(
-                "SOAK_SUMMARY win={}x{} stage={}x{} gpu='{}' ({}) disp_fps={:.1} swf_fps={:.1} work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB slope={:+.2}MB/min gpu_tex={} ({:.1}MB) pkts={} in_bytes={} out_bytes={} tasks={} daily_pts={:?} live_form='{}' rec_stage0='{}'",
+                "SOAK_SUMMARY win={}x{} stage={}x{} internal={}x{} res={:?} eff_q={} target_fps={} gpu='{}' ({}, {}) disp_fps={:.1} swf_fps={:.1} work_avg={:.2}ms p95={:.2}ms p99={:.2}ms priv={}MB ws={}MB slope={:+.2}MB/min gpu_tex={} ({:.1}MB) pkts={} in_bytes={} out_bytes={} tasks={} daily_pts={:?} live_form='{}' rec_stage0='{}'",
                 self.size.width,
                 self.size.height,
                 t.stage_width,
                 t.stage_height,
+                int_w,
+                int_h,
+                self.settings.performance.resolution,
+                eff_q,
+                t.target_fps,
                 t.gpu_adapter_name,
                 t.gpu_backend,
+                gpu_tier_str,
                 t.fps,
                 t.swf_fps,
                 t.frame_time_avg_ms,
@@ -1956,7 +2208,12 @@ impl ClientRuntime {
             && !self.settings.display.sidebar_collapsed
             && self.settings.display.panel_tab == aoqi_protocol::PanelTab::Diagnostics;
 
-        if self.ui_snapshots_dirty || now.duration_since(self.last_diag_refresh) >= DIAG_REFRESH_INTERVAL {
+        let refresh_interval = if self.automation_eco_active && !self.window_focused {
+            Duration::from_millis(500)
+        } else {
+            DIAG_REFRESH_INTERVAL
+        };
+        if self.ui_snapshots_dirty || now.duration_since(self.last_diag_refresh) >= refresh_interval {
             self.cached_automation_snap = self.hub.status_snapshot();
             self.cached_world_snap = self.hub.world_snapshot();
             if diag_visible {
@@ -2096,6 +2353,8 @@ impl ClientRuntime {
                         &self.descriptors.device,
                         self.surface_format,
                         self.size,
+                        self.effective_target_fps(),
+                        self.hardware.display.refresh_hz,
                     );
                     return;
                 }
@@ -2588,15 +2847,61 @@ impl ClientRuntime {
     }
 }
 
+fn detect_window_display_spec(window: &Window) -> DisplaySpec {
+    let win32_fallback = detect_primary_display();
+    let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) else {
+        return win32_fallback;
+    };
+    let size = monitor.size();
+    let refresh_hz = monitor
+        .refresh_rate_millihertz()
+        .map(|mhz| ((mhz + 500) / 1000).clamp(24, 500))
+        .unwrap_or(win32_fallback.refresh_hz);
+    if size.width >= 640 && size.height >= 480 {
+        DisplaySpec {
+            width: size.width,
+            height: size.height,
+            refresh_hz,
+        }
+    } else {
+        win32_fallback
+    }
+}
+
 fn configure_surface(
     surface: &wgpu::Surface<'static>,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     size: PhysicalSize<u32>,
+    target_fps: u32,
+    monitor_refresh_hz: u32,
 ) {
     let caps = surface.get_capabilities(adapter);
-    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+    let monitor_hz = monitor_refresh_hz.max(60);
+    // Smart PresentMode selection across Intel/AMD iGPUs & NVIDIA/AMD/Intel dGPUs:
+    // - 30 FPS eco mode: prefer Fifo for tear-free ultra-low power consumption.
+    // - High-refresh target above monitor Hz (e.g. 90/120 FPS on 60Hz display): prefer
+    //   Mailbox -> Immediate -> Fifo so our sub-ms WaitUntil pacer hits true 90/120 FPS.
+    // - Standard 60/90/120 FPS within monitor Hz: prefer Mailbox -> Fifo for minimal input lag.
+    let present_mode = if target_fps > 0 && target_fps <= 35 {
+        if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::PresentMode::Fifo)
+        }
+    } else if target_fps > monitor_hz {
+        if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        }
+    } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
     } else {
         wgpu::PresentMode::Fifo

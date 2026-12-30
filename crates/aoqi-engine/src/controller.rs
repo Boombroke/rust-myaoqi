@@ -15,7 +15,9 @@ use aoqi_compat::{
     DEFAULT_PAGE_URL,
 };
 use aoqi_config::{AppSettings, PerformanceSettings, DEFAULT_REFERER, DEFAULT_SWF_URL};
-use aoqi_protocol::{LoginSessionCookie, PerformancePreset, StageQualityPref};
+use aoqi_protocol::{
+    GpuTier, LoginSessionCookie, PerformancePreset, ResolutionTarget, StageQualityPref,
+};
 use aoqi_telemetry::{LogLevel, Logger};
 use futures::executor::LocalPool;
 use ruffle_core::backend::audio::NullAudioBackend;
@@ -89,6 +91,8 @@ pub struct EngineLaunchConfig {
     pub enhance: bool,
     pub frame_interp: i32,
     pub battle_mode: u8,
+    pub gpu_tier: GpuTier,
+    pub resolved_resolution: ResolutionTarget,
 }
 
 impl Default for EngineLaunchConfig {
@@ -111,6 +115,8 @@ impl Default for EngineLaunchConfig {
             enhance: true,
             frame_interp: 0,
             battle_mode: 1,
+            gpu_tier: GpuTier::MainstreamIgpu,
+            resolved_resolution: ResolutionTarget::P1080,
         }
     }
 }
@@ -141,17 +147,28 @@ impl EngineLaunchConfig {
             enhance: settings.display.enhance,
             frame_interp: settings.display.frame_interp,
             battle_mode: settings.game.battle_mode.as_u8(),
+            gpu_tier: GpuTier::MainstreamIgpu,
+            resolved_resolution: match settings.performance.resolution {
+                ResolutionTarget::Auto => ResolutionTarget::P1080,
+                explicit => explicit,
+            },
         }
     }
 }
 
-/// Live low-spec performance, render-gate, and frame-pacing telemetry state.
+/// Live low-spec performance, resolution-scaler, render-gate, and frame-pacing telemetry state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LowSpecState {
     pub preset: PerformancePreset,
     pub speed_multiplier: u8,
     pub target_fps: u32,
+    pub automation_fps_cap: Option<u32>,
     pub quality: StageQualityPref,
+    pub effective_quality: StageQualityPref,
+    pub resolution_target: ResolutionTarget,
+    pub resolved_resolution: ResolutionTarget,
+    pub auto_adapt: bool,
+    pub gpu_tier: GpuTier,
     pub slim_effects: bool,
     pub enhance: bool,
     pub frame_interp: i32,
@@ -178,11 +195,21 @@ impl LowSpecState {
         } else {
             perf.target_fps.clamp(10, 120)
         };
+        let resolved_resolution = match perf.resolution {
+            ResolutionTarget::Auto => ResolutionTarget::P1080,
+            explicit => explicit,
+        };
         Self {
             preset: perf.preset,
             speed_multiplier: perf.speed.clamp(1, 10),
             target_fps,
+            automation_fps_cap: None,
             quality: perf.quality,
+            effective_quality: perf.quality,
+            resolution_target: perf.resolution,
+            resolved_resolution,
+            auto_adapt: perf.auto_adapt,
+            gpu_tier: GpuTier::MainstreamIgpu,
             slim_effects: perf.slim_effects,
             enhance: true,
             frame_interp: 0,
@@ -241,7 +268,8 @@ impl LowSpecState {
         }
     }
 
-    /// Computes the active render FPS cap given whether the window is minimized.
+    /// Computes the active render FPS cap given whether the window is minimized
+    /// and whether an automation eco-throttle cap is currently active.
     /// Returns `0` when rendering should be completely skipped.
     pub fn effective_render_fps(&self, window_minimized: bool) -> u32 {
         if self.headless_render_paused {
@@ -250,7 +278,17 @@ impl LowSpecState {
         if window_minimized && self.background_sleep {
             return self.background_fps;
         }
-        self.target_fps
+        let base = self.target_fps;
+        if base == 0 {
+            return 0;
+        }
+        if let Some(cap) = self.automation_fps_cap {
+            if cap == 0 {
+                return 0;
+            }
+            return base.min(cap);
+        }
+        base
     }
 
     /// Evaluates the low-spec render gate for `real_dt_ms`, updating `render_accum_ms`.
@@ -488,11 +526,25 @@ impl AoqiFlashEngine {
         let mut low_spec = LowSpecState::from_performance(&cfg.performance);
         low_spec.enhance = cfg.enhance;
         low_spec.frame_interp = cfg.frame_interp.clamp(0, 2);
+        low_spec.gpu_tier = cfg.gpu_tier;
+        low_spec.resolved_resolution = cfg.resolved_resolution;
+        let max_tex_dim = match &render_mode {
+            EngineRenderMode::Wgpu { descriptors, .. } => {
+                descriptors.limits.max_texture_dimension_2d.clamp(1024, 4096)
+            }
+            EngineRenderMode::HeadlessNull => 4096,
+        };
         let (internal_w, internal_h) = compute_internal_stage_size(
             cfg.width,
             cfg.height,
-            low_spec.preset.recommended_render_scale(),
+            low_spec.resolution_target,
+            low_spec.resolved_resolution,
+            low_spec.preset,
+            1.0,
+            max_tex_dim,
         );
+        low_spec.effective_quality =
+            effective_stage_quality(low_spec.quality, low_spec.gpu_tier, internal_h);
         low_spec.present_width = cfg.width;
         low_spec.present_height = cfg.height;
         low_spec.internal_width = internal_w;
@@ -701,9 +753,10 @@ impl AoqiFlashEngine {
                 let render_ms = render_t0.elapsed().as_secs_f64() * 1000.0;
                 self.swf_render_ema_ms = self.swf_render_ema_ms * 0.85 + render_ms * 0.15;
 
-                if self.has_rendered_first_frame && self.swf_frame_elapsed_ms >= 8.0 {
-                    // Exponential moving average of live SWF frame interval (~40 ms for 25 FPS Aoqi).
-                    let sample = self.swf_frame_elapsed_ms.clamp(16.0, 100.0);
+                if self.has_rendered_first_frame && self.swf_frame_elapsed_ms >= 6.0 {
+                    // Exponential moving average of live SWF frame interval (~40 ms for 25 FPS Aoqi,
+                    // down to 8.33 ms at 2x-10x battle speedup for smooth 90/120 FPS interpolation).
+                    let sample = self.swf_frame_elapsed_ms.clamp(8.0, 100.0);
                     self.swf_frame_period_ms = self.swf_frame_period_ms * 0.8 + sample * 0.2;
                 }
                 self.swf_frame_elapsed_ms = 0.0;
@@ -722,7 +775,7 @@ impl AoqiFlashEngine {
                     (&self.render_mode, self.postprocess.as_mut())
                 {
                     let alpha = if self.low_spec.frame_interp > 0 {
-                        (self.swf_frame_elapsed_ms / self.swf_frame_period_ms.max(16.67))
+                        (self.swf_frame_elapsed_ms / self.swf_frame_period_ms.max(8.33))
                             .clamp(0.0, 1.0) as f32
                     } else {
                         1.0
@@ -783,9 +836,10 @@ impl AoqiFlashEngine {
             self.swf_fps_window_frames = 0;
         }
 
-        // 5b. Auto-Adaptive Dynamic Resolution Scaler (DRS) for ultra-low-spec Potato PCs.
-        //     Balanced & HighQuality always stay locked at 1.0x native physical resolution.
-        if matches!(self.low_spec.preset, PerformancePreset::Potato)
+        // 5b. Universal Auto-Adaptive Dynamic Resolution Scaler (DRS):
+        //     Protects Intel/AMD iGPUs and loaded GPUs from sustained frame-budget overruns
+        //     without falsely downscaling fast RTX/RX/Arc dGPUs rendering 2K/4K @ 90-120 FPS.
+        if self.low_spec.auto_adapt
             && !window_minimized
             && !self.low_spec.headless_render_paused
         {
@@ -793,9 +847,15 @@ impl AoqiFlashEngine {
             if self.drs_eval_ms >= 3_500.0 {
                 self.drs_eval_ms = 0.0;
                 let prev = self.drs_scale;
-                if self.swf_render_ema_ms > 14.5 && self.drs_scale > 0.76 {
-                    self.drs_scale = (self.drs_scale - 0.12).max(0.75);
-                } else if self.swf_render_ema_ms < 7.0 && self.drs_scale < 0.99 {
+                let high_thresh_ms = if self.low_spec.gpu_tier.is_integrated_or_software() {
+                    14.5
+                } else {
+                    22.0
+                };
+                let low_thresh_ms = high_thresh_ms * 0.48;
+                if self.swf_render_ema_ms > high_thresh_ms && self.drs_scale > 0.72 {
+                    self.drs_scale = (self.drs_scale - 0.12).max(0.70);
+                } else if self.swf_render_ema_ms < low_thresh_ms && self.drs_scale < 0.99 {
                     self.drs_scale = (self.drs_scale + 0.12).min(1.0);
                 }
                 if (self.drs_scale - prev).abs() > 0.01 {
@@ -805,7 +865,12 @@ impl AoqiFlashEngine {
                 }
             }
         } else {
-            self.drs_scale = 1.0;
+            if (self.drs_scale - 1.0).abs() > 0.01 {
+                self.drs_scale = 1.0;
+                let (pw, ph) = (self.low_spec.present_width, self.low_spec.present_height);
+                let sf = self.cfg.scale_factor;
+                self.resize_stage(pw, ph, sf);
+            }
             self.drs_eval_ms = 0.0;
         }
 
@@ -933,29 +998,117 @@ impl AoqiFlashEngine {
     pub fn apply_preset(&mut self, preset: PerformancePreset) {
         self.low_spec.apply_preset(preset);
         self.render_accum_ms = 0.0;
-        let quality = self.low_spec.quality;
-        self.set_quality(quality);
-        {
-            let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
-            player.set_max_bitmap_dimension(preset.recommended_max_bitmap_dim());
-            player.set_slim_effects(self.low_spec.slim_effects);
-        }
+        self.drs_scale = 1.0;
         let (pw, ph) = (self.low_spec.present_width, self.low_spec.present_height);
         let sf = self.cfg.scale_factor;
         self.resize_stage(pw, ph, sf);
+        let max_bm = self.current_max_bitmap_dim();
+        {
+            let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+            player.set_max_bitmap_dimension(max_bm);
+            player.set_slim_effects(self.low_spec.slim_effects);
+        }
         self.logger.log_src(
             LogLevel::Info,
             "engine",
             format!(
-                "applied preset {:?} (quality={}, target_fps={}, max_bm={}px, scale={:.2}x, headless_pause={})",
+                "applied preset {:?} (quality={}->eff={}, res={:?}[{:?}], internal={}x{}, target_fps={}, max_bm={}px, headless_pause={})",
                 preset,
                 self.low_spec.quality.as_str(),
+                self.low_spec.effective_quality.as_str(),
+                self.low_spec.resolution_target,
+                self.low_spec.resolved_resolution,
+                self.low_spec.internal_width,
+                self.low_spec.internal_height,
                 self.low_spec.target_fps,
-                preset.recommended_max_bitmap_dim(),
-                preset.recommended_render_scale(),
+                max_bm,
                 self.low_spec.headless_render_paused
             ),
         );
+    }
+
+    /// Updates target resolution tier (`Auto / 720P / 1080P / 1440P / 4K`) live,
+    /// recalculating internal Flash stage size, MSAA VRAM safety clamp, and bitmap cap.
+    pub fn set_resolution_target(
+        &mut self,
+        target: ResolutionTarget,
+        resolved_auto: ResolutionTarget,
+    ) {
+        self.low_spec.resolution_target = target;
+        self.low_spec.resolved_resolution = resolved_auto;
+        self.cfg.performance.resolution = target;
+        self.cfg.resolved_resolution = resolved_auto;
+        self.drs_scale = 1.0;
+        let (pw, ph) = (self.low_spec.present_width, self.low_spec.present_height);
+        let sf = self.cfg.scale_factor;
+        self.resize_stage(pw, ph, sf);
+        let max_bm = self.current_max_bitmap_dim();
+        {
+            let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+            player.set_max_bitmap_dimension(max_bm);
+        }
+        self.logger.log_src(
+            LogLevel::Info,
+            "engine",
+            format!(
+                "resolution target updated: {:?} (resolved={:?}) -> internal={}x{} present={}x{} eff_quality={} max_bm={}px",
+                target,
+                resolved_auto,
+                self.low_spec.internal_width,
+                self.low_spec.internal_height,
+                self.low_spec.present_width,
+                self.low_spec.present_height,
+                self.low_spec.effective_quality.as_str(),
+                max_bm,
+            ),
+        );
+    }
+
+    /// Enables or disables universal runtime dynamic resolution adaptation (`auto_adapt`).
+    pub fn set_auto_adapt(&mut self, enabled: bool) {
+        self.low_spec.auto_adapt = enabled;
+        self.cfg.performance.auto_adapt = enabled;
+        if !enabled && (self.drs_scale - 1.0).abs() > 0.01 {
+            self.drs_scale = 1.0;
+            let (pw, ph) = (self.low_spec.present_width, self.low_spec.present_height);
+            let sf = self.cfg.scale_factor;
+            self.resize_stage(pw, ph, sf);
+        }
+    }
+
+    /// Updates detected live GPU tier so 4K MSAA/bitmap limits match the active adapter.
+    pub fn set_gpu_tier(&mut self, tier: GpuTier) {
+        self.low_spec.gpu_tier = tier;
+        self.cfg.gpu_tier = tier;
+        let (pw, ph) = (self.low_spec.present_width, self.low_spec.present_height);
+        let sf = self.cfg.scale_factor;
+        self.resize_stage(pw, ph, sf);
+    }
+
+    /// Sets or clears a transient presentation FPS cap during background/low-spec automation
+    /// without altering the user's configured `target_fps`.
+    pub fn set_automation_fps_cap(&mut self, cap: Option<u32>) {
+        if self.low_spec.automation_fps_cap != cap {
+            self.low_spec.automation_fps_cap = cap;
+            self.render_accum_ms = 0.0;
+        }
+    }
+
+    fn current_max_bitmap_dim(&self) -> u32 {
+        let eff_res = match self.low_spec.resolution_target {
+            ResolutionTarget::Auto => self.low_spec.resolved_resolution,
+            explicit => explicit,
+        };
+        effective_max_bitmap_dim(self.low_spec.preset, eff_res, self.low_spec.gpu_tier)
+    }
+
+    fn max_texture_dimension(&self) -> u32 {
+        match &self.render_mode {
+            EngineRenderMode::Wgpu { descriptors, .. } => {
+                descriptors.limits.max_texture_dimension_2d.clamp(1024, 4096)
+            }
+            EngineRenderMode::HeadlessNull => 4096,
+        }
     }
 
     /// Toggles low-spec slim-effects mode live (skips heavy multi-pass GPU filters
@@ -1006,10 +1159,17 @@ impl AoqiFlashEngine {
         self.render_accum_ms = 0.0;
     }
 
-    /// Applies a new Flash stage quality (`Low` / `Medium` / `High` / `Best`) live.
+    /// Applies a new Flash stage quality (`Low` / `Medium` / `High` / `Best`) live,
+    /// respecting 4K / iGPU VRAM safety bounds.
     pub fn set_quality(&mut self, quality: StageQualityPref) {
         self.low_spec.quality = quality;
-        let ruffle_quality = stage_quality_from_pref(quality);
+        let eff = effective_stage_quality(
+            quality,
+            self.low_spec.gpu_tier,
+            self.low_spec.internal_height,
+        );
+        self.low_spec.effective_quality = eff;
+        let ruffle_quality = stage_quality_from_pref(eff);
         let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
         player.set_quality(ruffle_quality);
     }
@@ -1056,7 +1216,8 @@ impl AoqiFlashEngine {
     }
 
     /// Resizes the presentation viewport (`width x height`) and updates internal
-    /// Flash stage dimensions according to the active preset's low-spec render scale.
+    /// Flash stage dimensions according to `resolution_target` (`Auto / 720P / 1080P / 1440P / 4K`),
+    /// active preset, and dynamic anti-stutter scale (`drs_scale`).
     pub fn resize_stage(&mut self, width: u32, height: u32, scale_factor: f64) {
         let width = width.max(1);
         let height = height.max(1);
@@ -1065,12 +1226,24 @@ impl AoqiFlashEngine {
         } else {
             1.0
         };
-        let effective_scale = if matches!(self.low_spec.preset, PerformancePreset::Potato) {
-            (self.low_spec.preset.recommended_render_scale() * self.drs_scale).clamp(0.55, 1.0)
-        } else {
-            self.low_spec.preset.recommended_render_scale()
-        };
-        let (internal_w, internal_h) = compute_internal_stage_size(width, height, effective_scale);
+        let max_tex_dim = self.max_texture_dimension();
+        let (internal_w, internal_h) = compute_internal_stage_size(
+            width,
+            height,
+            self.low_spec.resolution_target,
+            self.low_spec.resolved_resolution,
+            self.low_spec.preset,
+            self.drs_scale,
+            max_tex_dim,
+        );
+        let eff_quality = effective_stage_quality(
+            self.low_spec.quality,
+            self.low_spec.gpu_tier,
+            internal_h,
+        );
+        let quality_changed = eff_quality != self.low_spec.effective_quality;
+        self.low_spec.effective_quality = eff_quality;
+
         self.cfg.width = width;
         self.cfg.height = height;
         self.cfg.scale_factor = scale_factor;
@@ -1087,6 +1260,9 @@ impl AoqiFlashEngine {
         }
 
         let mut player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+        if quality_changed {
+            player.set_quality(stage_quality_from_pref(eff_quality));
+        }
         player.set_viewport_dimensions(ViewportDimensions {
             width: internal_w,
             height: internal_h,
@@ -1588,7 +1764,7 @@ fn build_player(
         .with_letterbox(Letterbox::On)
         .with_tick_mode(TickMode::ConstantRate)
         .with_load_behavior(LoadBehavior::Streaming)
-        .with_quality(stage_quality_from_pref(low_spec.quality))
+        .with_quality(stage_quality_from_pref(low_spec.effective_quality))
         .with_viewport_dimensions(cfg.width, cfg.height, cfg.scale_factor)
         .with_max_execution_duration(Duration::from_secs(30))
         .with_page_url(if cfg.page_url.is_empty() {
@@ -1652,7 +1828,15 @@ fn build_player(
     {
         let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
         configure_default_chinese_fonts(&mut guard);
-        guard.set_max_bitmap_dimension(low_spec.preset.recommended_max_bitmap_dim());
+        let eff_res = match low_spec.resolution_target {
+            ResolutionTarget::Auto => low_spec.resolved_resolution,
+            explicit => explicit,
+        };
+        guard.set_max_bitmap_dimension(effective_max_bitmap_dim(
+            low_spec.preset,
+            eff_res,
+            low_spec.gpu_tier,
+        ));
         guard.set_slim_effects(low_spec.slim_effects);
 
         let effective_vol = if cfg.muted { 0.0 } else { cfg.volume };
@@ -1683,18 +1867,167 @@ fn build_player(
     Ok(player)
 }
 
-fn compute_internal_stage_size(out_w: u32, out_h: u32, render_scale: f32) -> (u32, u32) {
-    let scale = render_scale.clamp(0.5, 1.0);
-    // Keep standard windowed viewports (<= 1280x760) at exact 1:1 native physical pixels;
-    // scale only on 1080p+ Potato viewports so 2-CU iGPUs lock 60 FPS smoothly.
-    if scale >= 0.999 || (out_w <= 1280 && out_h <= 760) {
-        return (out_w.max(1), out_h.max(1));
+fn clamp_aspect_preserving(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let max_dim = max_dim.max(64);
+    let w = w.max(1);
+    let h = h.max(1);
+    if w <= max_dim && h <= max_dim {
+        return (w, h);
     }
-    let scaled_w = ((out_w as f32) * scale).round() as u32;
-    let scaled_h = ((out_h as f32) * scale).round() as u32;
-    let iw = scaled_w.max(960.min(out_w)).clamp(1, out_w);
-    let ih = scaled_h.max(560.min(out_h)).clamp(1, out_h);
-    (iw, ih)
+    let scale = f64::from(max_dim) / f64::from(w.max(h));
+    (
+        ((f64::from(w) * scale).round() as u32).clamp(1, max_dim),
+        ((f64::from(h) * scale).round() as u32).clamp(1, max_dim),
+    )
+}
+
+/// Computes internal Flash stage pixel dimensions for any `ResolutionTarget`
+/// (`Auto / 720P / 1080P / 1440P / 4K`), preserving presentation aspect ratio,
+/// honoring runtime anti-stutter `drs_scale`, and clamping to GPU `max_texture_dim`.
+pub(crate) fn compute_internal_stage_size(
+    out_w: u32,
+    out_h: u32,
+    resolution_target: ResolutionTarget,
+    resolved_auto_res: ResolutionTarget,
+    preset: PerformancePreset,
+    drs_scale: f32,
+    max_texture_dim: u32,
+) -> (u32, u32) {
+    let out_w = out_w.max(1);
+    let out_h = out_h.max(1);
+    let max_dim = max_texture_dim.clamp(64, 4_096);
+    let drs = drs_scale.clamp(0.65, 1.0);
+    let aspect = f64::from(out_w) / f64::from(out_h);
+
+    match resolution_target {
+        ResolutionTarget::Auto => {
+            // Cap native presentation height at the hardware-recommended ceiling
+            // (e.g. 720p on legacy Intel/AMD iGPU, 1080p on mainstream iGPU,
+            // 1440p on high iGPU/entry dGPU, 2160p on mid/flagship dGPU).
+            let auto_cap_h = resolved_auto_res.target_height().unwrap_or(1_080);
+            let mut h = out_h.min(auto_cap_h);
+            if matches!(preset, PerformancePreset::Potato) && h > 760 {
+                h = ((h as f32) * preset.recommended_render_scale()).round() as u32;
+                h = h.max(560.min(out_h));
+            }
+            if drs < 0.999 && h > 560 {
+                h = ((h as f32) * drs).round() as u32;
+                h = h.max(560.min(out_h));
+            }
+            if h == out_h {
+                clamp_aspect_preserving(out_w, out_h, max_dim)
+            } else {
+                let w = ((f64::from(h) * aspect).round() as u32).max(1);
+                clamp_aspect_preserving(w, h, max_dim)
+            }
+        }
+        ResolutionTarget::P720 => {
+            // 720P mode caps internal height at 720px on large displays while leaving
+            // small windows (<=720px tall) at native 1:1 pixels.
+            let base_h = out_h.min(720);
+            let h = if drs < 0.999 && base_h > 540 {
+                (((base_h as f32) * drs).round() as u32).max(540.min(out_h))
+            } else {
+                base_h
+            };
+            if h == out_h {
+                clamp_aspect_preserving(out_w, out_h, max_dim)
+            } else {
+                let w = ((f64::from(h) * aspect).round() as u32).max(1);
+                clamp_aspect_preserving(w, h, max_dim)
+            }
+        }
+        ResolutionTarget::P1080 | ResolutionTarget::P1440 | ResolutionTarget::P2160 => {
+            // Explicit HD / 2K / 4K target: renders Flash vectors at the chosen target
+            // resolution (native 1:1 on matching monitors, or crisp SSAA supersampling on
+            // smaller windows!), still protected by `drs` when `auto_adapt` is enabled.
+            let target_h = resolution_target.target_height().unwrap_or(1_080);
+            let h = if drs < 0.999 {
+                (((target_h as f32) * drs).round() as u32).max(720.min(target_h))
+            } else {
+                target_h
+            };
+            let w = ((f64::from(h) * aspect).round() as u32).max(1);
+            clamp_aspect_preserving(w, h, max_dim)
+        }
+    }
+}
+
+/// Clamps MSAA stage quality automatically at 2K / 4K and on entry/mainstream iGPUs
+/// so unified-RAM laptops never allocate 128–256 MB 4× MSAA 4K render targets.
+pub(crate) fn effective_stage_quality(
+    requested: StageQualityPref,
+    gpu_tier: GpuTier,
+    internal_h: u32,
+) -> StageQualityPref {
+    if internal_h >= 1_800 {
+        // 4K (2160P): high pixel density naturally anti-aliases vectors.
+        match gpu_tier {
+            GpuTier::Software | GpuTier::EntryIgpu | GpuTier::MainstreamIgpu => {
+                StageQualityPref::Low
+            }
+            GpuTier::HighIgpuOrEntryDgpu | GpuTier::MidHighDgpu => match requested {
+                StageQualityPref::Low => StageQualityPref::Low,
+                _ => StageQualityPref::Medium,
+            },
+            GpuTier::FlagshipDgpu => requested,
+        }
+    } else if internal_h >= 1_300 {
+        // 2K (1440P)
+        match gpu_tier {
+            GpuTier::Software | GpuTier::EntryIgpu => StageQualityPref::Low,
+            GpuTier::MainstreamIgpu => match requested {
+                StageQualityPref::Low => StageQualityPref::Low,
+                _ => StageQualityPref::Medium,
+            },
+            _ => requested,
+        }
+    } else {
+        // 720P / 1080P
+        match gpu_tier {
+            GpuTier::Software | GpuTier::EntryIgpu => StageQualityPref::Low,
+            _ => requested,
+        }
+    }
+}
+
+/// Computes maximum uploaded bitmap texture dimension balancing sharpness and RAM/VRAM.
+pub(crate) fn effective_max_bitmap_dim(
+    preset: PerformancePreset,
+    effective_res: ResolutionTarget,
+    gpu_tier: GpuTier,
+) -> u32 {
+    let is_igpu = gpu_tier.is_integrated_or_software();
+    if matches!(preset, PerformancePreset::HeadlessGrind) {
+        return 1_024;
+    }
+    if matches!(preset, PerformancePreset::Potato) && effective_res <= ResolutionTarget::P720 {
+        return 1_024;
+    }
+    match effective_res {
+        ResolutionTarget::P720 => 1_024,
+        ResolutionTarget::P1080 => {
+            if !is_igpu && matches!(preset, PerformancePreset::HighQuality) {
+                4_096
+            } else {
+                2_048
+            }
+        }
+        ResolutionTarget::P1440 | ResolutionTarget::P2160 => {
+            if is_igpu {
+                2_048
+            } else {
+                4_096
+            }
+        }
+        ResolutionTarget::Auto => {
+            if is_igpu {
+                2_048
+            } else {
+                preset.recommended_max_bitmap_dim()
+            }
+        }
+    }
 }
 
 fn parse_base_url(base_url: &str, swf_url: &str) -> anyhow::Result<Url> {
@@ -2026,5 +2359,108 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(shot_path.is_file());
         assert_eq!(std::fs::read(&shot_path).unwrap(), png);
+    }
+
+    #[test]
+    fn resolution_scaler_supports_720p_1080p_1440p_4k_and_msaa_safety_caps() {
+        // 12:7 presentation on 1080p monitor (1852x1080)
+        assert_eq!(
+            compute_internal_stage_size(
+                1852,
+                1080,
+                ResolutionTarget::P720,
+                ResolutionTarget::P1080,
+                PerformancePreset::Potato,
+                1.0,
+                4096,
+            ),
+            (1235, 720)
+        );
+        assert_eq!(
+            compute_internal_stage_size(
+                1852,
+                1080,
+                ResolutionTarget::P1080,
+                ResolutionTarget::P1080,
+                PerformancePreset::Balanced,
+                1.0,
+                4096,
+            ),
+            (1852, 1080)
+        );
+        assert_eq!(
+            compute_internal_stage_size(
+                1852,
+                1080,
+                ResolutionTarget::P1440,
+                ResolutionTarget::P1080,
+                PerformancePreset::HighQuality,
+                1.0,
+                4096,
+            ),
+            (2469, 1440)
+        );
+        assert_eq!(
+            compute_internal_stage_size(
+                1852,
+                1080,
+                ResolutionTarget::P2160,
+                ResolutionTarget::P1080,
+                PerformancePreset::HighQuality,
+                1.0,
+                4096,
+            ),
+            (3704, 2160)
+        );
+
+        // Auto mode on 4K screen caps AMD 610M/Iris Xe (resolved=1080P) to 1080P,
+        // while letting RTX 5070 (resolved=4K) run full native 4K!
+        assert_eq!(
+            compute_internal_stage_size(
+                3704,
+                2160,
+                ResolutionTarget::Auto,
+                ResolutionTarget::P1080,
+                PerformancePreset::Balanced,
+                1.0,
+                4096,
+            ),
+            (1852, 1080)
+        );
+        assert_eq!(
+            compute_internal_stage_size(
+                3704,
+                2160,
+                ResolutionTarget::Auto,
+                ResolutionTarget::P2160,
+                PerformancePreset::HighQuality,
+                1.0,
+                4096,
+            ),
+            (3704, 2160)
+        );
+
+        // 4K MSAA VRAM protection: iGPU -> Low (0x), MidHigh dGPU -> Medium (2x), Flagship -> High (4x)
+        assert_eq!(
+            effective_stage_quality(StageQualityPref::High, GpuTier::MainstreamIgpu, 2160),
+            StageQualityPref::Low
+        );
+        assert_eq!(
+            effective_stage_quality(StageQualityPref::High, GpuTier::MidHighDgpu, 2160),
+            StageQualityPref::Medium
+        );
+        assert_eq!(
+            effective_stage_quality(StageQualityPref::High, GpuTier::FlagshipDgpu, 2160),
+            StageQualityPref::High
+        );
+
+        // Automation eco FPS cap throttles cleanly without erasing configured 120 FPS target.
+        let mut st = LowSpecState::from_performance(&PerformanceSettings::default());
+        st.target_fps = 120;
+        assert_eq!(st.effective_render_fps(false), 120);
+        st.automation_fps_cap = Some(15);
+        assert_eq!(st.effective_render_fps(false), 15);
+        st.automation_fps_cap = None;
+        assert_eq!(st.effective_render_fps(false), 120);
     }
 }

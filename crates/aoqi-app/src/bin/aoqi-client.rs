@@ -392,6 +392,14 @@ struct CliArgs {
     /// Optional graphics backend override (`auto|vulkan|dx12|opengl|software`).
     #[arg(long = "backend", value_name = "auto|vulkan|dx12|opengl|software")]
     backend: Option<String>,
+
+    /// Optional display/internal resolution override (`auto|720p|1080p|1440p|2k|4k`).
+    #[arg(long = "resolution", value_name = "auto|720p|1080p|1440p|4k")]
+    resolution: Option<String>,
+
+    /// Optional target frame-rate override (`auto|30|60|90|120`).
+    #[arg(long = "fps", value_name = "auto|30|60|90|120")]
+    fps: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -431,6 +439,8 @@ fn main() -> ExitCode {
         smoke_fullscreen: cli.smoke_fullscreen,
         gpu_power: cli.gpu_power,
         backend: cli.backend,
+        resolution: cli.resolution,
+        fps: cli.fps,
     };
 
     match aoqi_client_app::run(launch) {

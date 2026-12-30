@@ -1,6 +1,7 @@
 #pragma code_page(65001)
 
 1 ICON "assets/aoqi_pura.ico"
+1 24 "aoqi.manifest"
 
 1 VERSIONINFO
 FILEVERSION     2,0,0,0

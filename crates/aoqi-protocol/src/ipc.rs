@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::battle::BattleSummary;
 use crate::daily::DailyRunSnapshot;
+use crate::mypura_catalog::{AllianceMemberPower, CultivationCheckEntry, ResourceChangeEntry};
 use crate::presets::{BattleMode, GraphicsBackendPref, PerformancePreset, StageQualityPref};
 use crate::queue::QueueRuntimeSnapshot;
 use crate::xt::XtPacket;
@@ -87,11 +88,17 @@ pub struct MailItem {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorldSnapshot {
     pub player: PlayerSnapshot,
     pub tasks: Vec<TaskItem>,
     pub mails: Vec<MailItem>,
     pub materials: BTreeMap<String, u64>,
+    pub material_changes: Vec<ResourceChangeEntry>,
+    pub alliance_members: Vec<AllianceMemberPower>,
+    pub cultivation_results: Vec<CultivationCheckEntry>,
+    pub arena_rank_label: Option<String>,
+    pub arena_weekly_active: Option<u32>,
     pub active_daily_points: Option<u32>,
     pub last_battle: Option<BattleSummary>,
 }

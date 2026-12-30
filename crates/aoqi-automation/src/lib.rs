@@ -1746,4 +1746,98 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mypura_catalog_furnace_formation_code_ranked_guard_and_resource_deltas_work() {
+        use aoqi_protocol::{
+            check_ranked_fairplay_guard, decode_formation_code, encode_formation_code,
+            validate_furnace_recipe, validate_gift_share_url,
+        };
+
+        // 1. Legend Stone Furnace exact MyPura validation rules
+        assert!(validate_furnace_recipe([0, 1, 2], 7).is_ok());
+        assert_eq!(
+            validate_furnace_recipe([0, 7, 2], 7).unwrap_err(),
+            "炼化原料中包含目标传说石，请检查。"
+        );
+        assert_eq!(
+            validate_furnace_recipe([3, 3, 5], 7).unwrap_err(),
+            "检测到放入重复的传说石，请检查！"
+        );
+        assert_eq!(
+            validate_furnace_recipe([255, 255, 255], 7).unwrap_err(),
+            "您尚未选择任何炼化原料，请检查。"
+        );
+
+        // 2. Formation code round-trip + MYMODEL rejection
+        let spec = FormationSpec {
+            name: "测试超攻阵".to_owned(),
+            tag: "超攻阵".to_owned(),
+            slots: vec![
+                FormationSlot {
+                    slot_index: 1,
+                    pet_id: 2523,
+                    pet_name: "精灵#2523".to_owned(),
+                    power: 52000,
+                },
+                FormationSlot {
+                    slot_index: 5,
+                    pet_id: 30098,
+                    pet_name: "精灵#30098".to_owned(),
+                    power: 61000,
+                },
+            ],
+            notes: String::new(),
+        };
+        let code = encode_formation_code(&spec);
+        let decoded = decode_formation_code(&code).expect("decode AOQI-F1 code");
+        assert_eq!(decoded.name, "测试超攻阵");
+        assert_eq!(decoded.slots.len(), 2);
+        assert_eq!(decoded.slots[0].pet_id, 2523);
+        assert!(decode_formation_code("MYMODEL_1234").is_err());
+
+        // 3. Ranked fair-play guard & Gift URL validation
+        assert!(check_ranked_fairplay_guard(Some("钻石一3星"), Some(40)).is_ok());
+        assert!(check_ranked_fairplay_guard(Some("传说"), Some(40)).is_err());
+        assert!(check_ranked_fairplay_guard(Some("黄金一1星"), Some(100)).is_err());
+        assert!(validate_gift_share_url("https://aoqi.100bt.com/h5/act?share=abc").is_ok());
+        assert!(validate_gift_share_url("https://evil.example.com/x").is_err());
+
+        // 4. WorldStateStore resource delta tracking, CSV export & League member power sorting
+        let mut store = WorldStateStore::new();
+        store.observe_packet(&make_xt(
+            "MaterialExtension",
+            "3_1",
+            json!({"items": [{"type": 8, "id": 1, "count": 10000}, {"type": 4, "id": 3092, "count": 50}]}),
+            10_000,
+        ));
+        store.observe_packet(&make_xt(
+            "MaterialExtension",
+            "3_2",
+            json!({"items": [{"type": 8, "id": 1, "count": 25000}, {"type": 4, "id": 3092, "count": 80}]}),
+            20_000,
+        ));
+        let snap = store.snapshot();
+        assert_eq!(snap.materials.get("金币"), Some(&25000));
+        assert_eq!(snap.materials.get("神觉水晶"), Some(&80));
+        assert_eq!(snap.material_changes.len(), 2);
+        assert_eq!(snap.material_changes[0].delta, 15000);
+        let csv = store.export_material_changes_csv();
+        assert!(csv.contains("时间,资源名称,变动数量"));
+        assert!(csv.contains("金币,+15000"));
+
+        store.observe_packet(&make_xt(
+            "LeagueExtension",
+            "league_members",
+            json!({"members": [
+                {"name": "成员乙", "duoduoId": "222", "totalPower": 500000},
+                {"name": "成员甲", "duoduoId": "111", "totalPower": 980000}
+            ]}),
+            30_000,
+        ));
+        let snap2 = store.snapshot();
+        assert_eq!(snap2.alliance_members.len(), 2);
+        assert_eq!(snap2.alliance_members[0].name, "成员甲");
+        assert_eq!(snap2.alliance_members[0].rank, 1);
+    }
 }

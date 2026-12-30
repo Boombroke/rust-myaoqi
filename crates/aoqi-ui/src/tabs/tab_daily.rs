@@ -1,29 +1,83 @@
-//! Tab 2 — 一键日常 (100% aligned with MyPura 2.0.1: all 19 authentic daily & alliance
-//! items, exact farm tier / alliance training / beast door / 传说宝矿 / 红绿黄紫 ratio controls,
-//! in the approved Aoqi blue-gold compact visual style).
+//! Tab 3 — 日常 (1:1 aligned with MyPura 2.0.1:
+//! 3 sub-tabs 「活跃」19项+预选/全选/全不选/设为预选/进服自动+捐赠无敌确认 ·
+//! 「宝库」超能宝库 经典/百变1..12/传奇 · 「熔炉」19种传说石3原料炼化与精确校验).
 
 use aoqi_protocol::{
-    DailyItemId, DailyItemProgress, TaskRunStatus, BEAST_DOOR_LABELS, FARM_TIER_LABELS,
-    RATIO_COLOR_LABELS, TRAINING_TYPE_LABELS,
+    validate_furnace_recipe, DailyItemId, DailyItemProgress, TaskRunStatus, BEAST_DOOR_LABELS,
+    FARM_TIER_LABELS, LEGEND_STONE_NAMES, RATIO_COLOR_LABELS, TRAINING_TYPE_LABELS,
+    TREASURE_VAULT_MODES,
 };
-use egui::{ComboBox, DragValue, Grid, RichText, Ui, Vec2};
+use egui::{Button, ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
-use crate::state::{UiAction, UiState, UiViewData};
+use crate::state::{DailySubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
     card, card_with_header_actions, danger_button, mini_action_button, primary_button,
-    progress_bar_rounded, secondary_button, status_pill, tag_badge,
+    progress_bar_rounded, secondary_button, status_pill, tag_badge, toggle_row,
 };
 
 pub fn draw(
     ui: &mut Ui,
     palette: &ThemePalette,
-    _state: &mut UiState,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    // Sub-tab switcher: 活跃 | 宝库 | 熔炉 (exact MyPura 2.0.1 日常 sub-tabs!)
+    ui.columns(DailySubTab::ALL.len(), |cols| {
+        for (idx, sub) in DailySubTab::ALL.iter().copied().enumerate() {
+            let selected = state.daily_sub_tab == sub;
+            if cols[idx]
+                .add_sized(
+                    Vec2::new(cols[idx].available_width(), 24.0),
+                    Button::new(
+                        RichText::new(sub.label_zh())
+                            .size(11.5)
+                            .strong()
+                            .color(if selected {
+                                palette.on_accent
+                            } else {
+                                palette.text_secondary
+                            }),
+                    )
+                    .fill(if selected {
+                        palette.secondary_accent
+                    } else {
+                        palette.card_elevated_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            palette.secondary_accent
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+            {
+                state.daily_sub_tab = sub;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    match state.daily_sub_tab {
+        DailySubTab::Active => draw_daily_active(ui, palette, state, view, actions),
+        DailySubTab::Vault => draw_treasure_vault(ui, palette, view, actions),
+        DailySubTab::Furnace => draw_legend_furnace(ui, palette, view, actions),
+    }
+}
+
+fn draw_daily_active(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
     let daily = &view.automation.daily;
-
     let (badge_color, badge_text) = if daily.active && daily.paused {
         (palette.warning, "已暂停")
     } else if daily.active {
@@ -38,7 +92,7 @@ pub fn draw(
     card_with_header_actions(
         ui,
         palette,
-        Some("一键日常"),
+        Some("活跃日常"),
         None,
         |ui| {
             status_pill(ui, badge_color, badge_text);
@@ -52,8 +106,15 @@ pub fn draw(
         |ui, ()| {
             ui.horizontal(|ui| {
                 if !daily.active {
-                    if primary_button(ui, palette, "开始日常").clicked() {
-                        actions.push(UiAction::StartDaily);
+                    if primary_button(ui, palette, "开始执行").clicked() {
+                        if view.settings.daily_preset.items.contains(&DailyItemId::Donate)
+                            && !state.daily_confirm_donate_pending
+                        {
+                            state.daily_confirm_donate_pending = true;
+                        } else {
+                            state.daily_confirm_donate_pending = false;
+                            actions.push(UiAction::StartDaily);
+                        }
                     }
                 } else if daily.paused {
                     if primary_button(ui, palette, "继续日常").clicked() {
@@ -74,11 +135,37 @@ pub fn draw(
                             view.settings.daily_preset.items.len(),
                             DailyItemId::ALL.len()
                         ))
-                        .size(11.5)
+                        .size(11.0)
                         .color(palette.text_secondary),
                     );
                 });
             });
+
+            // Exact MyPura confirmation guard for 联盟-捐赠无敌
+            if state.daily_confirm_donate_pending {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(palette.canvas_bg)
+                    .stroke(Stroke::new(1.0, palette.warning))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("确认联盟捐赠：「联盟-捐赠无敌」会消耗珍稀资源，请核对所选项目，误选时请取消。")
+                                .size(10.5)
+                                .color(palette.warning),
+                        );
+                        ui.horizontal(|ui| {
+                            if danger_button(ui, palette, "确认执行").clicked() {
+                                state.daily_confirm_donate_pending = false;
+                                actions.push(UiAction::StartDaily);
+                            }
+                            if secondary_button(ui, palette, "取消").clicked() {
+                                state.daily_confirm_donate_pending = false;
+                            }
+                        });
+                    });
+            }
 
             ui.add_space(4.0);
             let total = daily.total.max(view.settings.daily_preset.items.len() as u32);
@@ -98,44 +185,44 @@ pub fn draw(
                     palette.accent
                 },
             );
+
+            ui.add_space(3.0);
+            toggle_row(
+                ui,
+                palette,
+                "进服自动项目",
+                Some("登录进入服务器后自动执行已勾选的日常预选项目"),
+                &mut view.settings.daily_preset.auto_run_on_login,
+            );
         },
     );
 
     ui.add_space(6.0);
 
-    // 2. All 19 Authentic MyPura 2.0.1 Daily & Alliance Items (Compact 2-Column Grid)
+    // 2. All 19 Authentic MyPura 2.0.1 Daily & Alliance Items + 预选 / 全选 / 全不选 / 设为预选
     card_with_header_actions(
         ui,
         palette,
         Some("日常项目"),
         None,
         |ui| {
-            let clear = mini_action_button(ui, palette, "清空").clicked();
-            let undone = mini_action_button(ui, palette, "未完")
-                .on_hover_text("勾选未完成的项目")
-                .clicked();
-            let select = mini_action_button(ui, palette, "全选").clicked();
-            (select, undone, clear)
+            let save_pre = mini_action_button(ui, palette, "设为预选").clicked();
+            let clear = mini_action_button(ui, palette, "全不选").clicked();
+            let all = mini_action_button(ui, palette, "全选").clicked();
+            let load_pre = mini_action_button(ui, palette, "预选").clicked();
+            (load_pre, all, clear, save_pre)
         },
-        |ui, (select_all, select_undone, clear_all)| {
+        |ui, (load_pre, select_all, clear_all, save_pre)| {
             if clear_all {
                 view.settings.daily_preset.items.clear();
             } else if select_all {
                 view.settings.daily_preset.items = DailyItemId::ALL.to_vec();
-            } else if select_undone {
-                view.settings.daily_preset.items = DailyItemId::ALL
-                    .iter()
-                    .copied()
-                    .filter(|item| {
-                        !daily
-                            .items
-                            .iter()
-                            .any(|p| p.item == *item && p.status == TaskRunStatus::Succeeded)
-                    })
-                    .collect();
+            } else if load_pre {
+                actions.push(UiAction::ApplySavedDailyPreset);
+            } else if save_pre {
+                actions.push(UiAction::SaveDailyPreset);
             }
 
-            // Group 1: 日常资源与福利 (10 项)
             ui.label(
                 RichText::new("日常资源与福利")
                     .size(11.0)
@@ -151,7 +238,6 @@ pub fn draw(
             }
 
             ui.add_space(5.0);
-            // Group 2: 联盟日常 (9 项)
             ui.label(
                 RichText::new("联盟日常")
                     .size(11.0)
@@ -170,16 +256,16 @@ pub fn draw(
 
     ui.add_space(6.0);
 
-    // 3. Exact MyPura 2.0.1 Daily Preset Parameters (农场期望 / 联盟训练 / 源兽 / 传说宝矿 / 红绿黄紫)
-    card(ui, palette, Some("日常参数与分配"), None, |ui| {
+    // 3. Exact MyPura 2.0.1 Daily Preset Parameters
+    card(ui, palette, Some("下列项目执行次数与参数"), None, |ui| {
         let cfg = &mut view.settings.daily_preset;
-        let combo_w = (ui.available_width() - 84.0).clamp(110.0, 200.0);
+        let combo_w = (ui.available_width() - 88.0).clamp(110.0, 200.0);
 
         Grid::new("aoqi_daily_selectors_grid")
             .num_columns(2)
             .spacing(Vec2::new(6.0, 4.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("农场最低期望").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("农场最低期望").size(11.0).color(palette.text_secondary));
                 let farm_idx = (cfg.farm as usize).min(FARM_TIER_LABELS.len() - 1);
                 ComboBox::from_id_salt("daily_farm_tier_combo")
                     .width(combo_w)
@@ -191,7 +277,7 @@ pub fn draw(
                     });
                 ui.end_row();
 
-                ui.label(RichText::new("联盟-训练营").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("联盟-训练营训练").size(11.0).color(palette.text_secondary));
                 let train_idx = (cfg.training as usize).min(TRAINING_TYPE_LABELS.len() - 1);
                 ComboBox::from_id_salt("daily_training_type_combo")
                     .width(combo_w)
@@ -203,7 +289,7 @@ pub fn draw(
                     });
                 ui.end_row();
 
-                ui.label(RichText::new("源兽之门").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("源兽之门").size(11.0).color(palette.text_secondary));
                 let beast_idx = (cfg.beast_choice as usize).min(BEAST_DOOR_LABELS.len() - 1);
                 ComboBox::from_id_salt("daily_beast_door_combo")
                     .width(combo_w)
@@ -221,23 +307,23 @@ pub fn draw(
             .num_columns(4)
             .spacing(Vec2::new(6.0, 4.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("执行次数").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("执行次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.count).range(1..=99));
-                ui.label(RichText::new("灵骑充能").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("灵骑破封").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.ride).range(0..=500));
                 ui.end_row();
 
-                ui.label(RichText::new("竞技场次").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("竞技场次").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.arena).range(0..=99));
-                ui.label(RichText::new("经典次数").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("经典次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.classic).range(0..=99));
                 ui.end_row();
 
-                ui.label(RichText::new("传奇次数").size(11.5).color(palette.text_secondary));
+                ui.label(RichText::new("传奇次数").size(11.0).color(palette.text_secondary));
                 ui.add(DragValue::new(&mut cfg.legend).range(0..=99));
                 ui.checkbox(
                     &mut cfg.mine,
-                    RichText::new("传说宝矿").size(11.5).color(palette.text_primary),
+                    RichText::new("传说宝矿").size(11.0).color(palette.text_primary),
                 );
                 ui.label("");
                 ui.end_row();
@@ -253,7 +339,7 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("四色比例 (红:绿:黄:紫)")
-                    .size(11.5)
+                    .size(11.0)
                     .color(palette.text_secondary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -274,6 +360,156 @@ pub fn draw(
     });
 }
 
+fn draw_treasure_vault(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    card(ui, palette, Some("超能宝库"), None, |ui| {
+        ui.label(
+            RichText::new("*图为最新版\"超能宝库\"百变阵一阵通阵型，可按模式直接进入或自动挑战。")
+                .size(10.5)
+                .color(palette.text_secondary),
+        );
+        ui.add_space(5.0);
+
+        let cur = (view.settings.daily_preset.vault_mode as usize).min(TREASURE_VAULT_MODES.len() - 1);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("宝库模式").size(11.5).color(palette.text_secondary));
+            ComboBox::from_id_salt("aoqi_vault_mode_combo")
+                .width(130.0)
+                .selected_text(TREASURE_VAULT_MODES[cur])
+                .show_ui(ui, |ui| {
+                    for (i, &lbl) in TREASURE_VAULT_MODES.iter().enumerate() {
+                        ui.selectable_value(&mut view.settings.daily_preset.vault_mode, i as u8, lbl);
+                    }
+                });
+        });
+
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for (i, &lbl) in TREASURE_VAULT_MODES.iter().enumerate() {
+                let sel = cur == i;
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new(lbl).size(10.5).strong().color(if sel {
+                                palette.on_accent
+                            } else {
+                                palette.text_secondary
+                            }),
+                        )
+                        .fill(if sel { palette.accent } else { palette.card_elevated_bg })
+                        .stroke(Stroke::new(1.0, if sel { palette.accent_hover } else { palette.border }))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(46.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    view.settings.daily_preset.vault_mode = i as u8;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, palette, "打开超能宝库").clicked() {
+                actions.push(UiAction::OpenTreasureVault(
+                    view.settings.daily_preset.vault_mode,
+                ));
+            }
+            if secondary_button(ui, palette, "一键挑战/扫荡").clicked() {
+                actions.push(UiAction::ChallengeTreasureVault(
+                    view.settings.daily_preset.vault_mode,
+                ));
+            }
+        });
+    });
+}
+
+fn draw_legend_furnace(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    card(ui, palette, Some("传说石熔炉炼化"), None, |ui| {
+        let cfg = &mut view.settings.daily_preset;
+        let combo_w = (ui.available_width() - 86.0).clamp(110.0, 200.0);
+
+        Grid::new("aoqi_furnace_grid")
+            .num_columns(2)
+            .spacing(Vec2::new(6.0, 4.0))
+            .show(ui, |ui| {
+                for slot in 0..3 {
+                    ui.label(
+                        RichText::new(format!("炼化原料 {}", slot + 1))
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                    let cur_val = cfg.furnace_sources[slot];
+                    let cur_lbl = LEGEND_STONE_NAMES
+                        .get(cur_val as usize)
+                        .copied()
+                        .unwrap_or("未选择");
+                    ComboBox::from_id_salt(("aoqi_furnace_src", slot))
+                        .width(combo_w)
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.furnace_sources[slot], 255u8, "未选择");
+                            for (i, &name) in LEGEND_STONE_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut cfg.furnace_sources[slot], i as u8, name);
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                ui.label(RichText::new("目标传说石").size(11.0).strong().color(palette.accent));
+                let tgt_lbl = LEGEND_STONE_NAMES
+                    .get(cfg.furnace_target as usize)
+                    .copied()
+                    .unwrap_or(LEGEND_STONE_NAMES[0]);
+                ComboBox::from_id_salt("aoqi_furnace_target")
+                    .width(combo_w)
+                    .selected_text(tgt_lbl)
+                    .show_ui(ui, |ui| {
+                        for (i, &name) in LEGEND_STONE_NAMES.iter().enumerate() {
+                            ui.selectable_value(&mut cfg.furnace_target, i as u8, name);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("炼化次数").size(11.0).color(palette.text_secondary));
+                ui.add(DragValue::new(&mut cfg.furnace_repeat).range(1..=99));
+                ui.end_row();
+            });
+
+        ui.add_space(5.0);
+        let validation = validate_furnace_recipe(cfg.furnace_sources, cfg.furnace_target);
+        if let Err(msg) = validation {
+            ui.label(RichText::new(msg).size(11.0).color(palette.warning));
+        }
+        ui.add_space(3.0);
+        if ui
+            .add_enabled(
+                validation.is_ok(),
+                Button::new(RichText::new("开始炼化").size(11.5).strong().color(palette.on_accent))
+                    .fill(palette.accent)
+                    .corner_radius(CornerRadius::same(5)),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::RunLegendFurnace {
+                sources: cfg.furnace_sources,
+                target: cfg.furnace_target,
+                repeat: cfg.furnace_repeat.max(1),
+            });
+        }
+    });
+}
+
 fn draw_compact_daily_item(
     ui: &mut Ui,
     palette: &ThemePalette,
@@ -290,7 +526,7 @@ fn draw_compact_daily_item(
             .checkbox(
                 &mut checked,
                 RichText::new(item.label_zh())
-                    .size(11.5)
+                    .size(11.0)
                     .color(palette.text_primary),
             )
             .changed()

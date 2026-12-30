@@ -4,6 +4,7 @@
 pub mod battle;
 pub mod daily;
 pub mod ipc;
+pub mod mypura_catalog;
 pub mod presets;
 pub mod queue;
 pub mod xt;
@@ -11,6 +12,7 @@ pub mod xt;
 pub use battle::*;
 pub use daily::*;
 pub use ipc::*;
+pub use mypura_catalog::*;
 pub use presets::*;
 pub use queue::*;
 pub use xt::*;

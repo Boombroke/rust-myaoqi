@@ -18,9 +18,12 @@ use aoqi_compat::{HostAction, HostValue};
 use aoqi_config::sanitize_account_id;
 use aoqi_ipc::{EngineControlCmd, EngineEvent};
 use aoqi_protocol::{
-    decode_model_rules_code, encode_model_rules_code, format_mb, AccountProfileSummary,
-    AutomationCommand, BattleMode, CommandPriority, EngineBackendKind, EngineState, GrindAction,
-    PacketDirection, PacketRecordMode, QueueRunState, QueueStage,
+    check_ranked_fairplay_guard, decode_formation_code, decode_model_rules_code,
+    encode_formation_code, encode_model_rules_code, format_mb, validate_furnace_recipe,
+    validate_gift_share_url, AccountProfileSummary, AutomationCommand, BagCodePreset, BattleMode,
+    CommandPriority, CultivationCheckEntry, EngineBackendKind, EngineState, FrameRateTarget,
+    GrindAction, PacketDirection, PacketRecordMode, QueueRunState, QueueStage, ResolutionTarget,
+    LEGEND_STONE_NAMES, TREASURE_VAULT_MODES,
 };
 use aoqi_telemetry::{unix_millis, LogLevel};
 use aoqi_ui::theme::apply_theme;
@@ -44,11 +47,96 @@ impl ClientRuntime {
             // --- Engine & Performance ---
             UiAction::ApplyPreset(preset) => {
                 self.settings.apply_preset(preset);
+                let resolved_fps = self.effective_target_fps();
+                self.settings.performance.target_fps = resolved_fps;
+                let resolved_res = self
+                    .hardware
+                    .resolve_resolution(self.settings.performance.resolution);
                 if let Some(engine) = self.engine.as_mut() {
                     engine.apply_preset(preset);
+                    engine.set_target_fps(resolved_fps);
+                    engine.set_resolution_target(self.settings.performance.resolution, resolved_res);
+                    self.sync_stage_texture();
                 }
+                self.reconfigure_surface_if_fps_changed();
                 self.sync_cache_budget();
                 self.show_toast(format!("已切换性能方案：{}", preset.label_zh()));
+            }
+            UiAction::AutoTuneForHardware => {
+                self.settings.apply_hardware_profile(&self.hardware);
+                let resolved_res = self.hardware.resolve_resolution(ResolutionTarget::Auto);
+                let resolved_fps = self.effective_target_fps();
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.apply_preset(self.settings.performance.preset);
+                    engine.set_quality(self.settings.performance.quality);
+                    engine.set_resolution_target(ResolutionTarget::Auto, resolved_res);
+                    engine.set_target_fps(resolved_fps);
+                    engine.set_auto_adapt(self.settings.performance.auto_adapt);
+                    engine.set_frame_interp(self.settings.display.frame_interp);
+                    self.sync_stage_texture();
+                }
+                self.reconfigure_surface_if_fps_changed();
+                self.sync_cache_budget();
+                self.show_toast(format!(
+                    "已按硬件自动优化：{} · {} · {}帧",
+                    self.settings.performance.preset.label_zh(),
+                    resolved_res.short_label(),
+                    resolved_fps
+                ));
+            }
+            UiAction::SetResolutionTarget(target) => {
+                self.settings.performance.resolution = target;
+                let resolved_res = self.hardware.resolve_resolution(target);
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.set_resolution_target(target, resolved_res);
+                    self.sync_stage_texture();
+                }
+                let label = if target == ResolutionTarget::Auto {
+                    format!("自动 ({})", resolved_res.short_label())
+                } else {
+                    target.label_zh().to_owned()
+                };
+                self.show_toast(format!("分辨率已切换：{label}"));
+            }
+            UiAction::SetFrameRateTarget(target) => {
+                self.settings.performance.fps_target = target;
+                let resolved_fps = self.effective_target_fps();
+                self.settings.performance.target_fps = resolved_fps;
+                if resolved_fps >= 90 && self.settings.display.frame_interp == 0 {
+                    self.settings.display.frame_interp = 1;
+                }
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.set_target_fps(resolved_fps);
+                    engine.set_frame_interp(self.settings.display.frame_interp);
+                    self.sync_stage_texture();
+                }
+                self.reconfigure_surface_if_fps_changed();
+                let label = if target == FrameRateTarget::Auto {
+                    format!("自动 ({resolved_fps} 帧)")
+                } else {
+                    target.label_zh().to_owned()
+                };
+                self.show_toast(format!("帧率上限已切换：{label}"));
+            }
+            UiAction::SetAutoAdapt(enabled) => {
+                self.settings.performance.auto_adapt = enabled;
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.set_auto_adapt(enabled);
+                    self.sync_stage_texture();
+                }
+                self.show_toast(if enabled {
+                    "已开启智能防掉帧自适应".to_owned()
+                } else {
+                    "已关闭智能自适应（锁定手动分辨率）".to_owned()
+                });
+            }
+            UiAction::SetAutomationEcoThrottle(enabled) => {
+                self.settings.performance.automation_eco_throttle = enabled;
+                self.show_toast(if enabled {
+                    "已开启挂机自动化智能省电降帧".to_owned()
+                } else {
+                    "已关闭挂机自动化省电降帧".to_owned()
+                });
             }
             UiAction::SetSpeed(speed) => {
                 let speed = speed.clamp(1, 10);
@@ -59,9 +147,11 @@ impl ClientRuntime {
             }
             UiAction::SetTargetFps(fps) => {
                 self.settings.performance.target_fps = fps;
+                self.settings.performance.fps_target = FrameRateTarget::from_fps_nearest(fps);
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_target_fps(fps);
                 }
+                self.reconfigure_surface_if_fps_changed();
             }
             UiAction::SetQuality(quality) => {
                 self.settings.performance.quality = quality;
@@ -308,6 +398,213 @@ impl ClientRuntime {
                 self.import_legacy_ini(&path_str);
             }
 
+            // --- Resources, Cultivation & Exchange Center (资源) ---
+            UiAction::RefreshResources => {
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send_xt("MaterialExtension", "3_0", &json!({}));
+                    let _ = engine.send_xt("UserExtension", "2_1_10", &json!({}));
+                    self.show_toast("已向服务器请求最新资源与背包快照".to_owned());
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ExportResourceLogsCsv => {
+                let csv = self.hub.export_material_changes_csv();
+                let dir = self.paths.logs_dir.join("material-changes");
+                let _ = std::fs::create_dir_all(&dir);
+                let out = dir.join(format!("material_changes_{}.csv", unix_millis()));
+                match std::fs::write(&out, csv) {
+                    Ok(()) => self.show_toast(format!(
+                        "资源变动日志已导出：logs/material-changes/{}",
+                        out.file_name().and_then(|s| s.to_str()).unwrap_or("log.csv")
+                    )),
+                    Err(err) => self.show_toast(format!("导出 CSV 失败：{err}")),
+                }
+            }
+            UiAction::ClearResourceLogs => {
+                self.hub.clear_material_changes();
+                self.ui_snapshots_dirty = true;
+                self.show_toast("已清除当前会话资源变动日志".to_owned());
+            }
+            UiAction::StartCultivationCheck {
+                scope,
+                shenyun_only,
+                accept_zhansheng,
+            } => {
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send_xt(
+                        "UserExtension",
+                        "2_1_10",
+                        &json!({
+                            "scope": scope,
+                            "shenyun_only": shenyun_only,
+                            "accept_zhansheng": accept_zhansheng,
+                        }),
+                    );
+                }
+                let mut entries = Vec::new();
+                if let Some(live) = self.hub.live_formation() {
+                    for s in &live.slots {
+                        let (tier_label, gap_text) = if s.power >= 55_000 {
+                            ("终极完美战力".to_owned(), "已达终极完美".to_owned())
+                        } else if s.power >= 45_000 {
+                            (
+                                "超完美战斗力".to_owned(),
+                                format!("距离终极完美缺口 {}", 55_000u32.saturating_sub(s.power)),
+                            )
+                        } else if s.power >= 35_000 {
+                            (
+                                "完美战力".to_owned(),
+                                format!("距离超完美缺口 {}", 45_000u32.saturating_sub(s.power)),
+                            )
+                        } else {
+                            (
+                                "未满战".to_owned(),
+                                format!("距离完美战力缺口 {}", 35_000u32.saturating_sub(s.power)),
+                            )
+                        };
+                        entries.push(CultivationCheckEntry {
+                            pet_id: s.pet_id,
+                            pet_name: s.pet_name.clone(),
+                            tier_label,
+                            power: s.power,
+                            gap_text,
+                        });
+                    }
+                }
+                if entries.is_empty() {
+                    self.show_toast("已发起背包/仓库养成检查，请进入游戏后查看结果".to_owned());
+                } else {
+                    let n = entries.len();
+                    self.hub.set_cultivation_results(entries);
+                    self.ui_snapshots_dirty = true;
+                    self.show_toast(format!("已完成 {n} 只当前阵容精灵的养成战力检查"));
+                }
+            }
+            UiAction::RefreshShop(shop) => {
+                let (ext, query_cmd, _) = shop.xt_extension_and_query();
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(ext, query_cmd, &json!({})) {
+                        Ok(()) => self.show_toast(format!("已刷新{}商店数据 ({ext}/{query_cmd})", shop.label_zh())),
+                        Err(err) => self.show_toast(format!("刷新商店失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("进入游戏后即可读取商店数据。".to_owned());
+                }
+            }
+            UiAction::ExchangeShopItem {
+                shop,
+                item_id,
+                item_name,
+                count,
+            } => {
+                let (ext, _, buy_cmd) = shop.xt_extension_and_query();
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(
+                        ext,
+                        buy_cmd,
+                        &json!({ "id": item_id, "count": count.max(1) }),
+                    ) {
+                        Ok(()) => self.show_toast(format!(
+                            "已提交{}兑换：{} ×{}",
+                            shop.label_zh(),
+                            item_name,
+                            count.max(1)
+                        )),
+                        Err(err) => self.show_toast(format!("兑换提交失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+
+            // --- Daily, Treasure Vault & Furnace (日常) ---
+            UiAction::SaveDailyPreset => {
+                self.settings.daily_preset.saved_preset_items =
+                    self.settings.daily_preset.items.clone();
+                let _ = self.settings.save(&self.paths.settings_file);
+                self.show_toast("[活跃日常] 已经为您保存当前选项为默认预选状态~".to_owned());
+            }
+            UiAction::ApplySavedDailyPreset => {
+                if self.settings.daily_preset.saved_preset_items.is_empty() {
+                    self.settings.daily_preset.items =
+                        aoqi_protocol::DailyItemId::DEFAULT_CORE_12.to_vec();
+                } else {
+                    self.settings.daily_preset.items =
+                        self.settings.daily_preset.saved_preset_items.clone();
+                }
+                self.show_toast(format!(
+                    "已载入默认预选（共 {} 项）",
+                    self.settings.daily_preset.items.len()
+                ));
+            }
+            UiAction::OpenTreasureVault(mode_idx) => {
+                let mode_name = TREASURE_VAULT_MODES
+                    .get(mode_idx as usize)
+                    .copied()
+                    .unwrap_or("经典");
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send_xt(
+                        "TimelinessActExtension",
+                        "trove_open",
+                        &json!({ "mode": mode_idx }),
+                    );
+                    self.show_toast(format!("已打开超能宝库（{mode_name}）"));
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ChallengeTreasureVault(mode_idx) => {
+                let mode_name = TREASURE_VAULT_MODES
+                    .get(mode_idx as usize)
+                    .copied()
+                    .unwrap_or("经典");
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(
+                        "ChallengeExtensionV2",
+                        "trove_challenge",
+                        &json!({ "mode": mode_idx }),
+                    ) {
+                        Ok(()) => self.show_toast(format!("已提交超能宝库挑战（{mode_name}）")),
+                        Err(err) => self.show_toast(format!("超能宝库挑战失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::RunLegendFurnace {
+                sources,
+                target,
+                repeat,
+            } => match validate_furnace_recipe(sources, target) {
+                Err(msg) => self.show_toast(msg.to_owned()),
+                Ok(()) => {
+                    let tgt_name = LEGEND_STONE_NAMES
+                        .get(target as usize)
+                        .copied()
+                        .unwrap_or("传说石");
+                    if let Some(engine) = self.engine.as_ref() {
+                        match engine.send_xt(
+                            "FurnaceExtension",
+                            "furnace_refine",
+                            &json!({
+                                "sources": sources,
+                                "target": target,
+                                "repeat": repeat.max(1),
+                            }),
+                        ) {
+                            Ok(()) => self.show_toast(format!(
+                                "已提交传说石炼化：目标「{tgt_name}」×{}",
+                                repeat.max(1)
+                            )),
+                            Err(err) => self.show_toast(format!("炼化请求失败：{err}")),
+                        }
+                    } else {
+                        self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    }
+                }
+            },
+
             // --- Daily & Queue & Commands ---
             UiAction::StartDaily => {
                 self.daily_wait_until = None;
@@ -387,6 +684,68 @@ impl ClientRuntime {
                     )),
                 }
             }
+            UiAction::SendStageReset(idx) => {
+                if let Some(stage) = self.settings.queue.stages.get(idx).cloned() {
+                    if let (Some(ext), Some(cmd)) = (stage.reset_ext, stage.reset_cmd) {
+                        let params = stage.reset_params.unwrap_or_else(|| json!({}));
+                        if let Some(engine) = self.engine.as_ref() {
+                            match engine.send_xt(&ext, &cmd, &params) {
+                                Ok(()) => self.show_toast(format!("已发送重置命令 ({ext}/{cmd})")),
+                                Err(err) => self.show_toast(format!("发送重置失败：{err}")),
+                            }
+                        }
+                    } else {
+                        self.show_toast("当前阶段尚未录制重置命令，请先点击「录制重置」".to_owned());
+                    }
+                } else {
+                    self.show_toast("请先添加或选中一个刷关阶段".to_owned());
+                }
+            }
+            UiAction::HealAtHospital => {
+                let (ext, cmd, params) = build_auto_recovery_xt();
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(&ext, &cmd, &params) {
+                        Ok(()) => self.show_toast("已发送精灵医院回血指令".to_owned()),
+                        Err(err) => self.show_toast(format!("医院回血失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ResetSpecialStage(grp) => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(
+                        "ChallengeExtensionV2",
+                        "reset_special_group",
+                        &json!({ "group": grp }),
+                    ) {
+                        Ok(()) => self.show_toast(format!("已提交重置第 {grp} 组小关请求")),
+                        Err(err) => self.show_toast(format!("重置特殊关卡失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ReturnLastChallenge => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("ChallengeExtensionV2", "return_last_challenge", &json!({})) {
+                        Ok(()) => self.show_toast("已请求回到上次挑战界面".to_owned()),
+                        Err(err) => self.show_toast(format!("回到上次挑战界面失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::OpenMiracleShuraChallenge => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("ChallengeExtensionV2", "1024_1", &json!({ "open": true })) {
+                        Ok(()) => self.show_toast("已打开 [神运]奇迹修尔 挑战界面".to_owned()),
+                        Err(err) => self.show_toast(format!("打开奇迹修挑战失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
             UiAction::TriggerSuicideGrind => {
                 // Exact MyPura 2.0.1 safety guard
                 if self.settings.game.auto_recovery {
@@ -458,6 +817,361 @@ impl ClientRuntime {
             UiAction::ImportReplayJson { name, json } => {
                 self.import_replay_json(&name, &json);
             }
+            UiAction::ExportReplaySummary(idx) => {
+                if let Some(summary) = self.saved_replays.get(idx) {
+                    let out = self
+                        .paths
+                        .replays_dir
+                        .join(format!("analysis_{}.json", summary.battle_id));
+                    match serde_json::to_string_pretty(summary)
+                        .ok()
+                        .and_then(|s| std::fs::write(&out, s).ok())
+                    {
+                        Some(()) => self.show_toast(format!(
+                            "已导出战报解析：replays/analysis_{}.json",
+                            summary.battle_id
+                        )),
+                        None => self.show_toast("导出战报解析失败".to_owned()),
+                    }
+                } else {
+                    self.show_toast("未选中可导出的战报".to_owned());
+                }
+            }
+            UiAction::ClearSavedReplays => match self.hub.clear_saved_replays() {
+                Ok(n) => {
+                    self.saved_replays.clear();
+                    self.ui_app.state.selected_replay_index = 0;
+                    self.show_toast(format!("已清空 {n} 份历史回放"));
+                }
+                Err(err) => self.show_toast(format!("回放清理失败：{err}")),
+            },
+
+            // --- Activity (活动) ---
+            UiAction::OpenActivityEntry { id, name, ext, cmd } => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(&ext, &cmd, &json!({ "activity_id": id })) {
+                        Ok(()) => self.show_toast(format!("已打开活动：{name}")),
+                        Err(err) => self.show_toast(format!("打开活动失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::EnqueueActivityStage { name, ext, cmd } => {
+                let target = format!("{ext}/{cmd}");
+                let mut stage = QueueStage::new(name.clone(), GrindAction::Run, target);
+                stage.recorded_ext = Some(ext);
+                stage.recorded_cmd = Some(cmd);
+                self.settings.queue.stages.push(stage);
+                self.show_toast(format!(
+                    "已将「{name}」加入刷关队列，可在「刷关 -> 刷关队列」开始。"
+                ));
+            }
+            UiAction::RunGoldenEgg => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("TimelinessActExtension", "golden_egg_free", &json!({ "free_only": true })) {
+                        Ok(()) => self.show_toast("已提交今日免费砸金蛋（不购买次数、不付费复活）".to_owned()),
+                        Err(err) => self.show_toast(format!("砸金蛋提交失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ClaimGuestGiftBag(url) => match validate_gift_share_url(&url) {
+                Err(msg) => self.show_toast(msg.to_owned()),
+                Ok(clean_url) => {
+                    if let Some(engine) = self.engine.as_ref() {
+                        match engine.send_xt(
+                            "TimelinessActExtension",
+                            "guest_gift_claim",
+                            &json!({ "share_url": clean_url }),
+                        ) {
+                            Ok(()) => self.show_toast("已核验分享链接并请求领取可用福袋".to_owned()),
+                            Err(err) => self.show_toast(format!("领取福袋失败：{err}")),
+                        }
+                    } else {
+                        self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    }
+                }
+            },
+            UiAction::ToggleRankedScript(start) => {
+                if start {
+                    let world = self.hub.world_snapshot();
+                    match check_ranked_fairplay_guard(
+                        world.arena_rank_label.as_deref(),
+                        world.arena_weekly_active,
+                    ) {
+                        Err(msg) => {
+                            self.ui_app.state.ranked_script_active = false;
+                            self.show_toast(msg.to_owned());
+                        }
+                        Ok(()) => {
+                            if let Some(engine) = self.engine.as_ref() {
+                                let _ = engine.send_xt("RankArenaExtension", "rank_match_start", &json!({}));
+                            }
+                            self.show_toast("已启动排位脚本（传说段位或周活跃满时将自动保护停止）".to_owned());
+                        }
+                    }
+                } else {
+                    self.show_toast("已停止排位脚本".to_owned());
+                }
+            }
+            UiAction::ToggleStarHunt {
+                start,
+                gold_limit,
+                stop_id,
+            } => {
+                if start {
+                    if let Some(engine) = self.engine.as_ref() {
+                        let _ = engine.send_xt(
+                            "StarGodExtension",
+                            "star_hunt_start",
+                            &json!({ "gold_limit": gold_limit, "stop_id": stop_id }),
+                        );
+                    }
+                    self.show_toast(format!("已启动星神猎取（金币限制 {gold_limit}）"));
+                } else {
+                    self.show_toast("已停止星神猎取".to_owned());
+                }
+            }
+            UiAction::ToggleRedPacketListen(start) => {
+                self.show_toast(if start {
+                    "已开始监听聊天红包".to_owned()
+                } else {
+                    "已结束监听聊天红包".to_owned()
+                });
+            }
+
+            // --- Lineup, Formation Codes & Bag Codes (阵容) ---
+            UiAction::ParseFormationCode(raw) => match decode_formation_code(&raw) {
+                Ok(spec) => {
+                    let count = spec.slots.len();
+                    let name = spec.name.clone();
+                    self.ui_app.state.parsed_formation_preview = Some(spec);
+                    self.show_toast(format!("已解析阵型「{name}」（{count} 只精灵）"));
+                }
+                Err(msg) => self.show_toast(msg),
+            },
+            UiAction::CopyFormationCode(spec) => {
+                let code = encode_formation_code(&spec);
+                self.egui_winit.egui_ctx().copy_text(code);
+                self.show_toast("阵型码已为您复制到剪切板咯，快去分享吧~".to_owned());
+            }
+            UiAction::ApplyFormationChain(name) => {
+                if let Some((ext, cmd, mut params)) = self.hub.resolve_formation_apply_xt(&name) {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("chain_mode".to_owned(), json!(true));
+                    }
+                    if let Some(engine) = self.engine.as_ref() {
+                        match engine.send_xt(&ext, &cmd, &params) {
+                            Ok(()) => self.show_toast(format!("已应用到连战「{name}」（保护另一阵精灵）")),
+                            Err(err) => self.show_toast(format!("连战布阵失败：{err}")),
+                        }
+                    } else {
+                        self.show_toast("游戏引擎尚未启动".to_owned());
+                    }
+                } else {
+                    self.show_toast(format!("未找到阵型「{name}」"));
+                }
+            }
+            UiAction::SaveBagCode(name) => {
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    self.show_toast("请输入背包名称，请检查！".to_owned());
+                } else {
+                    let pet_ids: Vec<u32> = self
+                        .hub
+                        .live_formation()
+                        .map(|f| f.slots.iter().map(|s| s.pet_id).collect())
+                        .unwrap_or_default();
+                    let code = format!(
+                        "AOQI-BAG|{}|{}",
+                        clean_name,
+                        pet_ids
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    let entry = BagCodePreset {
+                        name: clean_name.to_owned(),
+                        code,
+                        pet_ids,
+                        updated_at_ms: unix_millis(),
+                    };
+                    if let Some(ex) = self
+                        .settings
+                        .game
+                        .bag_presets
+                        .iter_mut()
+                        .find(|b| b.name == clean_name)
+                    {
+                        *ex = entry;
+                    } else {
+                        self.settings.game.bag_presets.push(entry);
+                    }
+                    self.show_toast(format!("已为您保存背包码「{clean_name}」到本地咯~"));
+                }
+            }
+            UiAction::ApplyBagCode(name) => {
+                if let Some(bp) = self
+                    .settings
+                    .game
+                    .bag_presets
+                    .iter()
+                    .find(|b| b.name == name)
+                    .cloned()
+                {
+                    if let Some(engine) = self.engine.as_ref() {
+                        match engine.send_xt(
+                            "UserExtension",
+                            "2_1_11",
+                            &json!({ "pet_ids": bp.pet_ids }),
+                        ) {
+                            Ok(()) => self.show_toast(format!("已应用背包码「{}」", bp.name)),
+                            Err(err) => self.show_toast(format!("应用背包码失败：{err}")),
+                        }
+                    } else {
+                        self.show_toast("请先进入游戏并完成登录。".to_owned());
+                    }
+                }
+            }
+            UiAction::ClearBag => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("UserExtension", "2_1_12", &json!({ "clear": true })) {
+                        Ok(()) => self.show_toast("已发送清空当前背包指令".to_owned()),
+                        Err(err) => self.show_toast(format!("清空背包失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::RemoveBagCode(name) => {
+                self.settings.game.bag_presets.retain(|b| b.name != name);
+                self.show_toast("背包码删除成功，已从本设备移除。".to_owned());
+            }
+
+            // --- Story Tasks (剧情) ---
+            UiAction::RefreshStoryTasks => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("TaskExtension", "6_0", &json!({})) {
+                        Ok(()) => self.show_toast("正在同步游戏内剧情任务列表 (TaskExtension 6_0)".to_owned()),
+                        Err(err) => self.show_toast(format!("同步剧情任务失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("剧情任务读取失败，请等待游戏就绪后重试。".to_owned());
+                }
+            }
+            UiAction::RunStoryTasks(ids) => {
+                if ids.is_empty() {
+                    self.show_toast("您尚未选择任何剧情项目，无法执行。".to_owned());
+                } else if let Some(engine) = self.engine.as_ref() {
+                    let count = ids.len();
+                    for tid in ids {
+                        let _ = engine.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid }));
+                    }
+                    self.show_toast(format!("已提交执行 {count} 项剧情任务"));
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::AdvanceStoryTaskStep(tid) => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("TaskExtension", "6_2", &json!({ "task_id": tid })) {
+                        Ok(()) => self.show_toast(format!("已推进剧情任务 #{tid} 步骤")),
+                        Err(err) => self.show_toast(format!("推进剧情失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+
+            // --- Other: Ride, Beast, Clothes, Alliance Power, Lucky DID (其它) ---
+            UiAction::RefreshRides => {
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send_xt("RideExtension", "ride_list", &json!({}));
+                    self.show_toast("已刷新灵骑数据".to_owned());
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ChargeRide { ride_id, count } => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(
+                        "RideExtension",
+                        "ride_charge",
+                        &json!({ "ride_id": ride_id, "count": count.clamp(1, 500) }),
+                    ) {
+                        Ok(()) => self.show_toast(format!("已提交灵骑 #{ride_id} 充能 ×{count}")),
+                        Err(err) => self.show_toast(format!("灵骑充能失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::RefreshBeasts => {
+                if let Some(engine) = self.engine.as_ref() {
+                    let _ = engine.send_xt("SourceBeastExtension", "beast_list", &json!({}));
+                    self.show_toast("已刷新源兽数据".to_owned());
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::ConvertBeast { mode } => {
+                let cmd = match mode {
+                    1 => "beast_hunt_5",
+                    2 => "beast_hunt_50",
+                    _ => "beast_convert",
+                };
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("SourceBeastExtension", cmd, &json!({ "mode": mode })) {
+                        Ok(()) => self.show_toast("已提交源兽转换 / 猎神使指令".to_owned()),
+                        Err(err) => self.show_toast(format!("源兽操作失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::PurchaseClothes {
+                item_id,
+                name,
+                diamond_cost,
+            } => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt(
+                        "ClothesExtension",
+                        "buy_clothes",
+                        &json!({ "id": item_id, "cost": diamond_cost }),
+                    ) {
+                        Ok(()) => self.show_toast(format!("已提交服饰购买：{name}（{diamond_cost} 钻）")),
+                        Err(err) => self.show_toast(format!("购买服饰失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::RefreshAlliancePower => {
+                if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("LeagueExtension", "league_members", &json!({})) {
+                        Ok(()) => self.show_toast("正在查询联盟成员灵初总战力...".to_owned()),
+                        Err(err) => self.show_toast(format!("查询联盟详情失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
+            UiAction::QueryLuckyDid(did) => {
+                if did.trim().is_empty() {
+                    self.show_toast("多多号输入为空，请检查！".to_owned());
+                } else if let Some(engine) = self.engine.as_ref() {
+                    match engine.send_xt("UserExtension", "query_player_info", &json!({ "did": did.trim() })) {
+                        Ok(()) => self.show_toast(format!("已查询多多号：{}", did.trim())),
+                        Err(err) => self.show_toast(format!("查询失败：{err}")),
+                    }
+                } else {
+                    self.show_toast("请先进入游戏并完成登录。".to_owned());
+                }
+            }
             UiAction::ReadLiveFormation => {
                 if let Some(live) = self.hub.live_formation() {
                     let name = live.name.clone();
@@ -487,8 +1201,13 @@ impl ClientRuntime {
                     self.show_toast(format!("未找到阵型「{name}」"));
                 }
             }
-            UiAction::ImportModelRulesCode { code, for_bag } => {
-                match decode_model_rules_code(&code) {
+            UiAction::ImportModelRulesCode {
+                code,
+                for_bag,
+                overwrite,
+            } => {
+                let cleaned = code.trim().trim_start_matches("MYMODEL").trim();
+                match decode_model_rules_code(cleaned) {
                     Ok(rules) if !rules.is_empty() => {
                         let count = rules.len();
                         let dst = if for_bag {
@@ -496,6 +1215,9 @@ impl ClientRuntime {
                         } else {
                             &mut self.settings.game.model_rules
                         };
+                        if overwrite {
+                            dst.clear();
+                        }
                         for r in rules {
                             if let Some(ex) = dst.iter_mut().find(|x| x.source_id == r.source_id) {
                                 ex.target_id = r.target_id;
@@ -504,9 +1226,12 @@ impl ClientRuntime {
                             }
                         }
                         self.ui_app.state.model_code_input.clear();
-                        self.show_toast(format!("已导入 {count} 条改模规则"));
+                        self.show_toast(format!(
+                            "改模码已导入 {count} 条（{}）",
+                            if overwrite { "全覆盖" } else { "合并" }
+                        ));
                     }
-                    Ok(_) => self.show_toast("改模码为空".to_owned()),
+                    Ok(_) => self.show_toast("改模码中没有规则".to_owned()),
                     Err(err) => self.show_toast(err),
                 }
             }
@@ -589,12 +1314,19 @@ impl ClientRuntime {
             UiAction::OpenReplaysFolder => {
                 let _ = aoqi_win32::shell_open(&self.paths.replays_dir);
             }
+            UiAction::OpenCacheFolder => {
+                let cache_dir = self.paths.account_cache_dir(&self.settings.active_account_id);
+                let _ = aoqi_win32::shell_open(&cache_dir);
+            }
             UiAction::ToggleSidebar => {
                 // `aoqi-ui` already toggled `settings.display.sidebar_collapsed`.
                 self.ui_dirty = true;
             }
             UiAction::ToggleCompactMode => {
                 // `aoqi-ui` already toggled `ui_app.state.compact_mode`.
+                self.ui_dirty = true;
+            }
+            UiAction::ToggleDevMode => {
                 self.ui_dirty = true;
             }
         }

@@ -15,9 +15,10 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = manifest_dir.join("aoqi.rc");
     let res_obj = out_dir.join("aoqi_res.o");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     // Prefer windres next to CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER / workspace winlibs, then PATH.
-    let windres = find_windres(&manifest_dir);
+    let windres = find_tool(&manifest_dir, "windres.exe", "windres");
     let status = Command::new(&windres)
         .current_dir(&manifest_dir)
         .args([
@@ -34,6 +35,28 @@ fn main() {
 
     match status {
         Ok(s) if s.success() => {
+            // Suppress MinGW/WinLibs GCC's auto-linked `default-manifest.o` (which otherwise
+            // collides with our custom RT_MANIFEST and triggers `.rsrc merge failure`) by
+            // placing an empty `default-manifest.o` in OUT_DIR and prepending `-B<OUT_DIR>`.
+            if target_env == "gnu" {
+                let empty_c = out_dir.join("aoqi_empty_manifest.c");
+                let shadow_obj = out_dir.join("default-manifest.o");
+                let _ = std::fs::write(&empty_c, "/* shadow winlibs default-manifest.o */\n");
+                let gcc = find_tool(&manifest_dir, "gcc.exe", "gcc");
+                if let Ok(gs) = Command::new(&gcc)
+                    .args([
+                        "-c",
+                        empty_c.to_str().unwrap(),
+                        "-o",
+                        shadow_obj.to_str().unwrap(),
+                    ])
+                    .status()
+                {
+                    if gs.success() {
+                        println!("cargo:rustc-link-arg-bins=-B{}", out_dir.display());
+                    }
+                }
+            }
             // Link Win32 icon, Win11 manifest, and VERSIONINFO directly into all binaries in aoqi-app.
             println!("cargo:rustc-link-arg-bins={}", res_obj.display());
         }
@@ -49,11 +72,11 @@ fn main() {
     }
 }
 
-fn find_windres(manifest_dir: &PathBuf) -> PathBuf {
+fn find_tool(manifest_dir: &PathBuf, win_exe: &str, fallback: &str) -> PathBuf {
     if let Ok(linker) = env::var("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER") {
         let p = PathBuf::from(linker);
         if let Some(dir) = p.parent() {
-            let cand = dir.join("windres.exe");
+            let cand = dir.join(win_exe);
             if cand.is_file() {
                 return cand;
             }
@@ -65,10 +88,10 @@ fn find_windres(manifest_dir: &PathBuf) -> PathBuf {
             .join("winlibs")
             .join("mingw64")
             .join("bin")
-            .join("windres.exe");
+            .join(win_exe);
         if cand.is_file() {
             return cand;
         }
     }
-    PathBuf::from("windres")
+    PathBuf::from(fallback)
 }

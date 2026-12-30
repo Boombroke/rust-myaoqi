@@ -98,6 +98,339 @@ impl PerformancePreset {
     }
 }
 
+/// Target internal/display resolution tier (`Auto` / `720P` / `1080P` / `1440P` / `4K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionTarget {
+    /// Automatically chooses 720P / 1080P / 2K / 4K based on GPU tier and monitor.
+    #[default]
+    Auto,
+    /// 720P HD (`1234×720` at Aoqi's 12:7 aspect) — ideal for entry Intel/AMD iGPUs & laptops.
+    P720,
+    /// 1080P Full HD (`1852×1080` at 12:7) — crisp sweet spot for mainstream iGPUs & dGPUs.
+    P1080,
+    /// 1440P QHD / 2K (`2468×1440` at 12:7) — razor-sharp vectors for high-end iGPUs & dGPUs.
+    P1440,
+    /// 2160P UHD / 4K (`3703×2160` at 12:7) — ultra-crisp 4K vectors for mid/high dGPUs.
+    P2160,
+}
+
+impl ResolutionTarget {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::P720,
+        Self::P1080,
+        Self::P1440,
+        Self::P2160,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动适配",
+            Self::P720 => "720P 流畅",
+            Self::P1080 => "1080P 高清",
+            Self::P1440 => "1440P 2K超清",
+            Self::P2160 => "4K 极致超清",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::P720 => "720P",
+            Self::P1080 => "1080P",
+            Self::P1440 => "2K",
+            Self::P2160 => "4K",
+        }
+    }
+
+    /// Target vertical pixel height, or `None` when [`Self::Auto`].
+    pub fn target_height(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::P720 => Some(720),
+            Self::P1080 => Some(1_080),
+            Self::P1440 => Some(1_440),
+            Self::P2160 => Some(2_160),
+        }
+    }
+
+    /// Canonical Aoqi `960:560` (`12:7`) Flash stage pixel dimensions for this tier.
+    pub fn stage_dimensions_12_7(self) -> Option<(u32, u32)> {
+        let h = self.target_height()?;
+        let w = ((f64::from(h) * 960.0 / 560.0).round() as u32).max(64);
+        Some((w, h))
+    }
+
+    /// Recommended maximum uploaded bitmap side length for VRAM efficiency.
+    pub fn recommended_max_bitmap_dim(self, is_igpu: bool) -> u32 {
+        match self {
+            Self::P720 => 1_024,
+            Self::P1080 => {
+                if is_igpu {
+                    2_048
+                } else {
+                    2_048
+                }
+            }
+            Self::P1440 | Self::P2160 => {
+                if is_igpu {
+                    2_048
+                } else {
+                    4_096
+                }
+            }
+            Self::Auto => {
+                if is_igpu {
+                    2_048
+                } else {
+                    4_096
+                }
+            }
+        }
+    }
+
+    pub fn from_cli_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "0" => Some(Self::Auto),
+            "720" | "720p" | "hd" => Some(Self::P720),
+            "1080" | "1080p" | "fhd" => Some(Self::P1080),
+            "1440" | "1440p" | "2k" | "qhd" => Some(Self::P1440),
+            "2160" | "2160p" | "4k" | "uhd" => Some(Self::P2160),
+            _ => None,
+        }
+    }
+}
+
+/// Target presentation frame rate (`Auto` / `30` / `60` / `90` / `120` FPS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRateTarget {
+    /// Automatically matches GPU capability and monitor refresh rate.
+    #[default]
+    Auto,
+    /// 30 FPS — ultra-low power / legacy Intel & AMD iGPU smooth floor.
+    Fps30,
+    /// 60 FPS — silky standard gameplay across laptops and desktops.
+    Fps60,
+    /// 90 FPS — high-refresh smooth motion for 90Hz+ displays / fast battle speedup.
+    Fps90,
+    /// 120 FPS — flagship ultra-fluid rendering for 120Hz–240Hz displays & dGPUs.
+    Fps120,
+}
+
+impl FrameRateTarget {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Fps30,
+        Self::Fps60,
+        Self::Fps90,
+        Self::Fps120,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动帧率",
+            Self::Fps30 => "30 帧 (省电)",
+            Self::Fps60 => "60 帧 (流畅)",
+            Self::Fps90 => "90 帧 (高刷)",
+            Self::Fps120 => "120 帧 (极速)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Fps30 => "30",
+            Self::Fps60 => "60",
+            Self::Fps90 => "90",
+            Self::Fps120 => "120",
+        }
+    }
+
+    pub fn as_fps(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+            Self::Fps90 => Some(90),
+            Self::Fps120 => Some(120),
+        }
+    }
+
+    pub fn from_fps_nearest(fps: u32) -> Self {
+        if fps == 0 {
+            Self::Auto
+        } else if fps <= 45 {
+            Self::Fps30
+        } else if fps <= 75 {
+            Self::Fps60
+        } else if fps <= 105 {
+            Self::Fps90
+        } else {
+            Self::Fps120
+        }
+    }
+
+    pub fn from_cli_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "0" => Some(Self::Auto),
+            "30" | "30fps" => Some(Self::Fps30),
+            "60" | "60fps" => Some(Self::Fps60),
+            "90" | "90fps" => Some(Self::Fps90),
+            "120" | "120fps" => Some(Self::Fps120),
+            _ => None,
+        }
+    }
+}
+
+/// GPU hardware vendor identified from PCI vendor ID / adapter name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Software,
+    #[default]
+    Other,
+}
+
+impl GpuVendor {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Nvidia => "NVIDIA",
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Software => "软件渲染",
+            Self::Other => "通用显卡",
+        }
+    }
+}
+
+/// Physical GPU architecture class reported by `wgpu::DeviceType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuClass {
+    Discrete,
+    #[default]
+    Integrated,
+    Virtual,
+    Cpu,
+}
+
+impl GpuClass {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Discrete => "独显",
+            Self::Integrated => "核显",
+            Self::Virtual => "虚拟显卡",
+            Self::Cpu => "CPU 渲染",
+        }
+    }
+
+    pub fn uses_unified_memory(self) -> bool {
+        !matches!(self, Self::Discrete)
+    }
+}
+
+/// Performance tier across Intel/AMD iGPUs, entry/mid/flagship dGPUs, and software fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuTier {
+    /// Microsoft Basic Render Driver / llvmpipe / SwiftShader CPU fallback.
+    Software,
+    /// Legacy or ultra-low-power iGPU (Intel HD/UHD 600–630/710, AMD Vega 2–3/R2–R7).
+    EntryIgpu,
+    /// Mainstream laptop/desktop iGPU (Intel UHD 730–770/Iris Xe, AMD 610M/660M/740M/Vega 6–8).
+    #[default]
+    MainstreamIgpu,
+    /// High-end iGPU or entry dGPU (AMD 680M/780M/890M, Intel Arc iGPU/A380, GTX 1050–1660, RTX 2050–3050).
+    HighIgpuOrEntryDgpu,
+    /// Mid-to-high dGPU (RTX 3060–4070/5060–5070, RX 6600–7800 XT/9060–9070, Arc A750–B580).
+    MidHighDgpu,
+    /// Flagship dGPU (RTX 3080–3090/4070 Ti–4090/5070 Ti–5090, RX 6800 XT–7900/9070 XT).
+    FlagshipDgpu,
+}
+
+impl GpuTier {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Software => "软件兜底",
+            Self::EntryIgpu => "入门核显",
+            Self::MainstreamIgpu => "主流核显",
+            Self::HighIgpuOrEntryDgpu => "高性能核显/入门独显",
+            Self::MidHighDgpu => "中高配独显",
+            Self::FlagshipDgpu => "旗舰独显",
+        }
+    }
+
+    pub fn is_low_spec_tier(self) -> bool {
+        matches!(self, Self::Software | Self::EntryIgpu)
+    }
+
+    pub fn is_integrated_or_software(self) -> bool {
+        matches!(self, Self::Software | Self::EntryIgpu | Self::MainstreamIgpu)
+    }
+}
+
+/// Detected live GPU metadata shared between `aoqi-engine`, `aoqi-config`, and `aoqi-ui`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GpuInfoSummary {
+    pub vendor: GpuVendor,
+    pub class: GpuClass,
+    pub tier: GpuTier,
+    pub vendor_id: u32,
+    pub name: String,
+    pub backend: String,
+}
+
+/// Detected primary monitor resolution and refresh rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplaySpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl Default for DisplaySpec {
+    fn default() -> Self {
+        Self {
+            width: 1_920,
+            height: 1_080,
+            refresh_hz: 60,
+        }
+    }
+}
+
+impl DisplaySpec {
+    /// Highest standard resolution tier that fits the monitor natively.
+    pub fn native_resolution_tier(self) -> ResolutionTarget {
+        if self.height <= 800 {
+            ResolutionTarget::P720
+        } else if self.height <= 1_200 {
+            ResolutionTarget::P1080
+        } else if self.height <= 1_650 {
+            ResolutionTarget::P1440
+        } else {
+            ResolutionTarget::P2160
+        }
+    }
+
+    /// Highest standard FPS target supported by the monitor's refresh rate.
+    pub fn native_fps_tier(self) -> FrameRateTarget {
+        if self.refresh_hz < 50 {
+            FrameRateTarget::Fps30
+        } else if self.refresh_hz < 80 {
+            FrameRateTarget::Fps60
+        } else if self.refresh_hz < 110 {
+            FrameRateTarget::Fps90
+        } else {
+            FrameRateTarget::Fps120
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsBackendPref {
@@ -245,31 +578,70 @@ impl ThemeKind {
 pub enum PanelTab {
     #[default]
     Dashboard,
-    Daily,
-    Queue,
-    Battle,
+    /// Tab 1 in MyPura 8-tab consumer bar: 「设置」 (also legacy `accounts`)
+    #[serde(alias = "settings", alias = "basic")]
     Accounts,
+    /// Tab 2 in MyPura 8-tab consumer bar: 「资源」
+    Resources,
+    /// Tab 3 in MyPura 8-tab consumer bar: 「日常」
+    Daily,
+    /// Tab 4 in MyPura 8-tab consumer bar: 「刷关」
+    #[serde(alias = "grind")]
+    Queue,
+    /// Tab 5 in MyPura 8-tab consumer bar: 「活动」
+    Activity,
+    /// Tab 6 in MyPura 8-tab consumer bar: 「阵容」
+    #[serde(alias = "lineup")]
+    Battle,
+    /// Tab 7 in MyPura 8-tab consumer bar: 「剧情」
+    #[serde(alias = "task")]
+    Story,
+    /// Tab 8 in MyPura 8-tab consumer bar: 「其它」
+    #[serde(alias = "others")]
+    Other,
+    /// Optional developer diagnostics panel
     Diagnostics,
 }
 
 impl PanelTab {
-    pub const ALL: [Self; 6] = [
-        Self::Dashboard,
+    /// Exact 8-tab MyPura 2.0.1 consumer order:
+    /// 设置、资源、日常、刷关、活动、阵容、剧情、其它.
+    pub const CONSUMER_EIGHT: [Self; 8] = [
+        Self::Accounts,
+        Self::Resources,
         Self::Daily,
         Self::Queue,
+        Self::Activity,
         Self::Battle,
+        Self::Story,
+        Self::Other,
+    ];
+
+    pub const ALL: [Self; 10] = [
+        Self::Dashboard,
         Self::Accounts,
+        Self::Resources,
+        Self::Daily,
+        Self::Queue,
+        Self::Activity,
+        Self::Battle,
+        Self::Story,
+        Self::Other,
         Self::Diagnostics,
     ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::Dashboard => "性能与引擎",
-            Self::Daily => "一键日常",
-            Self::Queue => "刷关队列",
-            Self::Battle => "战斗与策略",
-            Self::Accounts => "账号与外观",
-            Self::Diagnostics => "协议与诊断",
+            Self::Accounts => "设置",
+            Self::Resources => "资源",
+            Self::Daily => "日常",
+            Self::Queue => "刷关",
+            Self::Activity => "活动",
+            Self::Battle => "阵容",
+            Self::Story => "剧情",
+            Self::Other => "其它",
+            Self::Diagnostics => "诊断",
         }
     }
 }

@@ -227,6 +227,18 @@ pub struct DailyPresetConfig {
     pub ratio: [u32; 4],
     /// 源兽之门选择 (0=猪神/穷奇, 1=玉兔/毕方, 2=鲲/夫诸, 3=灵狐)
     pub beast_choice: u8,
+    /// 进服自动执行日常
+    pub auto_run_on_login: bool,
+    /// 预选方案备份（点击「设为预选」时保存，「预选」时恢复）
+    pub saved_preset_items: Vec<DailyItemId>,
+    /// 超能宝库模式索引 (0=经典, 1..=12=百变1..12, 13=传奇)
+    pub vault_mode: u8,
+    /// 传说石熔炉 3 个原料槽 (索引对应 LEGEND_STONE_NAMES, 255 = 未选)
+    pub furnace_sources: [u8; 3],
+    /// 传说石熔炉目标传说石索引
+    pub furnace_target: u8,
+    /// 传说石熔炉炼化次数
+    pub furnace_repeat: u32,
 }
 
 impl Default for DailyPresetConfig {
@@ -243,6 +255,12 @@ impl Default for DailyPresetConfig {
             mine: true,
             ratio: [25, 25, 25, 25],
             beast_choice: 0,
+            auto_run_on_login: false,
+            saved_preset_items: DailyItemId::DEFAULT_CORE_12.to_vec(),
+            vault_mode: 0,
+            furnace_sources: [0, 1, 2],
+            furnace_target: 7,
+            furnace_repeat: 1,
         }
     }
 }

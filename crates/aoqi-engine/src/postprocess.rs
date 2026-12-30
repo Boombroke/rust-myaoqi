@@ -21,7 +21,8 @@ struct PostParams {
     interp_alpha: f32,
     interp_mode: u32,
     has_prev: u32,
-    bicubic_upscale: u32,
+    // 0 = 1:1 native 5-tap CAS, 1 = 5-tap Catmull-Rom bicubic upscale, 2 = 4-tap SSAA downscale
+    scale_mode: u32,
     _pad1: u32,
 };
 
@@ -54,10 +55,11 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-// Ultra-fast single-pass 6-tap GPU pipeline:
-//   5 taps on `curr_tex` simultaneously compute EITHER 5-tap Catmull-Rom bicubic
-//   reconstruction OR crisp 5-tap AMD FidelityFX CAS + local edge contrast,
-//   plus ONLY 1 tap on `prev_tex` for edge-aware zero-ghosting 60 FPS interpolation!
+// Ultra-fast single-pass GPU pipeline:
+//   - scale_mode == 1 (upscale e.g. 720P->1080P/2K): 5-tap Catmull-Rom bicubic + CAS
+//   - scale_mode == 2 (supersample e.g. 2K/4K->1080P): 4-tap box SSAA downscale + mild CAS
+//   - scale_mode == 0 (native 1:1 720P/1080P/2K/4K): 5-tap AMD FidelityFX CAS
+//   plus ONLY 1 tap on `prev_tex` for edge-aware zero-ghosting 60/90/120 FPS interpolation!
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
@@ -66,7 +68,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var w: vec3<f32>;
     var e: vec3<f32>;
 
-    if (params.bicubic_upscale != 0u) {
+    if (params.scale_mode == 1u) {
         // 5-tap hardware-bilinear Catmull-Rom bicubic reconstruction.
         let tex_size = 1.0 / params.texel_size;
         let sample_pos = in.uv * tex_size;
@@ -101,6 +103,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mn_bc = min(mid, min(min(n, s), min(w, e)));
         let mx_bc = max(mid, max(max(n, s), max(w, e)));
         c = clamp((n * wt + w * wl + mid * wm + e * wr + s * wb) / max(total_w, 0.0001), mn_bc, mx_bc);
+    } else if (params.scale_mode == 2u) {
+        // 4-tap supersampling (SSAA) box filter across the exact output pixel footprint
+        // (here params.texel_size = 1.0 / out_size) eliminating moire on 2K/4K -> 1080P.
+        let q = params.texel_size * 0.25;
+        n = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>(-q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+        e = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>( q.x, -q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+        w = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>(-q.x,  q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+        s = textureSampleLevel(curr_tex, linear_sampler, clamp(in.uv + vec2<f32>( q.x,  q.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+        c = (n + e + w + s) * 0.25;
     } else {
         let dx = vec2<f32>(params.texel_size.x, 0.0);
         let dy = vec2<f32>(0.0, params.texel_size.y);
@@ -156,7 +167,7 @@ struct PostParams {
     interp_alpha: f32,
     interp_mode: u32,
     has_prev: u32,
-    bicubic_upscale: u32,
+    scale_mode: u32,
     _pad1: u32,
 }
 
@@ -441,22 +452,39 @@ impl StagePostProcessor {
 
         let is_upscaling = out_w > src_w.saturating_add(src_w / 20)
             || out_h > src_h.saturating_add(src_h / 20);
+        let is_downscaling = src_w > out_w.saturating_add(out_w / 10)
+            || src_h > out_h.saturating_add(out_h / 10);
+        let scale_mode = if is_downscaling {
+            2u32
+        } else if bicubic_upscale && is_upscaling {
+            1u32
+        } else {
+            0u32
+        };
         let sharpness = if !enhance {
             0.0
+        } else if is_downscaling {
+            // Supersampled 2K/4K -> smaller window is already ultra-clean; apply light micro-crispness.
+            0.20
         } else if is_upscaling {
             0.55
         } else {
-            // Crisp micro-contrast on 1:1 native 1080p/2K/4K without oversharpening vectors.
+            // Crisp micro-contrast on 1:1 native 720p/1080p/2K/4K without oversharpening vectors.
             0.40
+        };
+        let texel_size = if scale_mode == 2 {
+            [1.0 / out_w.max(1) as f32, 1.0 / out_h.max(1) as f32]
+        } else {
+            [1.0 / src_w as f32, 1.0 / src_h as f32]
         };
 
         let params = PostParams {
-            texel_size: [1.0 / src_w as f32, 1.0 / src_h as f32],
+            texel_size,
             sharpness,
             interp_alpha: interp_alpha.clamp(0.0, 1.0),
             interp_mode: interp_mode.clamp(0, 2) as u32,
             has_prev: u32::from(self.has_prev),
-            bicubic_upscale: u32::from(bicubic_upscale && is_upscaling),
+            scale_mode,
             _pad1: 0,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&params));

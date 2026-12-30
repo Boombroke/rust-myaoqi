@@ -22,8 +22,8 @@ pub use navigator::{
 };
 pub use postprocess::StagePostProcessor;
 pub use renderer::{
-    select_wgpu_descriptors, stage_quality_from_pref, LowSpecGpuInit, StageTextureFrame,
-    StageTextureTarget,
+    select_wgpu_descriptors, select_wgpu_descriptors_with_info, stage_quality_from_pref,
+    LowSpecGpuInit, StageTextureFrame, StageTextureTarget,
 };
 pub use ui_backend::{
     configure_default_chinese_fonts, font_aliases_for, load_chinese_font_database, AoqiUiBackend,

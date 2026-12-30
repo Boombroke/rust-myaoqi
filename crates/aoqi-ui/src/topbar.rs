@@ -169,6 +169,26 @@ pub fn draw_topbar(
                         actions.push(UiAction::CaptureScreenshot);
                     }
 
+                    // MyPura quick utility: Windowless 0-FPS Zen toggle ("无窗口" / "恢复窗口")
+                    let is_headless = view.settings.performance.headless_grind_0fps
+                        || view.telemetry.headless_render_paused;
+                    if is_medium
+                        && toolbar_chip_button(
+                            ui,
+                            palette,
+                            if is_headless { "恢复窗口" } else { "无窗口" },
+                            is_headless,
+                            palette.warning,
+                            chip_min_w,
+                        )
+                        .on_hover_text("切换 0-FPS 无窗口挂机模式，零 GPU 占用全速后台运行")
+                        .clicked()
+                    {
+                        let next = !is_headless;
+                        view.settings.performance.headless_grind_0fps = next;
+                        actions.push(UiAction::SetHeadlessRenderPause(next));
+                    }
+
                     // MyPura quick utility: Clear stuck loading spinner ("消除卡圈")
                     if toolbar_chip_button(
                         ui,

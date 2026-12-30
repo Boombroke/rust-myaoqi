@@ -8,10 +8,10 @@ use aoqi_protocol::{
 };
 use egui::{ComboBox, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
-use crate::state::{UiAction, UiState, UiViewData};
+use crate::state::{GrindSubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
-    card_with_header_actions, danger_button, mini_action_button, primary_button,
+    card, card_with_header_actions, danger_button, mini_action_button, primary_button,
     progress_bar_rounded, secondary_button, status_pill, tag_badge,
 };
 
@@ -22,6 +22,58 @@ pub fn draw(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    // Sub-tab switcher: 单关刷关 | 刷关队列 | 战斗回放 (exact MyPura 2.0.1 刷关 layout)
+    ui.columns(GrindSubTab::ALL.len(), |cols| {
+        for (idx, sub) in GrindSubTab::ALL.iter().copied().enumerate() {
+            let selected = state.grind_sub_tab == sub;
+            if cols[idx]
+                .add_sized(
+                    Vec2::new(cols[idx].available_width(), 24.0),
+                    egui::Button::new(
+                        RichText::new(sub.label_zh())
+                            .size(11.5)
+                            .strong()
+                            .color(if selected {
+                                palette.on_accent
+                            } else {
+                                palette.text_secondary
+                            }),
+                    )
+                    .fill(if selected {
+                        palette.secondary_accent
+                    } else {
+                        palette.card_elevated_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            palette.secondary_accent
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+            {
+                state.grind_sub_tab = sub;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    match state.grind_sub_tab {
+        GrindSubTab::Single => {
+            draw_single_grind_controls(ui, palette, state, view, actions);
+            return;
+        }
+        GrindSubTab::Replay => {
+            crate::tabs::tab_battle::draw_replay_inspector(ui, palette, state, view, actions);
+            return;
+        }
+        GrindSubTab::Queue => {}
+    }
+
     let q_snap = &view.automation.queue;
     let state_color = match q_snap.state {
         QueueRunState::Running => palette.success,
@@ -70,7 +122,11 @@ pub fn draw(
                     }
                     _ => {
                         if primary_button(ui, palette, "全自动开始").clicked() {
-                            actions.push(UiAction::StartQueue);
+                            if !view.settings.queue.warned {
+                                state.queue_risk_prompt_open = true;
+                            } else {
+                                actions.push(UiAction::StartQueue);
+                            }
                         }
                     }
                 }
@@ -89,6 +145,33 @@ pub fn draw(
                     actions.push(UiAction::RecoverQueueCheckpoint);
                 }
             });
+
+            // Exact MyPura 2.0.1 first-run full-auto grind risk notice
+            if state.queue_risk_prompt_open {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(palette.canvas_bg)
+                    .stroke(Stroke::new(1.0, palette.warning))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("风险提示：全自动刷关会长时间连续发送挑战请求，可能被游戏判定为异常操作，存在账号受限的风险。是否继续？")
+                                .size(10.5)
+                                .color(palette.warning),
+                        );
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, palette, "我已了解，开始").clicked() {
+                                view.settings.queue.warned = true;
+                                state.queue_risk_prompt_open = false;
+                                actions.push(UiAction::StartQueue);
+                            }
+                            if secondary_button(ui, palette, "取消").clicked() {
+                                state.queue_risk_prompt_open = false;
+                            }
+                        });
+                    });
+            }
 
             // Live status & progress
             ui.add_space(3.0);
@@ -612,4 +695,117 @@ pub fn draw(
             }
         },
     );
+}
+
+fn draw_single_grind_controls(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    state: &mut UiState,
+    view: &mut UiViewData<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let target_idx = view.settings.queue.stages.len().saturating_sub(1);
+    let rec_normal = matches!(state.record_mode, PacketRecordMode::NormalChallenge(_));
+    let rec_reset = matches!(state.record_mode, PacketRecordMode::ResetAction(_));
+
+    // 1. 录制与快捷单关操作
+    card(ui, palette, Some("单关录制与重置"), None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if (if rec_normal {
+                danger_button(ui, palette, "停止录制")
+            } else {
+                primary_button(ui, palette, "录制常规")
+            })
+            .clicked()
+            {
+                let next = if rec_normal {
+                    PacketRecordMode::Idle
+                } else {
+                    PacketRecordMode::NormalChallenge(target_idx)
+                };
+                state.record_mode = next;
+                actions.push(UiAction::ToggleRecordPacket(next));
+            }
+            if (if rec_reset {
+                danger_button(ui, palette, "停录重置")
+            } else {
+                secondary_button(ui, palette, "录制重置")
+            })
+            .clicked()
+            {
+                let next = if rec_reset {
+                    PacketRecordMode::Idle
+                } else {
+                    PacketRecordMode::ResetAction(target_idx)
+                };
+                state.record_mode = next;
+                actions.push(UiAction::ToggleRecordPacket(next));
+            }
+            if secondary_button(ui, palette, "发送重置").clicked() {
+                actions.push(UiAction::SendStageReset(target_idx));
+            }
+            if secondary_button(ui, palette, "医院回血").clicked() {
+                actions.push(UiAction::HealAtHospital);
+            }
+            if secondary_button(ui, palette, "回到上次挑战界面").clicked() {
+                actions.push(UiAction::ReturnLastChallenge);
+            }
+        });
+
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("特殊关卡重置（[神运]时空龙尊等，每次消耗 3000 金币）")
+                .size(10.5)
+                .color(palette.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for grp in 1u8..=3 {
+                if mini_action_button(ui, palette, &format!("重置第{grp}组小关")).clicked() {
+                    actions.push(UiAction::ResetSpecialStage(grp));
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // 2. 一键送死专区 (exact MyPura 2.0.1 copy & safety guard!)
+    card(ui, palette, Some("一键送死"), None, |ui| {
+        Grid::new("aoqi_suicide_grid")
+            .num_columns(2)
+            .spacing(Vec2::new(6.0, 4.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("送死宠物").size(11.0).color(palette.text_secondary));
+                ui.add(
+                    DragValue::new(&mut view.settings.queue.suicide_pet_id)
+                        .range(0..=999_999)
+                        .prefix("ID: "),
+                );
+                ui.end_row();
+                ui.label(RichText::new("送死间隔").size(11.0).color(palette.text_secondary));
+                ui.add(
+                    DragValue::new(&mut view.settings.queue.suicide_interval_ms)
+                        .range(200..=10_000)
+                        .suffix(" ms"),
+                );
+                ui.end_row();
+            });
+        ui.label(
+            RichText::new("宠物 ID 填 0 表示：不指定（按阵型原样送死）。使用前请先在「设置」中关闭自动回血！")
+                .size(10.0)
+                .color(palette.text_muted),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, palette, "获取阵型宠物").clicked() {
+                actions.push(UiAction::ReadLiveFormation);
+            }
+            if secondary_button(ui, palette, "打开奇迹修挑战").clicked() {
+                actions.push(UiAction::OpenMiracleShuraChallenge);
+            }
+            if danger_button(ui, palette, "执行一键送死").clicked() {
+                actions.push(UiAction::TriggerSuicideGrind);
+            }
+        });
+    });
 }

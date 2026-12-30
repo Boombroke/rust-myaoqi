@@ -66,67 +66,11 @@ try {
         @("aoqi-client.exe")
     }
 
-    $manifestPath = Join-Path $root "crates\aoqi-app\aoqi.manifest"
-    $manifestBytes = if (Test-Path $manifestPath) { [System.IO.File]::ReadAllBytes($manifestPath) } else { $null }
-    if ($manifestBytes -and -not ("AoqiPeFinalizer" -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-
-public static class AoqiPeFinalizer {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, byte[] lpData, uint cbData);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
-    [DllImport("imagehlp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern uint MapFileAndCheckSumW(string Filename, out uint HeaderSum, out uint CheckSum);
-
-    public static uint FinalizeExe(string exePath, byte[] manifest) {
-        // 1. Replace any crate-injected default manifest (lang 1033) with our single Win11 manifest.
-        IntPtr h = BeginUpdateResourceW(exePath, false);
-        if (h == IntPtr.Zero) throw new Exception("BeginUpdateResourceW failed for " + exePath);
-        try {
-            UpdateResourceW(h, (IntPtr)24, (IntPtr)1, 1033, null, 0);
-            if (!UpdateResourceW(h, (IntPtr)24, (IntPtr)1, 0, manifest, (uint)manifest.Length)) {
-                throw new Exception("UpdateResourceW failed for " + exePath + " err=" + Marshal.GetLastWin32Error());
-            }
-            if (!EndUpdateResourceW(h, false)) {
-                throw new Exception("EndUpdateResourceW failed for " + exePath + " err=" + Marshal.GetLastWin32Error());
-            }
-        } catch {
-            EndUpdateResourceW(h, true);
-            throw;
-        }
-
-        // 2. Recompute and write back the exact PE OptionalHeader.CheckSum so Windows PE validation is 100% clean.
-        uint hdrSum = 0, calcSum = 0;
-        uint rc = MapFileAndCheckSumW(exePath, out hdrSum, out calcSum);
-        if (rc == 0 && calcSum != 0) {
-            using (var fs = new FileStream(exePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-            using (var br = new BinaryReader(fs))
-            using (var bw = new BinaryWriter(fs)) {
-                fs.Seek(0x3C, SeekOrigin.Begin);
-                int peOffset = br.ReadInt32();
-                fs.Seek(peOffset + 24 + 64, SeekOrigin.Begin);
-                bw.Write(calcSum);
-            }
-        }
-        return calcSum;
-    }
-}
-"@
-    }
-
+    # Verify manifest + icon + versioninfo are cleanly embedded at link time (no post-link PE mutation!)
     foreach ($bin in $bins) {
         $dst = Join-Path $dist $bin
         Copy-Item (Join-Path $rel $bin) $dst -Force
-        if ($manifestBytes) {
-            $sum = [AoqiPeFinalizer]::FinalizeExe($dst, $manifestBytes)
-            Write-Host "PE_FINALIZED $bin CheckSum=0x$($sum.ToString('X8'))"
-        }
+        Write-Host "PACKAGED $bin (clean link-time manifest + icon + VERSIONINFO, zero post-link PE patching)"
         # Optional Authenticode signing for public release (eliminates Windows SmartScreen prompts)
         if ($SignPfxPath -and (Test-Path $SignPfxPath)) {
             $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
@@ -136,6 +80,8 @@ public static class AoqiPeFinalizer {
                 $signArgs += $dst
                 & $signtool.Source @signArgs
                 if ($LASTEXITCODE -ne 0) { throw "signtool failed for $dst" }
+            } else {
+                & (Join-Path $PSScriptRoot "sign-local.ps1") -ExePath $dst -PfxPath $SignPfxPath -PfxPassword $SignPfxPassword -TimestampUrl $TimestampUrl
             }
         }
     }

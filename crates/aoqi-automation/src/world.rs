@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 
 use aoqi_protocol::{
-    BattleSummary, FormationSlot, FormationSpec, MailItem, RawBattlePacket, TaskItem,
-    WorldSnapshot, XtPacket, FORMATION_TYPE_PRESETS,
+    classify_resource_name, lookup_mypura_item, AllianceMemberPower, BattleSummary,
+    CultivationCheckEntry, FormationSlot, FormationSpec, MailItem, RawBattlePacket,
+    ResourceChangeEntry, TaskItem, WorldSnapshot, XtPacket, FORMATION_TYPE_PRESETS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -20,6 +21,9 @@ pub const MAX_WORLD_MAILS: usize = 512;
 
 /// Maximum number of material/resource entries retained in [`WorldSnapshot::materials`].
 pub const MAX_WORLD_MATERIALS: usize = 512;
+
+/// Maximum number of resource change entries retained in [`WorldSnapshot::material_changes`].
+pub const MAX_MATERIAL_CHANGES: usize = 200;
 
 /// Structured arena status parsed from `ArenaExtension` (`16_24_A` / `16_24_V` / `16_24_K`)
 /// or `RobMedalArenaExtension` (`60_1` / `60_2`).
@@ -210,6 +214,14 @@ impl WorldStateStore {
             }
         }
 
+        if pkt.ext == "LeagueExtension" || pkt.cmd.starts_with("league_") {
+            if let Some(obj) = payload {
+                if self.apply_league_packet(obj) {
+                    return WorldUpdateKind::InventoryOrPlayer;
+                }
+            }
+        }
+
         if pkt.ext == "UserExtension" {
             if let Some(obj) = payload {
                 if self.apply_user_packet(obj) || touched_misc {
@@ -249,6 +261,27 @@ impl WorldStateStore {
         self.last_packet_ms
     }
 
+    pub fn clear_material_changes(&mut self) {
+        self.snapshot.material_changes.clear();
+    }
+
+    pub fn set_cultivation_results(&mut self, entries: Vec<CultivationCheckEntry>) {
+        self.snapshot.cultivation_results = entries;
+    }
+
+    /// Exports resource change logs in exact MyPura CSV schema (`时间,资源名称,变动数量`).
+    pub fn export_material_changes_csv(&self) -> String {
+        let mut out = String::from("\u{feff}时间,资源名称,变动数量,当前持有\n");
+        for entry in &self.snapshot.material_changes {
+            let safe_name = entry.item_name.replace(',', " ");
+            out.push_str(&format!(
+                "{},{},{:+},{}\n",
+                entry.time_label, safe_name, entry.delta, entry.balance
+            ));
+        }
+        out
+    }
+
     fn enforce_task_cap(&mut self) {
         if self.snapshot.tasks.len() > MAX_WORLD_TASKS {
             let excess = self.snapshot.tasks.len() - MAX_WORLD_TASKS;
@@ -264,7 +297,29 @@ impl WorldStateStore {
     }
 
     fn insert_material(&mut self, key: String, value: u64) {
-        if self.snapshot.materials.contains_key(&key) {
+        let prev = self.snapshot.materials.get(&key).copied();
+        if let Some(old_val) = prev {
+            if old_val != value && !key.starts_with("arena_") && key != "mail_unread" {
+                let delta = (value as i128 - old_val as i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                let ts = self.last_packet_ms;
+                let secs = (ts / 1000) % 86_400;
+                let hh = (secs / 3600 + 8) % 24;
+                let mm = (secs % 3600) / 60;
+                let ss = secs % 60;
+                self.snapshot.material_changes.push(ResourceChangeEntry {
+                    timestamp_ms: ts,
+                    time_label: format!("{hh:02}:{mm:02}:{ss:02}"),
+                    item_name: key.clone(),
+                    category: classify_resource_name(&key),
+                    delta,
+                    balance: value,
+                });
+                if self.snapshot.material_changes.len() > MAX_MATERIAL_CHANGES {
+                    let excess = self.snapshot.material_changes.len() - MAX_MATERIAL_CHANGES;
+                    self.snapshot.material_changes.drain(0..excess);
+                }
+            }
             self.snapshot.materials.insert(key, value);
             return;
         }
@@ -288,6 +343,49 @@ impl WorldStateStore {
         }
         self.snapshot.materials.insert(key.clone(), value);
         self.material_order.push_back(key);
+    }
+
+    fn apply_league_packet(&mut self, obj: &Map<String, Value>) -> bool {
+        let arr = obj
+            .get("members")
+            .or_else(|| obj.get("memberList"))
+            .or_else(|| obj.get("list"))
+            .or_else(|| obj.get("ml"))
+            .and_then(Value::as_array);
+        let Some(arr) = arr else {
+            return false;
+        };
+        let mut members = Vec::new();
+        for item in arr {
+            let Some(m) = item.as_object() else {
+                continue;
+            };
+            let name = read_string(m, &["name", "nick", "nickName", "userName", "memberName"])
+                .unwrap_or_else(|| "联盟成员".to_owned());
+            let duoduo_id =
+                read_string(m, &["duoduoId", "ddid", "uid", "id"]).unwrap_or_default();
+            let total_power = read_u64(
+                m,
+                &["totalPower", "power", "combatPower", "fc", "fight", "zl"],
+            )
+            .unwrap_or(0);
+            members.push(AllianceMemberPower {
+                rank: 0,
+                name,
+                duoduo_id,
+                total_power,
+            });
+        }
+        if members.is_empty() {
+            return false;
+        }
+        members.sort_by(|a, b| b.total_power.cmp(&a.total_power));
+        for (i, m) in members.iter_mut().enumerate() {
+            m.rank = (i + 1) as u32;
+        }
+        members.truncate(200);
+        self.snapshot.alliance_members = members;
+        true
     }
 
     fn apply_sign_in_packet(
@@ -788,6 +886,12 @@ impl WorldStateStore {
         if let Some(v) = rank {
             self.insert_material("arena_rank".to_owned(), u64::from(v));
         }
+        if let Some(lbl) = read_string(source, &["rankName", "tierName", "danName", "gradeName"]) {
+            self.snapshot.arena_rank_label = Some(lbl);
+        }
+        if let Some(wa) = read_u32(source, &["weeklyActive", "weekActive", "weekMedal", "activeMedal"]) {
+            self.snapshot.arena_weekly_active = Some(wa);
+        }
         if let Some(v) = score {
             self.insert_material("arena_score".to_owned(), u64::from(v));
         }
@@ -845,12 +949,16 @@ impl WorldStateStore {
             p.server_name = Some(srv);
             changed = true;
         }
+        let mut coin_sync = None;
+        let mut diamond_sync = None;
         if let Some(coins) = read_u64(obj, &["coins", "coin", "gold", "jb"]) {
             p.coins = Some(coins);
+            coin_sync = Some(coins);
             changed = true;
         }
         if let Some(diamonds) = read_u64(obj, &["diamonds", "diamond", "zs"]) {
             p.diamonds = Some(diamonds);
+            diamond_sync = Some(diamonds);
             changed = true;
         }
         if let Some(energy) = read_u32(obj, &["energy", "vit", "stamina"]) {
@@ -864,6 +972,12 @@ impl WorldStateStore {
         if let Some(simple) = obj.get("simple_battle_res").and_then(Value::as_bool) {
             p.simple_battle_res = simple;
             changed = true;
+        }
+        if let Some(c) = coin_sync {
+            self.insert_material("金币".to_owned(), c);
+        }
+        if let Some(d) = diamond_sync {
+            self.insert_material("赠送钻石".to_owned(), d);
         }
 
         changed
@@ -890,7 +1004,16 @@ impl WorldStateStore {
                         let Some(item_obj) = item.as_object() else {
                             continue;
                         };
-                        let name = read_string(item_obj, &["name", "key", "id", "itemId"]);
+                        let kind_num = read_u32(item_obj, &["type", "kind", "itemType", "t"]);
+                        let id_num = read_u32(item_obj, &["id", "itemId", "item_id", "i"]);
+                        let resolved_name = match (kind_num, id_num) {
+                            (Some(k), Some(i)) => {
+                                lookup_mypura_item(k, i).map(|(n, _)| n.to_owned())
+                            }
+                            _ => None,
+                        };
+                        let name = resolved_name
+                            .or_else(|| read_string(item_obj, &["name", "key", "id", "itemId"]));
                         let qty = read_u64(item_obj, &["count", "num", "amount", "qty"]);
                         if let (Some(name), Some(qty)) = (name, qty) {
                             self.insert_material(name, qty);

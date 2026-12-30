@@ -30,6 +30,8 @@ pub struct ClientLaunchArgs {
     pub smoke_fullscreen: bool,
     pub gpu_power: Option<String>,
     pub backend: Option<String>,
+    pub resolution: Option<String>,
+    pub fps: Option<String>,
 }
 
 /// Scheduled stage click in logical `960x560` Flash stage coordinates for E2E smoke QA.
@@ -148,10 +150,16 @@ pub fn parse_preset(raw: &str) -> Option<PerformancePreset> {
 pub fn parse_tab(raw: &str) -> Option<PanelTab> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "dashboard" | "perf" | "engine" => Some(PanelTab::Dashboard),
+        "settings" | "basic" | "accounts" | "account" | "appearance" | "theme" => {
+            Some(PanelTab::Accounts)
+        }
+        "resources" | "resource" | "res" => Some(PanelTab::Resources),
         "daily" => Some(PanelTab::Daily),
         "queue" | "grind" => Some(PanelTab::Queue),
-        "battle" | "replay" | "strategy" => Some(PanelTab::Battle),
-        "accounts" | "account" | "appearance" | "theme" => Some(PanelTab::Accounts),
+        "activity" | "act" | "event" => Some(PanelTab::Activity),
+        "lineup" | "battle" | "replay" | "strategy" => Some(PanelTab::Battle),
+        "story" | "task" => Some(PanelTab::Story),
+        "other" | "others" | "misc" => Some(PanelTab::Other),
         "diagnostics" | "diag" | "logs" | "packets" => Some(PanelTab::Diagnostics),
         _ => None,
     }

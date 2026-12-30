@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
-use aoqi_protocol::{GraphicsBackendPref, StageQualityPref};
+use aoqi_config::classify_gpu;
+use aoqi_protocol::{GpuClass, GpuInfoSummary, GraphicsBackendPref, StageQualityPref};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use ruffle_render::quality::StageQuality;
@@ -350,15 +351,15 @@ impl LowSpecGpuInit {
 
 /// Initializes a shared `ruffle_render_wgpu::descriptors::Descriptors` (and optional
 /// window `wgpu::Surface<'static>`) respecting [`GraphicsBackendPref`] and `low_power`,
-/// gracefully falling back across DX12 / Vulkan / OpenGL / WARP software adapters so
-/// even low-spec or legacy GPUs launch reliably.
+/// gracefully falling back across Vulkan / DX12 / OpenGL / WARP software adapters so
+/// Intel iGPUs, AMD iGPUs, NVIDIA/AMD/Intel dGPUs, and legacy GPUs all launch reliably.
 ///
-/// Returns `(descriptors, surface, adapter_name, backend_name)`.
-pub fn select_wgpu_descriptors(
+/// Returns `(descriptors, surface, gpu_info)`.
+pub fn select_wgpu_descriptors_with_info(
     pref: GraphicsBackendPref,
     low_power: bool,
     window: Option<Arc<Window>>,
-) -> anyhow::Result<(Arc<Descriptors>, Option<wgpu::Surface<'static>>, String, String)> {
+) -> anyhow::Result<(Arc<Descriptors>, Option<wgpu::Surface<'static>>, GpuInfoSummary)> {
     let plan = LowSpecGpuInit::new(pref, low_power);
     let power_preference = plan.power_preference();
     let mut errors = Vec::new();
@@ -403,6 +404,17 @@ pub fn select_wgpu_descriptors(
             }
         };
 
+        let info = adapter.get_info();
+        // Never accept a CPU software driver during hardware probe passes (e.g. Vulkan
+        // llvmpipe when a real Intel/AMD hardware DX12 iGPU is available on the next pass!).
+        if !force_fallback && info.device_type == wgpu::DeviceType::Cpu {
+            errors.push(format!(
+                "{backends:?} returned CPU adapter '{}'; continuing to hardware fallback",
+                info.name
+            ));
+            continue;
+        }
+
         let device_res = futures::executor::block_on(request_ruffle_device(&adapter, low_power));
         let (device, queue) = match device_res {
             Ok(pair) => pair,
@@ -414,7 +426,6 @@ pub fn select_wgpu_descriptors(
             }
         };
 
-        let info = adapter.get_info();
         let adapter_name = if info.name.trim().is_empty() {
             format!("{:?} Adapter", info.device_type)
         } else {
@@ -425,9 +436,31 @@ pub fn select_wgpu_descriptors(
         } else {
             info.backend.to_str().to_owned()
         };
+        let gpu_class = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => GpuClass::Discrete,
+            wgpu::DeviceType::IntegratedGpu => GpuClass::Integrated,
+            wgpu::DeviceType::VirtualGpu => GpuClass::Virtual,
+            wgpu::DeviceType::Cpu => GpuClass::Cpu,
+            wgpu::DeviceType::Other => {
+                if force_fallback {
+                    GpuClass::Cpu
+                } else {
+                    GpuClass::Integrated
+                }
+            }
+        };
+        let (vendor, tier) = classify_gpu(info.vendor, gpu_class, &adapter_name);
+        let gpu_info = GpuInfoSummary {
+            vendor,
+            class: gpu_class,
+            tier,
+            vendor_id: info.vendor,
+            name: adapter_name,
+            backend: backend_name,
+        };
 
         let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
-        return Ok((descriptors, surface, adapter_name, backend_name));
+        return Ok((descriptors, surface, gpu_info));
     }
 
     Err(anyhow!(
@@ -436,19 +469,30 @@ pub fn select_wgpu_descriptors(
     ))
 }
 
+/// Backwards-compatible helper returning `(descriptors, surface, adapter_name, backend_name)`.
+pub fn select_wgpu_descriptors(
+    pref: GraphicsBackendPref,
+    low_power: bool,
+    window: Option<Arc<Window>>,
+) -> anyhow::Result<(Arc<Descriptors>, Option<wgpu::Surface<'static>>, String, String)> {
+    let (descriptors, surface, info) = select_wgpu_descriptors_with_info(pref, low_power, window)?;
+    Ok((descriptors, surface, info.name, info.backend))
+}
+
 async fn request_ruffle_device(
     adapter: &wgpu::Adapter,
     low_power: bool,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let adapter_limits = adapter.limits();
     let mut limits = wgpu::Limits::downlevel_webgl2_defaults();
-    limits = limits.using_resolution(adapter.limits());
-    limits = limits.using_alignment(adapter.limits());
-    limits.max_uniform_buffer_binding_size = adapter.limits().max_uniform_buffer_binding_size;
+    limits = limits.using_resolution(adapter_limits.clone());
+    limits = limits.using_alignment(adapter_limits.clone());
+    limits.max_uniform_buffer_binding_size = adapter_limits.max_uniform_buffer_binding_size;
     limits.max_storage_buffers_per_shader_stage =
-        adapter.limits().max_storage_buffers_per_shader_stage;
-    limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
-    limits.max_inter_stage_shader_variables = adapter.limits().max_inter_stage_shader_variables;
-    limits.max_color_attachments = 4;
+        adapter_limits.max_storage_buffers_per_shader_stage;
+    limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+    limits.max_inter_stage_shader_variables = adapter_limits.max_inter_stage_shader_variables;
+    limits.max_color_attachments = adapter_limits.max_color_attachments.min(4).max(1);
 
     let optional_features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | wgpu::Features::TEXTURE_COMPRESSION_BC
@@ -456,12 +500,17 @@ async fn request_ruffle_device(
         | GpuProfiler::ALL_WGPU_TIMER_FEATURES;
     let features = optional_features & adapter.features();
 
-    // Use compact manual sub-allocation blocks (4–16 MB on iGPU, 8–32 MB on dGPU) so
-    // transient Flash textures never force 256 MB Vulkan/DX12 slabs and empty blocks
-    // can be returned promptly to Windows.
-    let memory_hints = if low_power {
+    // Always use compact unified-RAM sub-allocation blocks (4–12 MB) on Intel/AMD iGPUs
+    // and CPU fallback — even on single-iGPU laptops where `low_power` is false!
+    let info = adapter.get_info();
+    let uses_compact_blocks = low_power
+        || matches!(
+            info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu
+        );
+    let memory_hints = if uses_compact_blocks {
         wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
+            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(12 * 1024 * 1024),
         }
     } else {
         wgpu::MemoryHints::Manual {

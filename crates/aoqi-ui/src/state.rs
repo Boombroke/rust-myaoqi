@@ -3,22 +3,23 @@
 
 use aoqi_config::{AppSettings, HardwareProfile};
 use aoqi_protocol::{
-    AutomationStatusSnapshot, BattleMode, BattleSummary, EngineBackendKind,
-    ExternalInterfaceLogEntry, FormationSpec, GraphicsBackendPref, GrindAction,
-    PacketRecordMode, PerformancePreset, StageQualityPref, TelemetrySnapshot, ThemeKind,
-    WorldSnapshot, XtPacket,
+    AutomationStatusSnapshot, BattleMode, BattleSummary, EngineBackendKind, ExchangeShopId,
+    ExternalInterfaceLogEntry, FormationSpec, FrameRateTarget, GraphicsBackendPref, GrindAction,
+    PacketRecordMode, PerformancePreset, ResolutionTarget, ResourceCategory, StageQualityPref,
+    TelemetrySnapshot, ThemeKind, WorldSnapshot, XtPacket,
 };
 use aoqi_telemetry::{LogEntry, LogLevel};
 
 /// Strongly typed user interaction intents emitted by `aoqi-ui` each frame.
-///
-/// Keeping `aoqi-ui` purely declarative (state + view snapshot -> UI + actions)
-/// makes the UI 100% decoupled from OS/network/process side effects and easy to
-/// unit test headlessly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
-    // --- Engine & Performance ---
+    // --- Engine, Performance & Display (设置) ---
     ApplyPreset(PerformancePreset),
+    AutoTuneForHardware,
+    SetResolutionTarget(ResolutionTarget),
+    SetFrameRateTarget(FrameRateTarget),
+    SetAutoAdapt(bool),
+    SetAutomationEcoThrottle(bool),
     SetSpeed(u8),
     SetTargetFps(u32),
     SetQuality(StageQualityPref),
@@ -44,7 +45,7 @@ pub enum UiAction {
     StartEngine,
     SaveSettings,
 
-    // --- Login & Accounts ---
+    // --- Login & Accounts (设置 -> 账号) ---
     OpenWebLogin(Option<String>),
     CancelWebLogin,
     ClearSavedSession,
@@ -58,11 +59,39 @@ pub enum UiAction {
     ImportMyPuraJson(String),
     ImportLegacyIni(String),
 
-    // --- Daily & Queue & Commands ---
+    // --- Resources, Cultivation & Exchange Center (资源) ---
+    RefreshResources,
+    ExportResourceLogsCsv,
+    ClearResourceLogs,
+    StartCultivationCheck {
+        scope: u8,
+        shenyun_only: bool,
+        accept_zhansheng: bool,
+    },
+    RefreshShop(ExchangeShopId),
+    ExchangeShopItem {
+        shop: ExchangeShopId,
+        item_id: u32,
+        item_name: String,
+        count: u32,
+    },
+
+    // --- Daily, Treasure Vault & Legend Stone Furnace (日常) ---
     StartDaily,
     PauseDaily,
     ResumeDaily,
     CancelDaily,
+    SaveDailyPreset,
+    ApplySavedDailyPreset,
+    OpenTreasureVault(u8),
+    ChallengeTreasureVault(u8),
+    RunLegendFurnace {
+        sources: [u8; 3],
+        target: u8,
+        repeat: u32,
+    },
+
+    // --- Grind, Queue & Replays (刷关) ---
     StartQueue,
     PauseQueue,
     ResumeQueue,
@@ -70,6 +99,11 @@ pub enum UiAction {
     ResetQueueProgress,
     RecoverQueueCheckpoint,
     ToggleRecordPacket(PacketRecordMode),
+    SendStageReset(usize),
+    HealAtHospital,
+    ResetSpecialStage(u8),
+    ReturnLastChallenge,
+    OpenMiracleShuraChallenge,
     TriggerSuicideGrind,
     SubmitQuickCommand {
         kind: String,
@@ -81,33 +115,90 @@ pub enum UiAction {
         params_json: String,
     },
     CancelQueuedCommands,
-
-    // --- Battle & Replays & Formations ---
     LoadReplayFromPath(String),
     ImportReplayJson {
         name: String,
         json: String,
     },
+    ExportReplaySummary(usize),
+    ClearSavedReplays,
+
+    // --- Activity (活动) ---
+    OpenActivityEntry {
+        id: String,
+        name: String,
+        ext: String,
+        cmd: String,
+    },
+    EnqueueActivityStage {
+        name: String,
+        ext: String,
+        cmd: String,
+    },
+    RunGoldenEgg,
+    ClaimGuestGiftBag(String),
+    ToggleRankedScript(bool),
+    ToggleStarHunt {
+        start: bool,
+        gold_limit: u64,
+        stop_id: u32,
+    },
+    ToggleRedPacketListen(bool),
+
+    // --- Lineup, Formation Codes, Bag Codes & Strategy (阵容) ---
     ReadLiveFormation,
+    ParseFormationCode(String),
+    CopyFormationCode(FormationSpec),
     ApplyFormation(String),
+    ApplyFormationChain(String),
     AddFormation(FormationSpec),
     RemoveFormation(String),
     ExportFormations,
+    SaveBagCode(String),
+    ApplyBagCode(String),
+    ClearBag,
+    RemoveBagCode(String),
+
+    // --- Story Tasks (剧情) ---
+    RefreshStoryTasks,
+    RunStoryTasks(Vec<i64>),
+    AdvanceStoryTaskStep(i64),
+
+    // --- Other: Model Transmog, Ride, Beast, Past/Clothes, Alliance Power (其它) ---
     ImportModelRulesCode {
         code: String,
         for_bag: bool,
+        overwrite: bool,
     },
     CopyModelRulesCode {
         for_bag: bool,
     },
+    RefreshRides,
+    ChargeRide {
+        ride_id: u32,
+        count: u32,
+    },
+    RefreshBeasts,
+    ConvertBeast {
+        mode: u8,
+    },
+    PurchaseClothes {
+        item_id: u32,
+        name: String,
+        diamond_cost: u32,
+    },
+    RefreshAlliancePower,
+    QueryLuckyDid(String),
 
     // --- Maintenance & Layout ---
     ClearAssetCache,
     OpenConfigFolder,
     OpenLogsFolder,
     OpenReplaysFolder,
+    OpenCacheFolder,
     ToggleSidebar,
     ToggleCompactMode,
+    ToggleDevMode,
     ToggleFullscreen1080p,
 }
 
@@ -139,9 +230,6 @@ pub struct UiFrameOutput {
     pub actions: Vec<UiAction>,
     pub stage_rect: Option<egui::Rect>,
     pub stage_hovered: bool,
-    /// Logical rects of interactive UI overlays painted inside the stage area
-    /// (e.g. fullscreen exit chip, web login banner) so host click routing
-    /// never leaks through them into the Flash movie.
     pub stage_overlay_rects: Vec<egui::Rect>,
 }
 
@@ -173,7 +261,131 @@ impl DiagnosticsSubTab {
     }
 }
 
-/// Transient UI-only interaction state (form buffers, filters, active sub-tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResourceSubTab {
+    #[default]
+    Panel,
+    Logs,
+    Exchange,
+}
+
+impl ResourceSubTab {
+    pub const ALL: [Self; 3] = [Self::Panel, Self::Logs, Self::Exchange];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Panel => "资源面板",
+            Self::Logs => "变动日志",
+            Self::Exchange => "养成与兑换",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DailySubTab {
+    #[default]
+    Active,
+    Vault,
+    Furnace,
+}
+
+impl DailySubTab {
+    pub const ALL: [Self; 3] = [Self::Active, Self::Vault, Self::Furnace];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Active => "活跃",
+            Self::Vault => "宝库",
+            Self::Furnace => "熔炉",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrindSubTab {
+    #[default]
+    Queue,
+    Single,
+    Replay,
+}
+
+impl GrindSubTab {
+    pub const ALL: [Self; 3] = [Self::Single, Self::Queue, Self::Replay];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Single => "单关刷关",
+            Self::Queue => "刷关队列",
+            Self::Replay => "战斗回放",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivitySubTab {
+    #[default]
+    Spirit,
+    Weekly,
+    Special,
+}
+
+impl ActivitySubTab {
+    pub const ALL: [Self; 3] = [Self::Spirit, Self::Weekly, Self::Special];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Spirit => "精灵",
+            Self::Weekly => "周活",
+            Self::Special => "特殊活动",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineupSubTab {
+    #[default]
+    Parse,
+    Manage,
+    Strategy,
+}
+
+impl LineupSubTab {
+    pub const ALL: [Self; 3] = [Self::Parse, Self::Manage, Self::Strategy];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Parse => "阵型解析",
+            Self::Manage => "阵型管理",
+            Self::Strategy => "攻略封印",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoryFilter {
+    #[default]
+    All,
+    Unfinished,
+    InProgress,
+    Completed,
+    Abandoned,
+}
+
+impl StoryFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Unfinished,
+        Self::InProgress,
+        Self::Completed,
+        Self::Abandoned,
+    ];
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Unfinished => "未完成",
+            Self::InProgress => "进行中",
+            Self::Completed => "已完成",
+            Self::Abandoned => "已放弃",
+        }
+    }
+}
+
+/// Transient UI-only interaction state across all 8 MyPura tabs.
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub applied_theme: Option<ThemeKind>,
@@ -183,7 +395,26 @@ pub struct UiState {
     pub fullscreen_cinema: bool,
     pub sidebar_width: f32,
 
-    // Queue tab add-stage form & live packet recording
+    // Sub-tab states
+    pub resource_sub_tab: ResourceSubTab,
+    pub daily_sub_tab: DailySubTab,
+    pub grind_sub_tab: GrindSubTab,
+    pub activity_sub_tab: ActivitySubTab,
+    pub lineup_sub_tab: LineupSubTab,
+
+    // Tab 2: Resources (资源)
+    pub resource_category: ResourceCategory,
+    pub resource_search: String,
+    pub cultivation_scope: u8,
+    pub cultivation_shenyun_only: bool,
+    pub cultivation_accept_zhansheng: bool,
+    pub selected_shop: ExchangeShopId,
+    pub shop_buy_count: u32,
+
+    // Tab 3: Daily (日常)
+    pub daily_confirm_donate_pending: bool,
+
+    // Tab 4: Grind / Queue (刷关)
     pub record_mode: PacketRecordMode,
     pub new_stage_name: String,
     pub new_stage_action: GrindAction,
@@ -194,8 +425,25 @@ pub struct UiState {
     pub new_stage_stop_on_win: bool,
     pub new_stage_formation: String,
     pub show_add_stage_form: bool,
+    pub queue_risk_prompt_open: bool,
 
-    // Battle, model rules & replay inspector state
+    // Tab 5: Activity (活动)
+    pub activity_spirit_search: String,
+    pub activity_weekly_search: String,
+    pub gift_share_url_input: String,
+    pub ranked_script_active: bool,
+    pub star_hunt_active: bool,
+    pub star_hunt_gold_limit: u64,
+    pub star_hunt_stop_id: u32,
+    pub red_packet_listening: bool,
+
+    // Tab 6: Lineup / Battle / Replays (阵容)
+    pub formation_code_input: String,
+    pub parsed_formation_preview: Option<FormationSpec>,
+    pub formation_search: String,
+    pub bag_preset_name_input: String,
+    pub strategy_stage_search: String,
+    pub strategy_only_usable: bool,
     pub selected_replay_index: usize,
     pub replay_path_input: String,
     pub replay_json_name: String,
@@ -210,12 +458,25 @@ pub struct UiState {
     pub new_formation_pet_id: u32,
     pub new_formation_pet_name: String,
     pub new_formation_power: u32,
+
+    // Tab 7: Story (剧情)
+    pub story_search: String,
+    pub story_filter: StoryFilter,
+    pub story_selected_ids: Vec<i64>,
+
+    // Tab 8: Other (其它)
     pub new_model_src_id: u32,
     pub new_model_dst_id: u32,
     pub model_code_input: String,
     pub model_rules_for_bag: bool,
+    pub model_import_overwrite: bool,
+    pub ride_selected_id: u32,
+    pub beast_convert_mode: u8,
+    pub pending_clothes_confirm: Option<(u32, String, u32)>,
+    pub alliance_member_search: String,
+    pub lucky_did_input: String,
 
-    // Accounts & migration form
+    // Tab 1: Settings / Accounts & migration form
     pub show_add_account_form: bool,
     pub new_account_name: String,
     pub new_account_notes: String,
@@ -248,7 +509,23 @@ impl UiState {
             compact_mode: false,
             stage_fill_mode: false,
             fullscreen_cinema: false,
-            sidebar_width: 336.0,
+            sidebar_width: 344.0,
+
+            resource_sub_tab: ResourceSubTab::Panel,
+            daily_sub_tab: DailySubTab::Active,
+            grind_sub_tab: GrindSubTab::Queue,
+            activity_sub_tab: ActivitySubTab::Spirit,
+            lineup_sub_tab: LineupSubTab::Parse,
+
+            resource_category: ResourceCategory::All,
+            resource_search: String::new(),
+            cultivation_scope: 0,
+            cultivation_shenyun_only: true,
+            cultivation_accept_zhansheng: true,
+            selected_shop: ExchangeShopId::Alliance,
+            shop_buy_count: 1,
+
+            daily_confirm_donate_pending: false,
 
             record_mode: PacketRecordMode::Idle,
             new_stage_name: "新刷关阶段".to_owned(),
@@ -260,7 +537,23 @@ impl UiState {
             new_stage_stop_on_win: false,
             new_stage_formation: String::new(),
             show_add_stage_form: false,
+            queue_risk_prompt_open: false,
 
+            activity_spirit_search: String::new(),
+            activity_weekly_search: String::new(),
+            gift_share_url_input: String::new(),
+            ranked_script_active: false,
+            star_hunt_active: false,
+            star_hunt_gold_limit: 500_000,
+            star_hunt_stop_id: 0,
+            red_packet_listening: false,
+
+            formation_code_input: String::new(),
+            parsed_formation_preview: None,
+            formation_search: String::new(),
+            bag_preset_name_input: "常用背包".to_owned(),
+            strategy_stage_search: String::new(),
+            strategy_only_usable: false,
             selected_replay_index: 0,
             replay_path_input: String::new(),
             replay_json_name: "custom_replay.json".to_owned(),
@@ -270,15 +563,26 @@ impl UiState {
             new_exclusion_input: String::new(),
             show_add_formation_form: false,
             new_formation_name: "破阵一队".to_owned(),
-            new_formation_tag: "boss".to_owned(),
+            new_formation_tag: "超攻阵".to_owned(),
             new_formation_notes: String::new(),
             new_formation_pet_id: 2523,
             new_formation_pet_name: "核心输出精灵".to_owned(),
             new_formation_power: 45_000,
+
+            story_search: String::new(),
+            story_filter: StoryFilter::All,
+            story_selected_ids: Vec::new(),
+
             new_model_src_id: 0,
             new_model_dst_id: 0,
             model_code_input: String::new(),
             model_rules_for_bag: false,
+            model_import_overwrite: false,
+            ride_selected_id: 1,
+            beast_convert_mode: 0,
+            pending_clothes_confirm: None,
+            alliance_member_search: String::new(),
+            lucky_did_input: String::new(),
 
             show_add_account_form: false,
             new_account_name: String::new(),

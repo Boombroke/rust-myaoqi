@@ -77,10 +77,11 @@ pub fn format_stage_enhance_badge(
     if enhance {
         parts.push("CAS".to_owned());
     }
+    let fps = target_fps.max(30);
     if frame_interp >= 2 {
-        parts.push(format!("{}帧·高动态", target_fps.max(60)));
+        parts.push(format!("{fps}帧·高动态"));
     } else if frame_interp == 1 {
-        parts.push(format!("{}帧", target_fps.max(60)));
+        parts.push(format!("{fps}帧"));
     }
     Some(parts.join(" · "))
 }
@@ -183,7 +184,7 @@ pub fn draw_stage(
                     let resp = ui
                         .add(
                             Button::new(
-                                RichText::new("退出 1080P (F11)")
+                                RichText::new("退出全屏 (F11)")
                                     .size(11.0)
                                     .strong()
                                     .color(Color32::from_rgb(0xEE, 0xF4, 0xFF)),
@@ -193,7 +194,7 @@ pub fn draw_stage(
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(124.0, 24.0)),
                         )
-                        .on_hover_text("退出 1080P 全屏影院模式并返回控制界面 (快捷键 F11)");
+                        .on_hover_text("退出全屏影院模式并返回控制界面 (快捷键 F11)");
                     if resp.hovered() || pointer_pos.is_some_and(|p| exit_rect.contains(p)) {
                         output.stage_hovered = false;
                     }

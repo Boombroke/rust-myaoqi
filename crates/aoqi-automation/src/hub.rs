@@ -607,6 +607,39 @@ impl AutomationHub {
         g.replays.list_replays()
     }
 
+    pub fn clear_material_changes(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.clear_material_changes();
+        }
+    }
+
+    pub fn export_material_changes_csv(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.world.export_material_changes_csv())
+            .unwrap_or_else(|_| "\u{feff}时间,资源名称,变动数量,当前持有\n".to_owned())
+    }
+
+    pub fn set_cultivation_results(
+        &self,
+        entries: Vec<aoqi_protocol::CultivationCheckEntry>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.set_cultivation_results(entries);
+        }
+    }
+
+    pub fn clear_saved_replays(&self) -> Result<usize, AutomationError> {
+        let entries = self.list_replays()?;
+        let mut removed = 0usize;
+        for entry in entries {
+            if std::fs::remove_file(&entry.path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn load_replay_summary(&self, path: &Path) -> Result<BattleSummary, AutomationError> {
         let g = self
             .inner
