@@ -2937,6 +2937,92 @@ impl Player {
         evicted
     }
 
+    /// Read the same adjusted gold price as the game's tooltip. Only allow the
+    /// single generator, never a multi-hunt, alternate currency or fallback.
+    pub fn aoqi_hunt_once(&mut self, click: bool) -> Result<(), &'static str> {
+        self.aoqi_daily_button(false, click)
+    }
+
+    pub fn aoqi_league_sign_once(&mut self) -> Result<(), &'static str> {
+        self.aoqi_daily_button(true, true)
+    }
+
+    fn aoqi_daily_button(&mut self, league: bool, click: bool) -> Result<(), &'static str> {
+        let point = self.mutate_with_update_context(|context| {
+            use crate::avm2::{Activation, Multiname, TObject, Value};
+            use crate::string::AvmString;
+            if context.input.is_mouse_down(MouseButton::Left) {
+                return Err("请松开鼠标再试");
+            }
+            if !league {
+                let panel = context.avm2.hunt_panel.and_then(|p| p.upgrade(context.gc()))
+                    .ok_or("请先打开游戏的养成 → 星神面板")?;
+                let mut activation = Activation::from_nothing(context);
+                let mc = activation.gc();
+                let (key, ns, _) = panel.vtable().resolved_traits().iter()
+                    .find(|(key, _, _)| **key == *b"_generatorCostMap").ok_or("缺少星神价格表")?;
+                let cost = Value::Object(panel).get_property(&Multiname::new(ns, key), &mut activation)
+                    .and_then(|map| map.get_public_property(AvmString::new_utf8(mc, "__0"), &mut activation))
+                    .map_err(|_| "无法读取天之境界价格")?;
+                if !matches!(cost, Value::Integer(150) | Value::Number(150.0)) {
+                    return Err("未核实天之境界为 150 金币，已停止");
+                }
+            }
+            let mut pending: Vec<_> = context.stage.iter_render_list().collect();
+            let mut target = None;
+            while let Some(obj) = pending.pop() {
+                if !obj.visible() || obj.alpha() <= 0.0 {
+                    continue;
+                }
+                if let Some(container) = obj.as_container() {
+                    pending.extend(container.iter_render_list());
+                }
+                let Some(name) = obj.name() else { continue };
+                let Some(parent) = obj.parent() else { continue };
+                let root = if league {
+                    if *name != *b"btnSign" {
+                        continue;
+                    }
+                    parent.object2()
+                } else {
+                    if *name != *b"btnGenerator" || !parent.name().is_some_and(|s| *s == *b"mcGenerator_0") {
+                        continue;
+                    }
+                    parent.parent().and_then(|o| o.object2())
+                };
+                let Some(root) = root else { continue };
+                let class = root.instance_class().name();
+                let Some(ns) = class.namespace().as_uri_opt() else { continue };
+                if *class.local_name() != *b"MainPanel"
+                    || (league && *ns != *b"mmo.activityext.newact20170407.alliancesign")
+                    || (!league && *ns != *b"mmo.stargodv3")
+                {
+                    continue;
+                }
+                if target.replace(obj).is_some() {
+                    return Err("存在多个同名操作面板");
+                }
+            }
+            let display = target.ok_or(if league { "请先打开联盟的报到营地" } else { "当前未显示天之境界按钮" })?;
+            let bounds = display.world_bounds(crate::display_object::BoundsMode::Engine);
+            if bounds.width().get() <= 0 || bounds.height().get() <= 0 {
+                return Err("日常按钮不可见");
+            }
+            let center = Point::new(bounds.x_min + bounds.width() / 2, bounds.y_min + bounds.height() / 2);
+            let mut hit = run_mouse_pick_at(context, center, true).ok_or("日常按钮不可用")?.as_displayobject();
+            while !DisplayObject::ptr_eq(hit, display) {
+                hit = hit.parent().ok_or("日常按钮被遮挡或未启用")?;
+            }
+            Ok(context.stage.view_matrix() * center)
+        })?;
+        if click {
+            let (x, y) = (point.x.to_pixels(), point.y.to_pixels());
+            self.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: Some(1) });
+            self.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });
+        }
+        Ok(())
+    }
+
     /// Dispatch through the visible Flash button, keeping the game's own
     /// validation, dialogs, preparation logic and callbacks in control.
     /// Returns false while the panel is loading, disabled or covered.

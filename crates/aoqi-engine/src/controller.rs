@@ -1408,6 +1408,16 @@ impl AoqiFlashEngine {
         Ok(())
     }
 
+    pub fn league_sign_once(&self) -> anyhow::Result<()> {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).aoqi_league_sign_once()
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub fn hunt_once(&self, click: bool) -> anyhow::Result<()> {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).aoqi_hunt_once(click)
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn click_ranked_button(&self, ready: bool) -> bool {
         self.player.lock().unwrap_or_else(|e| e.into_inner()).click_aoqi_ranked_button(ready)
     }

@@ -1136,6 +1136,7 @@ impl ClientRuntime {
         self.ui_app.state.evolution_record = None;
         self.ui_app.state.rank_active = false;
         self.ui_app.state.rank_status.clear();
+        self.ui_app.state.hunt_status.clear();
         self.ui_app.state.elite_active = false;
         self.ui_app.state.elite_status.clear();
         self.external_page = None;

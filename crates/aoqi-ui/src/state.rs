@@ -144,10 +144,7 @@ pub enum UiAction {
     ClaimGuestGiftBag(String),
     RequestRankedMatch(u8, RankedGoal),
     StopRanked,
-    RequestStarHunt {
-        gold_limit: u64,
-        stop_id: u32,
-    },
+    RequestStarHunt,
     ToggleRedPacketListen(bool),
 
     // --- Lineup, Formation Codes, Bag Codes & Strategy (阵容) ---
@@ -301,6 +298,22 @@ pub enum ResourceSubTab {
     Panel,
     Logs,
     Exchange,
+}
+
+/// Game-only tabs have no associated launcher command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShopTab {
+    Catalog(ExchangeShopId),
+    Cultivation,
+}
+
+impl ShopTab {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Catalog(shop) => shop.label_zh(),
+            Self::Cultivation => "养成商店",
+        }
+    }
 }
 
 impl ResourceSubTab {
@@ -457,7 +470,7 @@ pub struct UiState {
     pub resource_page: usize,
     pub resource_log_page: usize,
     pub cultivation_target: u32,
-    pub selected_shop: ExchangeShopId,
+    pub selected_shop: ShopTab,
     pub shop_buy_count: u32,
 
     // Tab 3: Daily (日常)
@@ -485,10 +498,9 @@ pub struct UiState {
     pub gift_share_url_input: String,
     pub rank_active: bool,
     pub rank_status: String,
+    pub hunt_status: String,
     pub rank_limit: u8,
     pub rank_goal: RankedGoal,
-    pub star_hunt_gold_limit: u64,
-    pub star_hunt_stop_id: u32,
     pub red_packet_listening: bool,
     pub red_packet_count: u32,
 
@@ -587,7 +599,7 @@ impl UiState {
             resource_page: 0,
             resource_log_page: 0,
             cultivation_target: 55_000,
-            selected_shop: ExchangeShopId::Alliance,
+            selected_shop: ShopTab::Catalog(ExchangeShopId::Alliance),
             shop_buy_count: 1,
 
             daily_confirmation: None,
@@ -612,10 +624,9 @@ impl UiState {
             gift_share_url_input: String::new(),
             rank_active: false,
             rank_status: String::new(),
+            hunt_status: String::new(),
             rank_limit: 1,
             rank_goal: RankedGoal::default(),
-            star_hunt_gold_limit: 500_000,
-            star_hunt_stop_id: 0,
             red_packet_listening: false,
             red_packet_count: 0,
 

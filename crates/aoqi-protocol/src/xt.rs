@@ -147,7 +147,7 @@ pub fn infer_extension_from_cmd(cmd: &str) -> &'static str {
     // Direct AMF3/JSON responses carry only _cmd. Commands sharing a numeric
     // family may belong to different extensions, so match those exactly.
     match cmd {
-        "1015_2A" | "1015_2B" | "1015_2_M" | "1015_5_2" | "1015_5_3" => return "LeagueExtension",
+        "1015_1_1" | "1015_1_2" | "1015_2A" | "1015_2B" | "1015_2_M" | "1015_5_2" | "1015_5_3" => return "LeagueExtension",
         "1015_5_1" => return "DonateExtension",
         "1015_4A" => return "LeagueTaskExtension",
         "129_0" | "129_A" | "129_D" | "129_E" | "129_1_4" | "129_1_5" | "ride_list" | "ride_charge" => return "RideExtension",
@@ -228,6 +228,8 @@ mod tests {
             assert_eq!(infer_extension_from_cmd(cmd), "PJXExtension");
         }
         assert_eq!(infer_extension_from_cmd("1015_5_1"), "DonateExtension");
+        assert_eq!(infer_extension_from_cmd("1015_1_1"), "LeagueExtension");
+        assert_eq!(infer_extension_from_cmd("1015_1_2"), "LeagueExtension");
         assert_eq!(infer_extension_from_cmd("1015_5_2"), "LeagueExtension");
         assert_eq!(infer_extension_from_cmd("1015_5_100"), "GenericExtension");
         assert_eq!(

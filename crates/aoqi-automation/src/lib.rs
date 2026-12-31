@@ -27,7 +27,7 @@ pub use battle_analyzer::{
     ReplayEntry, ReplayStore, StrategyCriteria, StrategyMatchResult, StrategyMatcher,
     DEFAULT_MAX_REPLAYS, FORMATIONS_FILE_NAME,
 };
-pub use daily::{build_actions_for_item, DailyEngine, DailyStepAction, MAX_DAILY_STEP_RETRIES};
+pub use daily::{build_actions_for_item, hunt_confirmed, DailyEngine, DailyStepAction, MAX_DAILY_STEP_RETRIES};
 pub use error::AutomationError;
 pub use hub::{AutomationHub, MAX_PENDING_COMMANDS_PER_TIER, RECENT_COMMAND_CAP};
 pub use queue::{
@@ -425,7 +425,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn daily_engine_plans_and_completes_all_19_items_with_packet_wakeups() {
+    fn daily_state_machine_advances_all_19_plans_with_fixture_replies() {
         let mut engine = DailyEngine::new();
         let mut preset = DailyPresetConfig::default();
         assert_eq!(preset.items.len(), 12);
@@ -452,7 +452,7 @@ mod tests {
                 DailyStepAction::WaitEvent { expected_cmd, .. } => {
                     let data = match expected_cmd.as_str() {
                         "1015_2A" | "1015_2B" => json!({"leagueId": 1}),
-                        "39_0" => json!({"info": {"signedToday": 1}}),
+                        "1015_1_1" => json!({"ihs": true, "wsc": 3}),
                         "1008_20170623_dt_0" => json!({"active": 90}),
                         "16_24_A" => json!({"chances": 2}),
                         "62_1" => json!({"mails": []}),
@@ -465,6 +465,14 @@ mod tests {
                 DailyStepAction::SendXt { ext, .. } => {
                     expected_ext = ext;
                     engine.on_action_result(true, "sent".to_owned());
+                }
+                DailyStepAction::InvokeBridge { command, .. } => {
+                    assert_eq!(item, DailyItemId::Hunt);
+                    assert_eq!(command, "hunt_once");
+                    assert_eq!(engine.arm_reply(1000), Some(6_000));
+                    assert!(engine.on_packet(&make_xt(
+                        "UserExtension", "2_4_B", json!({"sgms": 1, "exp": 10}), 1001,
+                    )));
                 }
                 _ => engine.on_action_result(true, "ok".to_owned()),
             }
@@ -630,6 +638,9 @@ mod tests {
     #[test]
     fn imported_and_recorded_stages_cannot_replay_manual_writes() {
         for target in ["RideExtension/ride_charge", "ShopExtension/cultivation_shop_buy",
+            "ShopExtension/cultivation_shop_info", "TimelinessActExtension/1008_20260313_es_0",
+            "UserExtension/2_4_B", "UserExtension/2_4_N", "UserExtension/2_4_T",
+            "LeagueExtension/1015_1_2", "LeagueExtension/1015_1_3", "LeagueExtension/1015_1_4",
             "UserExtension/2_1_12", "PJXExtension/2_2_11"] {
             let mut q = QueueScheduler::in_memory();
             let mut stage = QueueStage::new("误录", GrindAction::Run, target);
@@ -1336,14 +1347,14 @@ mod tests {
         assert_eq!(hub.daily_snapshot().total, 1);
         assert_eq!(hub.next_daily_action().unwrap().0, DailyItemId::Sign);
         assert_eq!(hub.arm_daily_reply(), Some(5_000));
-        let mut query = make_xt("LeagueExtension", "1015_2A", json!({"leagueId":2}), 1);
+        let mut query = make_xt("LeagueExtension", "1015_1_1", json!({"ihs":false}), 1);
         hub.observe_packet(&query);
         assert!(hub.next_daily_action().is_none(), "stale reply must not wake the job");
         query.timestamp_ms = aoqi_telemetry::unix_millis();
         hub.observe_packet(&query);
-        assert!(matches!(hub.next_daily_action(), Some((_, DailyStepAction::SendXt { ref cmd, .. })) if cmd == "1015_2_M"));
+        assert!(matches!(hub.next_daily_action(), Some((_, DailyStepAction::InvokeBridge { ref command, .. })) if command == "league_sign_once"));
         assert_eq!(hub.arm_daily_reply(), Some(5_000));
-        hub.observe_packet(&make_xt("LeagueExtension", "1015_2_M",
+        hub.observe_packet(&make_xt("LeagueExtension", "1015_1_2",
             json!({"ok":true, "error":"denied"}), aoqi_telemetry::unix_millis()));
         assert_eq!(hub.daily_snapshot().failed, 1);
         assert!(hub.next_daily_action().is_none());
@@ -1365,17 +1376,97 @@ mod tests {
     }
 
     #[test]
+    fn hunt_once_requires_a_fresh_matching_reply_and_does_not_retry() {
+        let preset = DailyPresetConfig {
+            items: vec![DailyItemId::Hunt, DailyItemId::Hunt],
+            count: 99,
+            ..Default::default()
+        };
+        let mut engine = DailyEngine::new();
+        engine.start(preset.clone());
+        assert_eq!(engine.snapshot().total, 1);
+        assert!(matches!(engine.next_action(),
+            Some((DailyItemId::Hunt, DailyStepAction::InvokeBridge {command, args}))
+                if command == "hunt_once" && args == json!({})));
+        let mut reply = make_xt("UserExtension", "2_4_B",
+            json!({"sgms": 0, "pisa": [12], "pisan": [1]}), 2000);
+        assert!(!engine.on_packet(&reply));
+        assert_eq!(engine.arm_reply(2000), Some(6000));
+        assert_eq!(engine.arm_reply(2000), None);
+        for (ext, cmd, stamp) in [
+            ("UserExtension", "2_4_B", 1999),
+            ("UserExtension", "2_4_B", 8000),
+            ("PJXExtension", "2_4_B", 2001),
+            ("UserExtension", "2_4_N", 2001),
+            ("UserExtension", "2_4_T", 2001),
+        ] {
+            assert!(!engine.on_packet(&make_xt(ext, cmd, reply.params.clone(), stamp)));
+        }
+        reply.direction = PacketDirection::Outbound;
+        assert!(!engine.on_packet(&reply));
+        reply.direction = PacketDirection::Inbound;
+        assert!(engine.on_packet(&reply));
+        assert!(!engine.on_packet(&reply));
+        assert_eq!(engine.snapshot().completed, 1);
+        assert!(engine.next_action().is_none());
+
+        for rejected in [json!({"sgms": 1, "exp": 1, "$": 5}), json!({"ok": false})] {
+            engine.start(preset.clone());
+            engine.next_action().unwrap();
+            engine.arm_reply(2000).unwrap();
+            assert!(engine.on_packet(&make_xt("UserExtension", "2_4_B", rejected, 2001)));
+            assert_eq!(engine.snapshot().failed, 1);
+            assert!(engine.next_action().is_none());
+        }
+        engine.start(preset);
+        engine.next_action().unwrap();
+        engine.on_action_result(false, "点击失败".into());
+        assert_eq!(engine.snapshot().failed, 1);
+        assert!(engine.next_action().is_none());
+    }
+
+    #[test]
+    fn hunt_requires_mask_and_exp_or_a_drop_without_rejection() {
+        for obj in [
+            json!({"sgms": 1, "exp": 10}),
+            json!({"sgms": 0, "pisa": [1], "pisan": [1]}),
+            json!({"sgms": 4, "pisa": "12", "pisan": 1}),
+        ] {
+            assert!(hunt_confirmed(obj.as_object().unwrap()));
+        }
+        for obj in [
+            json!({"ok": true}), json!({"sgms": 1}), json!({"exp": 1}),
+            json!({"sgms": "1", "exp": 1}), json!({"sgms": 1, "exp": 0}),
+            json!({"sgms": 1, "exp": 1, "ok": false}),
+            json!({"sgms": 1, "exp": 1, "$": null}),
+            json!({"sgms": 1, "exp": 1, "data": {"$": "error"}}),
+            json!({"sgms": 1, "pisa": 12, "pisan": []}),
+            json!({"sgms": 1, "pisa": "   ", "pisan": 1}),
+            json!({"sgms": 1, "pisa": [1]}),
+        ] {
+            assert!(!hunt_confirmed(obj.as_object().unwrap()));
+        }
+    }
+
+    #[test]
     fn all_daily_requests_have_response_barriers() {
         for item in DailyItemId::ALL {
             let steps = build_actions_for_item(item, &DailyPresetConfig::default());
             for (index, action) in steps.iter().enumerate() {
-                if let DailyStepAction::SendXt { ext, .. } = action {
-                    let Some(DailyStepAction::WaitEvent {expected_cmd, ..}) = steps.get(index + 1) else {
-                        panic!("{item:?} {index} send lacks reply barrier");
-                    };
-                    assert_eq!(aoqi_protocol::infer_extension_from_cmd(expected_cmd), ext,
-                        "direct reply for {item:?} {expected_cmd} must reach the correct extension");
-                }
+                let ext = match action {
+                    DailyStepAction::SendXt { ext, .. } => ext.as_str(),
+                    DailyStepAction::InvokeBridge { command, .. } => match command.as_str() {
+                        "hunt_once" => "UserExtension",
+                        "league_sign_once" => "LeagueExtension",
+                        _ => panic!("unexpected bridge {command}"),
+                    },
+                    _ => continue,
+                };
+                let Some(DailyStepAction::WaitEvent { expected_cmd, .. }) = steps.get(index + 1) else {
+                    panic!("{item:?} {index} request lacks reply barrier");
+                };
+                assert_eq!(aoqi_protocol::infer_extension_from_cmd(expected_cmd), ext,
+                    "direct reply for {item:?} {expected_cmd} must reach the correct extension");
             }
         }
     }
@@ -1408,30 +1499,34 @@ mod tests {
     }
 
     #[test]
-    fn live_daily_rejects_missing_late_and_contradictory_confirmations() {
+    fn league_sign_checks_status_before_and_after_the_native_button() {
         let mut engine = DailyEngine::new();
-        engine.start(DailyPresetConfig { items: vec![DailyItemId::Sign], ..Default::default() });
-        for (i, cmd) in ["1015_2A", "1015_2_M", "39_0"].iter().enumerate() {
-            let (_, action) = engine.next_action().unwrap();
-            assert!(matches!(action, DailyStepAction::SendXt {cmd: ref c, ..} if c==cmd));
-            let t = 100 + i as u64;
-            let timeout = engine.arm_reply(t).unwrap();
-            let ext = aoqi_protocol::infer_extension_from_cmd(cmd);
-            assert!(!engine.on_packet(&make_xt(ext, cmd, json!({}), t)));
-            assert!(!engine.on_packet(&make_xt(ext, cmd, json!({"ok":true}), t+timeout)));
-            if i != 1 {
-                assert!(!engine.on_packet(&make_xt(ext, cmd, json!({"ok": true}), t)));
+        let preset = DailyPresetConfig { items: vec![DailyItemId::Sign], ..Default::default() };
+        for already_signed in [true, false] {
+            engine.start(preset.clone());
+            assert!(matches!(engine.next_action(), Some((_, DailyStepAction::SendXt {cmd, ..})) if cmd == "1015_1_1"));
+            engine.arm_reply(100).unwrap();
+            for incomplete in [json!({}), json!({"ok":true}), json!({"ihs":null}), json!({"ihs":2})] {
+                assert!(!engine.on_packet(&make_xt("LeagueExtension", "1015_1_1", incomplete, 101)));
             }
-            let payload = match i {
-                0 => json!({"leagueId":2}),
-                1 => json!({"ok":true}),
-                _ => json!({"ok":true, "signed":true, "data":{"isSigned":false}}),
-            };
-            assert!(engine.on_packet(&make_xt(ext, cmd, payload, t)));
+            assert!(engine.on_packet(&make_xt("LeagueExtension", "1015_1_1", json!({"ihs":already_signed}), 102)));
+            if already_signed {
+                assert_eq!(engine.snapshot().completed, 1);
+                assert!(engine.next_action().is_none());
+                continue;
+            }
+            assert!(matches!(engine.next_action(), Some((_, DailyStepAction::InvokeBridge {command, ..})) if command == "league_sign_once"));
+            let timeout = engine.arm_reply(110).unwrap();
+            assert!(!engine.on_packet(&make_xt("LeagueExtension", "1015_1_2", json!({"sv":["a"]}), 110+timeout)));
+            assert!(!engine.on_packet(&make_xt("LeagueExtension", "1015_1_2", json!({"ok":true}), 111)));
+            assert!(engine.on_packet(&make_xt("LeagueExtension", "1015_1_2", json!({"sv":["a"]}), 112)));
+            assert!(matches!(engine.next_action(), Some((_, DailyStepAction::SendXt {cmd, ..})) if cmd == "1015_1_1"));
+            engine.arm_reply(120).unwrap();
+            assert!(engine.on_packet(&make_xt("LeagueExtension", "1015_1_1", json!({"ihs":false}), 121)));
+            assert!(!engine.snapshot().active);
+            assert_eq!(engine.snapshot().failed, 1);
+            assert!(engine.next_action().is_none());
         }
-        assert!(!engine.snapshot().active);
-        assert_eq!(engine.snapshot().failed, 1);
-        assert_eq!(engine.snapshot().completed, 0);
     }
 
     #[test]
@@ -1475,7 +1570,7 @@ mod tests {
             assert!(matches!(
                 act1,
                 DailyStepAction::SendXt { ref ext, ref cmd, .. }
-                    if ext == "LeagueExtension" && cmd == "1015_2A"
+                    if ext == "LeagueExtension" && cmd == "1015_1_1"
             ));
             hub.on_daily_action_result(true, "sent query");
 
@@ -1483,8 +1578,8 @@ mod tests {
             assert!(matches!(act2, DailyStepAction::WaitEvent { .. }));
             let pkt = make_xt(
                 "LeagueExtension",
-                "1015_2A",
-                json!({"leagueId": 1001, "signed": false}),
+                "1015_1_1",
+                json!({"ihs": false}),
                 4000,
             );
             let _ = hub.observe_packet(&pkt);
@@ -1542,11 +1637,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Official SWF Extension Parity, Bounded Soak & Heartbeat Tests
+    // 7. Daily plan routing, bounded soak and heartbeat tests
     // -------------------------------------------------------------------------
 
     #[test]
-    fn all_19_daily_items_use_verified_official_swf_extensions_without_placeholders() {
+    fn daily_plans_keep_expected_routes_and_hunt_uses_only_the_native_button() {
         let preset = DailyPresetConfig::default();
         let forbidden_exts = ["DailyFacadeExtension"];
         let forbidden_cmds = [
@@ -1565,6 +1660,13 @@ mod tests {
 
         for item in DailyItemId::ALL {
             let actions = build_actions_for_item(item, &preset);
+            if item == DailyItemId::Hunt {
+                assert!(matches!(actions.as_slice(), [
+                    DailyStepAction::InvokeBridge {command, ..},
+                    DailyStepAction::WaitEvent {expected_cmd, ..}
+                ] if command == "hunt_once" && expected_cmd == "2_4_B"));
+                continue;
+            }
             assert!(
                 !actions.is_empty(),
                 "daily item {:?} must emit at least one step",
@@ -1588,7 +1690,7 @@ mod tests {
             }
             assert!(
                 !pairs.is_empty(),
-                "daily item {:?} must emit official SendXt actions",
+                "daily item {:?} must emit SendXt actions",
                 item
             );
             xt_by_item.insert(item.key(), pairs);
@@ -1607,10 +1709,11 @@ mod tests {
                 .unwrap_or(false)
         };
 
-        // Verify all 19 MyPura 2.0.1 items map to real official Aoqi SWF extensions & commands.
-        assert!(has("sign", "LeagueExtension", "1015_2A"));
-        assert!(has("sign", "LeagueExtension", "1015_2_M"));
-        assert!(has("sign", "SignInExtension", "39_0"));
+        // Check the configured routes. This cannot establish server acceptance.
+        assert!(has("sign", "LeagueExtension", "1015_1_1"));
+        assert_eq!(xt_by_item["sign"].len(), 2);
+        assert!(!has("sign", "LeagueExtension", "1015_2_M"));
+        assert!(!has("sign", "SignInExtension", "39_0"));
 
         assert!(has("rewards", "TimelinessActExtension", "1008_20170623_dt_0"));
         assert!(has("rewards", "TimelinessActExtension", "1008_20170623_dt_1"));
@@ -1621,8 +1724,7 @@ mod tests {
         assert!(has("tree", "FarmExtension", "42_1"));
         assert!(has("tree", "FarmExtension", "42_1g"));
 
-        assert!(has("hunt", "TaskExtension", "6_0"));
-        assert!(has("hunt", "ChallengeExtensionV2", "1024_0"));
+        assert!(!xt_by_item.contains_key("hunt"));
 
         assert!(has("fossilGet", "MaterialExtension", "3_4_0"));
         assert!(has("fossilGet", "MaterialExtension", "3_4_1"));
@@ -1668,49 +1770,47 @@ mod tests {
         preset.items = vec![DailyItemId::Sign];
         engine.start(preset);
 
-        // Step 1: SendXt LeagueExtension/1015_2A -> progress message shows real ext/cmd
+        // Step 1: SendXt LeagueExtension/1015_1_1 -> progress message shows real ext/cmd
         let (_, act1) = engine.next_action().expect("step 1");
         assert!(matches!(act1, DailyStepAction::SendXt { .. }));
         let msg1 = &engine.snapshot().items[0].message;
-        assert!(msg1.contains("LeagueExtension/1015_2A"), "got: {msg1}");
+        assert!(msg1.contains("LeagueExtension/1015_1_1"), "got: {msg1}");
         engine.on_action_result(true, "sent".to_owned());
 
         // Step 2: only the corresponding reply can advance the plan.
         let (_, act2) = engine.next_action().expect("step 2");
         assert!(matches!(
             act2,
-            DailyStepAction::WaitEvent { ref expected_cmd, .. } if expected_cmd == "1015_2A"
+            DailyStepAction::WaitEvent { ref expected_cmd, .. } if expected_cmd == "1015_1_1"
         ));
         // Non-matching packet must be ignored.
         let unrelated = make_xt("MailBoxExtension", "62_1", json!({}), 100);
         assert!(!engine.on_packet(&unrelated));
 
-        let prefix_pkt = make_xt("LeagueExtension", "1015_2A_ack", json!({"ok": true}), 110);
+        let prefix_pkt = make_xt("LeagueExtension", "1015_1_1_ack", json!({"ok": true}), 110);
         assert!(!engine.on_packet(&prefix_pkt));
-        let wrong = make_xt("OtherExtension", "1015_2A", json!({"ok": true}), 110);
+        let wrong = make_xt("OtherExtension", "1015_1_1", json!({"ok": true}), 110);
         assert!(!engine.on_packet(&wrong));
-        let empty = make_xt("LeagueExtension", "1015_2A", json!({}), 110);
+        let empty = make_xt("LeagueExtension", "1015_1_1", json!({}), 110);
         assert!(!engine.on_packet(&empty));
-        let mut pkt = make_xt("LeagueExtension", "1015_2A", json!({"leagueId": 123}), 110);
+        let mut pkt = make_xt("LeagueExtension", "1015_1_1", json!({"ihs": 0}), 110);
         pkt.direction = PacketDirection::Outbound;
         assert!(!engine.on_packet(&pkt));
         pkt.direction = PacketDirection::Inbound;
         assert!(engine.on_packet(&pkt));
         let msg2 = &engine.snapshot().items[0].message;
-        assert!(msg2.contains("LeagueExtension/1015_2A"), "got: {msg2}");
+        assert!(msg2.contains("LeagueExtension/1015_1_1"), "got: {msg2}");
         assert!(msg2.contains("精确匹配"), "got: {msg2}");
 
-        // Step 3: SendXt LeagueExtension/1015_2_M
-        let _ = engine.next_action().expect("step 3");
-        engine.on_action_result(true, "sent 1015_2_M".to_owned());
-
-        // Step 4: WaitEvent expected_cmd="1015_2_M" -> exact match
-        let _ = engine.next_action().expect("step 4");
-        let exact_pkt = make_xt("LeagueExtension", "1015_2_M", json!({"ok": true}), 120);
-        assert!(engine.on_packet(&exact_pkt));
-        let msg4 = &engine.snapshot().items[0].message;
-        assert!(msg4.contains("LeagueExtension/1015_2_M"), "got: {msg4}");
-        assert!(msg4.contains("精确匹配"), "got: {msg4}");
+        assert!(matches!(engine.next_action(), Some((_, DailyStepAction::InvokeBridge {command, ..})) if command == "league_sign_once"));
+        engine.arm_reply(119).unwrap();
+        assert!(!engine.on_packet(&make_xt("LeagueExtension", "1015_2_M", json!({"ok":true}), 120)));
+        assert!(engine.on_packet(&make_xt("LeagueExtension", "1015_1_2", json!({"sv":["a"]}), 120)));
+        engine.next_action().unwrap();
+        engine.arm_reply(121).unwrap();
+        assert!(engine.on_packet(&make_xt("LeagueExtension", "1015_1_1", json!({"ihs":1}), 122)));
+        assert_eq!(engine.snapshot().completed, 1);
+        assert!(engine.next_action().is_none());
     }
 
     #[test]

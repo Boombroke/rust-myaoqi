@@ -74,6 +74,12 @@ impl Feedback {
         let pending = self.pending.remove(i);
         let outcome = if aoqi_automation::daily::is_rejected(data) {
             "服务器返回错误，请核对游戏内状态"
+        } else if packet.cmd == "2_4_B" {
+            if aoqi_automation::daily::hunt_confirmed(data) {
+                "收到猎星结果，请在猎星仓核对奖励"
+            } else {
+                "猎星结果未确认，未重试"
+            }
         } else if ["ok", "success"]
             .iter()
             .any(|key| data.get(*key).and_then(Value::as_bool) == Some(true))
@@ -131,6 +137,34 @@ impl Feedback {
 }
 
 impl ClientRuntime {
+    pub(super) fn run_single_hunt(&mut self, daily: bool) -> anyhow::Result<()> {
+        let snapshot = self.hub.status_snapshot();
+        anyhow::ensure!(
+            self.feedback.ranked.is_none() && (daily || !snapshot.daily.active)
+                && !self.feedback.waiting("UserExtension", "2_4_B")
+                && self.ui_app.state.record_mode == aoqi_protocol::PacketRecordMode::Idle
+                && !snapshot.story.active
+                && !matches!(snapshot.queue.state, aoqi_protocol::QueueRunState::Running | aoqi_protocol::QueueRunState::Paused),
+            "请先结束其他任务或等待上次猎星回执"
+        );
+        self.engine.as_ref().filter(|e| e.has_active_socket())
+            .ok_or_else(|| anyhow::anyhow!("请先进入游戏"))?.hunt_once(false)?;
+        anyhow::ensure!(self.confirm_cost("在游戏中点击一次天之境界，将花费 150 金币。仅猎取一次，不执行连猎。继续吗？"), "已取消单次猎星");
+        let engine = self.engine.as_ref().filter(|e| e.has_active_socket())
+            .ok_or_else(|| anyhow::anyhow!("服务器未连接"))?;
+        let now = Instant::now();
+        if daily {
+            let timeout = self.hub.arm_daily_reply().ok_or_else(|| anyhow::anyhow!("缺少猎星确认步骤"))?;
+            self.daily_event_deadline = Some(now + Duration::from_millis(timeout));
+            engine.hunt_once(true)?;
+        } else {
+            self.feedback.submit("天之境界", "UserExtension", "2_4_B", now, || engine.hunt_once(true))?;
+            self.ui_app.state.hunt_status = "已点击天之境界，等待猎星回执".into();
+            self.show_toast(self.ui_app.state.hunt_status.clone());
+        }
+        Ok(())
+    }
+
     pub fn submit_action(&mut self, label: &str, ext: &str, cmd: &str, data: Value) {
         let engine = self.engine.as_ref();
         let result = self.feedback.submit(label, ext, cmd, Instant::now(), || {
@@ -175,6 +209,10 @@ impl ClientRuntime {
                     self.mark_tool_window_dirty();
                 }
             }
+            if message.starts_with("天之境界 ·") {
+                self.ui_app.state.hunt_status = message.clone();
+                self.mark_tool_window_dirty();
+            }
             self.show_toast(message);
         }
         if self.settings.game.rare_reminder {
@@ -209,6 +247,10 @@ impl ClientRuntime {
                 && self.hub.queue_snapshot().state == aoqi_protocol::QueueRunState::Running
             {
                 self.hub.suspend_queue("免费回血未确认，请检查队伍状态");
+            }
+            if message.starts_with("天之境界 ·") {
+                self.ui_app.state.hunt_status = message.clone();
+                self.mark_tool_window_dirty();
             }
             self.show_toast(message);
         }

@@ -54,7 +54,8 @@ pub struct ResourceChangeEntry {
     pub balance: u64,
 }
 
-/// Eleven exact MyPura 2.0.1 Exchange Center shops (`资源 -> 兑换中心`).
+/// Shops with a launcher query route. The seasonal cultivation shop is
+/// game-only and cannot be represented by a refresh or purchase action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeShopId {
@@ -62,7 +63,6 @@ pub enum ExchangeShopId {
     Alliance,
     Master,
     Converter,
-    Cultivation,
     StarGodCraft,
     GoldMine,
     EternalBattle,
@@ -73,11 +73,10 @@ pub enum ExchangeShopId {
 }
 
 impl ExchangeShopId {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Alliance,
         Self::Master,
         Self::Converter,
-        Self::Cultivation,
         Self::StarGodCraft,
         Self::GoldMine,
         Self::EternalBattle,
@@ -92,7 +91,6 @@ impl ExchangeShopId {
             Self::Alliance => "联盟商店",
             Self::Master => "师门商店",
             Self::Converter => "转换仪",
-            Self::Cultivation => "养成商店",
             Self::StarGodCraft => "星神合成",
             Self::GoldMine => "淘金商店",
             Self::EternalBattle => "永恒战场",
@@ -108,7 +106,6 @@ impl ExchangeShopId {
             Self::Alliance => "贡献币",
             Self::Master => "师门币",
             Self::Converter => "转化石",
-            Self::Cultivation => "金币",
             Self::StarGodCraft => "星神碎片",
             Self::GoldMine => "元宝",
             Self::EternalBattle => "永恒战勋",
@@ -124,7 +121,6 @@ impl ExchangeShopId {
             Self::Alliance => ("LeagueExtension", "league_shop_info", "league_shop_buy"),
             Self::Master => ("MasterExtension", "master_shop_info", "master_shop_buy"),
             Self::Converter => ("ConvertExtension", "convert_shop_info", "convert_exchange"),
-            Self::Cultivation => ("ShopExtension", "cultivation_shop_info", "cultivation_shop_buy"),
             Self::StarGodCraft => ("StarGodExtension", "stargod_craft_info", "stargod_craft_do"),
             Self::GoldMine => ("GoldMineExtension", "gold_shop_info", "gold_shop_buy"),
             Self::EternalBattle => ("EternalBattleExtension", "eb_shop_info", "eb_shop_buy"),
@@ -148,7 +144,7 @@ pub struct ShopCatalogItem {
     pub cadence: &'static str,
 }
 
-/// Authentic MyPura 2.0.1 shop items (Alliance 13 items, Master 18 items, Converter 6 items, Cultivation 5 items).
+/// Reference items that still require live price and currency verification.
 pub const SHOP_CATALOG_ITEMS: &[ShopCatalogItem] = &[
     // 联盟商店 (13 items — exact MyPura 2.0.1 catalog)
     ShopCatalogItem { shop: ExchangeShopId::Alliance, id: 7, name: "神觉水晶", amount: 50, price: 1500, limit: 2, cadence: "每周" },
@@ -190,12 +186,6 @@ pub const SHOP_CATALOG_ITEMS: &[ShopCatalogItem] = &[
     ShopCatalogItem { shop: ExchangeShopId::Converter, id: 6, name: "聚星石", amount: 180, price: 180, limit: 10, cadence: "每周" },
     ShopCatalogItem { shop: ExchangeShopId::Converter, id: 7, name: "聚星精华", amount: 90, price: 90, limit: 10, cadence: "每周" },
     ShopCatalogItem { shop: ExchangeShopId::Converter, id: 8, name: "神觉水晶", amount: 150, price: 150, limit: 10, cadence: "每周" },
-    // 养成商店 (5 items)
-    ShopCatalogItem { shop: ExchangeShopId::Cultivation, id: 1, name: "随机金色星神", amount: 1, price: 5000, limit: 5, cadence: "每日" },
-    ShopCatalogItem { shop: ExchangeShopId::Cultivation, id: 2, name: "勇者星元", amount: 1, price: 5000, limit: 5, cadence: "每日" },
-    ShopCatalogItem { shop: ExchangeShopId::Cultivation, id: 3, name: "100万经验果", amount: 1, price: 5000, limit: 5, cadence: "每日" },
-    ShopCatalogItem { shop: ExchangeShopId::Cultivation, id: 4, name: "小星元", amount: 1, price: 5000, limit: 5, cadence: "每日" },
-    ShopCatalogItem { shop: ExchangeShopId::Cultivation, id: 5, name: "天星果", amount: 1, price: 5000, limit: 5, cadence: "每日" },
 ];
 
 /// Exact 19 official Aoqi Legend Stones for `日常 -> 熔炉` (`furnace_source_0..2` / `furnace_target`).
@@ -784,6 +774,22 @@ pub fn validate_gift_share_url(url: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+    #[test]
+    fn cultivation_shop_is_in_game_only() {
+        assert!(serde_json::from_str::<ExchangeShopId>(r#""cultivation""#).is_err());
+        for shop in ExchangeShopId::ALL {
+            let (_, query, buy) = shop.xt_extension_and_query();
+            assert_ne!(query, "cultivation_shop_info");
+            assert_ne!(buy, "cultivation_shop_buy");
+        }
+        for (shop, count) in [
+            (ExchangeShopId::Alliance, 13),
+            (ExchangeShopId::Master, 18),
+            (ExchangeShopId::Converter, 6),
+        ] {
+            assert_eq!(SHOP_CATALOG_ITEMS.iter().filter(|item| item.shop == shop).count(), count);
+        }
+    }
     #[test]
     fn lineup_round_trip_keeps_slot_zero_and_rejects_collisions() {
         let spec = decode_formation_code("0:26:3300, 1:18:2400").unwrap();

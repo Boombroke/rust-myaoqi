@@ -398,6 +398,21 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
+            // The star panel looks up this child when it refreshes its price tips.
+            if user_arguments.len() >= 1
+                && let Value::String(key) = user_arguments.get_at(0)
+                && *key == *b"mcGenerator_0"
+                && let Some(panel) = receiver.as_object()
+            {
+                use crate::avm2::TObject;
+                let name = panel.instance_class().name();
+                if *name.local_name() == *b"Sgsv3MainPanel"
+                    && name.namespace().as_uri_opt().is_some_and(|ns| *ns == *b"mmo.stargodv3.view")
+                {
+                    activation.context.avm2.hunt_panel = Some(panel.downgrade());
+                }
+            }
+
             // Track native qualifying panels while they register/look up
             // controls. No global player state or retained AVM2 roots.
             if user_arguments.len() >= 1

@@ -6,7 +6,7 @@ use aoqi_protocol::{
 };
 use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
-use crate::state::{ResourceSubTab, UiAction, UiState, UiViewData};
+use crate::state::{ResourceSubTab, ShopTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
 use crate::widgets::{
     card, card_with_header_actions, danger_button, mini_action_button, primary_button,
@@ -339,22 +339,25 @@ fn draw_cultivation_and_exchange(
     ui.add_space(6.0);
 
     // 2. 兑换中心 (All 11 MyPura Shops)
+    let header_shop = state.selected_shop;
     card_with_header_actions(
         ui,
         palette,
         Some("兑换中心"),
         None,
-        |ui| {
-            let refresh = mini_action_button(ui, palette, "刷新商店").clicked();
-            refresh
+        |ui| match header_shop {
+            ShopTab::Catalog(shop) => mini_action_button(ui, palette, "刷新商店").clicked().then_some(shop),
+            ShopTab::Cultivation => {
+                ui.weak("仅限游戏内操作");
+                None
+            }
         },
         |ui, refresh| {
-            if refresh {
-                actions.push(UiAction::RefreshShop(state.selected_shop));
-            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for shop in ExchangeShopId::ALL {
+                let mut tabs = ExchangeShopId::ALL.map(ShopTab::Catalog).to_vec();
+                tabs.insert(3, ShopTab::Cultivation);
+                for shop in tabs {
                     let sel = state.selected_shop == shop;
                     if ui
                         .add(
@@ -388,12 +391,20 @@ fn draw_cultivation_and_exchange(
             });
 
             ui.add_space(5.0);
+            let ShopTab::Catalog(selected_shop) = state.selected_shop else {
+                ui.colored_label(palette.warning, "养成商店含钻石商品，刷新也可能消耗金币。");
+                ui.label("请在游戏内的兑换商店核对当期商品、价格和币种。底部的金币标价是刷新费用。");
+                return;
+            };
+            if refresh == Some(selected_shop) {
+                actions.push(UiAction::RefreshShop(selected_shop));
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} · 消耗 {}",
-                        state.selected_shop.label_zh(),
-                        state.selected_shop.currency_label_zh()
+                        selected_shop.label_zh(),
+                        selected_shop.currency_label_zh()
                     ))
                     .size(11.0)
                     .color(palette.secondary_accent),
@@ -405,7 +416,7 @@ fn draw_cultivation_and_exchange(
 
             ui.add_space(4.0);
             let now = aoqi_telemetry::unix_millis();
-            let mut remote = view.world.shop_listings.iter().filter(|row| row.shop == state.selected_shop).peekable();
+            let mut remote = view.world.shop_listings.iter().filter(|row| row.shop == selected_shop).peekable();
             let received = remote.peek().is_some();
             if received {
                 ui.label(RichText::new("服务器商品 · 仅展示已识别的条目").size(11.5).strong().color(palette.text_primary));
@@ -419,7 +430,7 @@ fn draw_cultivation_and_exchange(
             }
             let items: Vec<_> = SHOP_CATALOG_ITEMS
                 .iter()
-                .filter(|it| it.shop == state.selected_shop)
+                .filter(|it| it.shop == selected_shop)
                 .collect();
 
             if items.is_empty() {
@@ -435,11 +446,11 @@ fn draw_cultivation_and_exchange(
                 if secondary_button(
                     ui,
                     palette,
-                    &format!("打开 / 查询{}", state.selected_shop.label_zh()),
+                    &format!("打开 / 查询{}", selected_shop.label_zh()),
                 )
                 .clicked()
                 {
-                    actions.push(UiAction::RefreshShop(state.selected_shop));
+                    actions.push(UiAction::RefreshShop(selected_shop));
                 }
             } else {
                 ui.label(RichText::new("本地参考目录 · 仅匹配近期报价后可兑换").size(11.5).color(palette.warning));
@@ -469,7 +480,7 @@ fn draw_cultivation_and_exchange(
                                         RichText::new(format!(
                                             "{} {} · {}限购 {}",
                                             item.price,
-                                            state.selected_shop.currency_label_zh(),
+                                            selected_shop.currency_label_zh(),
                                             item.cadence,
                                             item.limit
                                         ))

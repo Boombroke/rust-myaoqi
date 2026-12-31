@@ -14,6 +14,8 @@ use crate::widgets::{
     secondary_button, status_pill, tag_badge, toggle_row,
 };
 
+const HUNT_NOTICE: &str = "星神猎取仅执行「天之境界」1 次，消耗 150 金币，执行前另需确认。";
+
 pub fn draw(
     ui: &mut Ui,
     palette: &ThemePalette,
@@ -160,6 +162,10 @@ fn draw_daily_active(
                 ui.colored_label(palette.warning, "请等待剧情执行结束。");
             } else if queue_busy {
                 ui.colored_label(palette.warning, "刷关队列仍在运行或暂停，停止后可执行日常。");
+            } else if !daily.active && daily.completed == 1 && daily.total == 1 {
+                if let Some(item) = daily.items.first() {
+                    ui.colored_label(palette.success, &item.message);
+                }
             }
 
             if daily.active || view.automation.story.active || queue_busy {
@@ -176,10 +182,17 @@ fn draw_daily_active(
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("将执行 {names}。\n次数设置 {}，竞技场 {} 次。购买、捐赠、出售和挑战可能消耗资源。未收到确认时会停止。", cfg.count, cfg.arena))
+                            RichText::new(if cfg.items.iter().all(|item| matches!(item, DailyItemId::Sign | DailyItemId::Hunt)) {
+                                format!("将执行 {names}。每项最多一次，未收到确认时会停止。")
+                            } else {
+                                format!("将执行 {names}。\n次数设置 {}，竞技场 {} 次。购买、捐赠、出售和挑战可能消耗资源。未收到确认时会停止。", cfg.count, cfg.arena)
+                            })
                                 .size(12.0)
                                 .color(palette.warning),
                         );
+                        if cfg.items.contains(&DailyItemId::Hunt) {
+                            ui.colored_label(palette.warning, HUNT_NOTICE);
+                        }
                         ui.horizontal(|ui| {
                             if danger_button(ui, palette, "确认执行").clicked() {
                                 state.daily_confirmation = None;
@@ -215,13 +228,14 @@ fn draw_daily_active(
             toggle_row(
                 ui,
                 palette,
-                "进服自动执行联盟签到",
-                Some("仅在已勾选联盟签到并首次同步任务后触发。消费项目需手动确认。"),
+                "进服检查联盟报到",
+                Some("首次同步任务后查询，已报到会跳过。未报到时需打开联盟的报到营地才能点击报到。"),
                 &mut view.settings.daily_preset.auto_run_on_login,
             );
             if view.settings.daily_preset.auto_run_on_login && !view.settings.daily_preset.items.contains(&DailyItemId::Sign) {
                 ui.colored_label(palette.warning, "未勾选「联盟-签到」，进服后不会执行。");
             }
+            ui.weak("联盟签到前请打开报到营地。已报到会自动跳过。");
         },
     );
 
@@ -271,6 +285,12 @@ fn draw_daily_active(
                 }
             });
         }
+        // Keep the alliance rows stationary while selecting or clearing tasks.
+        ui.colored_label(if view.settings.daily_preset.items.contains(&DailyItemId::Hunt) {
+            palette.warning
+        } else {
+            palette.text_muted
+        }, HUNT_NOTICE);
 
         ui.add_space(5.0);
         ui.label(

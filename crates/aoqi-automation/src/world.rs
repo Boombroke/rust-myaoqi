@@ -70,6 +70,7 @@ pub struct WorldStateStore {
     lineup_watermark_ms: u64,
     lineup_verified: bool,
     ride_watermark_ms: u64,
+    material_watermark_ms: u64,
     material_order: VecDeque<String>,
     shop_watermarks: std::collections::HashMap<aoqi_protocol::ExchangeShopId, u64>,
     // Only inbound inventory balances can satisfy an inventory-increase stop.
@@ -135,6 +136,20 @@ impl WorldStateStore {
         self.last_packet_ms = pkt.timestamp_ms;
 
         let payload = unwrap_payload_object(&pkt.params);
+
+        if pkt.ext == "MaterialExtension" && matches!(pkt.cmd.as_str(), "3_11" | "3_0") {
+            if let Some(obj) = payload {
+                if pkt.cmd == "3_11" || obj.contains_key("l") {
+                    if pkt.timestamp_ms < self.material_watermark_ms || crate::daily::is_rejected(obj)
+                        || obj.get("$").is_some_and(|v| !v.is_null())
+                        || !self.apply_material_data(obj, pkt.cmd == "3_0") {
+                        return WorldUpdateKind::Ignored;
+                    }
+                    self.material_watermark_ms = pkt.timestamp_ms;
+                    return WorldUpdateKind::InventoryOrPlayer;
+                }
+            }
+        }
 
         if pkt.ext == "PJXExtension" && pkt.cmd == "2_2_10" {
             if pkt.timestamp_ms < self.lineup_watermark_ms {
@@ -302,13 +317,21 @@ impl WorldStateStore {
             }
         }
 
-        if pkt.ext == "TimelinessActExtension"
-            || pkt.cmd == "1008_20170623_dt_0"
-            || pkt.cmd == "1008_20170623_dt_3"
-            || pkt.cmd.starts_with("1008_20170623_dt_")
-        {
+        // A progress push can carry the value of just one task (e.g. 1 hunt).
+        // Never replace the daily total with that value or another activity's score.
+        if pkt.ext == "TimelinessActExtension" {
             if let Some(obj) = payload {
-                if self.apply_daily_active_packet(obj) {
+                let total = match pkt.cmd.as_str() {
+                    "1008_20170623_dt_0" => self.apply_daily_active_packet(obj),
+                    "1008_20170623_dt_3" => {
+                        if let Some(n) = read_u32(obj, &["active_daily_points", "activePoints", "active_points"]) {
+                            self.snapshot.active_daily_points = Some(n);
+                            true
+                        } else { false }
+                    }
+                    _ => false,
+                };
+                if total {
                     return WorldUpdateKind::DailyActive;
                 }
             }
@@ -1179,6 +1202,49 @@ impl WorldStateStore {
         self.insert_material(name, quantity);
     }
 
+    // MaterialClient.loadAllUserMaterialData returns a map of material types to
+    // absolute balances. AmountUpdateService applies 3_0.l[].n as signed deltas.
+    fn apply_material_data(&mut self, obj: &Map<String, Value>, delta: bool) -> bool {
+        let mut touched = false;
+        let mut rows = std::collections::BTreeMap::new();
+        for (field, data) in obj {
+            let Some(list) = data.as_array() else { continue };
+            let kind = if delta {
+                if field != "l" { continue; }
+                obj.get("t").and_then(material_integer).and_then(|v| u32::try_from(v).ok())
+            } else {
+                field.parse::<u32>().ok()
+            };
+            let Some(kind) = kind else { continue };
+            for row in list {
+                let Some(id) = material_integer(&row["i"]).and_then(|v| u32::try_from(v).ok()) else { continue };
+                let Some((label, _)) = lookup_mypura_item(kind, id) else { continue };
+                let Some(n) = material_integer(&row["n"]) else { continue };
+                if !delta && n < 0 { continue; }
+                let name = match label {
+                    "精灵专属元魂" | "精灵专属精华" | "专属源兽" | "红色星神" => format!("{label} #{id}"),
+                    _ => label.to_owned(),
+                };
+                let entry = rows.entry(name).or_insert((0_i64, kind, id));
+                let Some(sum) = entry.0.checked_add(n) else { return false };
+                entry.0 = sum;
+            }
+        }
+        for (name, (n, kind, id)) in rows {
+            let amount = if delta {
+                let Some(&prev) = self.snapshot.materials.get(&name) else { continue };
+                prev.checked_add_signed(n)
+            } else {
+                u64::try_from(n).ok()
+            };
+            let Some(amount) = amount else { continue };
+            if (kind, id) == (8, 1) { self.snapshot.player.coins = Some(amount); }
+            self.record_inventory("materials", name, amount);
+            touched = true;
+        }
+        touched
+    }
+
     fn harvest_materials_fields(&mut self, obj: &Map<String, Value>) -> bool {
         let mut changed = false;
 
@@ -1212,6 +1278,13 @@ impl WorldStateStore {
 
         changed
     }
+}
+
+fn material_integer(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok()).or_else(|| {
+        let f = v.as_f64()?;
+        (f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0).then_some(f as i64)
+    })
 }
 
 fn material_row(row: &Map<String, Value>) -> Option<(String, u64, Option<u32>)> {
@@ -1684,6 +1757,68 @@ mod inventory_tests {
     use serde_json::json;
     fn pkt(ext:&str,cmd:&str,params:Value) -> XtPacket {
         XtPacket{ext:ext.into(),cmd:cmd.into(),direction:PacketDirection::Inbound,room_id:None,params,timestamp_ms:500,raw_preview:String::new()}
+    }
+
+    #[test]
+    fn daily_total_survives_single_task_updates_and_other_events() {
+        let mut world = WorldStateStore::new();
+        for (cmd, body) in [
+            ("1008_20170623_dt_0", json!({"av":45})),
+            ("1008_20170623_dt_3", json!({"val":1,"av":1,"active":1})),
+            ("1008_20260313_es_0", json!({"score":99})),
+        ] {
+            world.observe_packet(&pkt("TimelinessActExtension", cmd, body));
+            assert_eq!(world.snapshot.active_daily_points, Some(45));
+        }
+    }
+
+    #[test]
+    fn official_material_snapshot_and_signed_pushes_are_distinct() {
+        let mut world = WorldStateStore::new();
+        let snapshot = pkt("MaterialExtension", "3_11", json!([{
+            "8": [{"i": 1.0, "n": 1200.0}],
+            "138": [{"i": "90", "n": "100"}],
+            "4": [{"i": 1390, "n": 5}, {"i": 1391, "n": 2}],
+            "1": [{"id": 7}]
+        }]));
+        world.observe_packet(&snapshot);
+        assert_eq!(world.snapshot.player.coins, Some(1200));
+        assert_eq!(world.snapshot.materials["微灵星元"], 100);
+        assert_eq!(world.snapshot.materials["精灵专属元魂 #1390"], 5);
+        assert_eq!(world.snapshot.materials["精灵专属元魂 #1391"], 2);
+        assert!(world.snapshot.material_changes.is_empty());
+        for (kind, id, change) in [(8, 1, -150), (138, 90, 30)] {
+            let mut push = pkt("MaterialExtension", "3_0", json!({
+                "c": 0, "t": kind, "l": [{"i": id, "n": change}]
+            }));
+            push.timestamp_ms += 1;
+            world.observe_packet(&push);
+        }
+        world.observe_packet(&snapshot); // delayed old snapshot
+        assert_eq!(world.snapshot.player.coins, Some(1050));
+        assert_eq!(world.snapshot.materials["金币"], 1050);
+        assert_eq!(world.snapshot.materials["微灵星元"], 130);
+        assert_eq!(world.snapshot.material_changes.len(), 2);
+        assert_eq!(world.snapshot.material_changes[0].delta, -150);
+        assert_eq!(world.snapshot.material_changes[1].delta, 30);
+    }
+
+    #[test]
+    fn official_material_push_requires_known_balance_and_valid_data() {
+        let mut world = WorldStateStore::new();
+        world.observe_packet(&pkt("MaterialExtension", "3_0", json!({"t":8,"l":[{"i":1,"n":30}]})));
+        assert!(world.snapshot.materials.is_empty());
+        world.observe_packet(&pkt("MaterialExtension", "3_11", json!({"8":[{"i":1,"n":50}]})));
+        for row in [
+            json!({"l":[{"i":1,"n":10}]}),
+            json!({"t":8,"l":[{"i":1,"n":-150}]}),
+            json!({"t":8,"l":[{"i":1,"n":1.2}]}),
+            json!({"t":8,"l":[{"i":1,"n":1}],"ok":false}),
+        ] {
+            world.observe_packet(&pkt("MaterialExtension", "3_0", row));
+        }
+        assert_eq!(world.snapshot.player.coins, Some(50));
+        assert!(world.snapshot.material_changes.is_empty());
     }
 
     #[test]

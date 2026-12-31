@@ -3,7 +3,7 @@
 use aoqi_protocol::{
     RankedGoal, SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
 };
-use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{Button, CornerRadius, DragValue, Frame, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::state::{ActivitySubTab, UiAction, UiState, UiViewData};
 use crate::theme::ThemePalette;
@@ -297,28 +297,14 @@ fn draw_special_activities(
 
     // 4. 星神猎取 + 聊天红包监听
     card(ui, palette, Some("星神猎取 · 聊天红包"), None, |ui| {
-        Grid::new("aoqi_star_hunt_grid")
-            .num_columns(2)
-            .spacing(Vec2::new(6.0, 4.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("金币参数").size(11.0).color(palette.text_secondary));
-                ui.add(DragValue::new(&mut state.star_hunt_gold_limit).range(0..=999_999_999));
-                ui.end_row();
-                ui.label(RichText::new("目标编号").size(11.0).color(palette.text_secondary));
-                ui.add(DragValue::new(&mut state.star_hunt_stop_id).range(0..=999_999));
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        ui.colored_label(palette.warning, "只提交一次请求。尚未确认服务器是否执行金币上限或按编号停止。");
-        ui.horizontal_wrapped(|ui| {
-            let ready = view.automation.socket_connected && state.star_hunt_gold_limit > 0 && state.star_hunt_stop_id > 0;
-            if ui.add_enabled_ui(ready, |ui| primary_button(ui, palette, "提交猎星请求").clicked()).inner {
-                actions.push(UiAction::RequestStarHunt {
-                    gold_limit: state.star_hunt_gold_limit,
-                    stop_id: state.star_hunt_stop_id,
-                });
-            }
-        });
+        ui.label("先在游戏内打开养成 → 星神。仅支持天之境界单次猎取，确认前会复核 150 金币价格。");
+        let ready = view.automation.socket_connected && !view.automation.daily.active;
+        if ui.add_enabled_ui(ready, |ui| primary_button(ui, palette, "核对单次猎星").clicked()).inner {
+            actions.push(UiAction::RequestStarHunt);
+        }
+        if !state.hunt_status.is_empty() {
+            ui.colored_label(palette.text_primary, &state.hunt_status);
+        }
         ui.label(RichText::new("本地提醒仅匹配聊天中的“红包”字样，不自动领取。").size(11.5).color(palette.text_secondary));
         ui.horizontal_wrapped(|ui| {
             let on=state.red_packet_listening;

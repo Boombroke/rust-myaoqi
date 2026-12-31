@@ -453,7 +453,7 @@ impl ClientRuntime {
                 self.mark_tool_window_dirty();
             }
             UiAction::RefreshResources => {
-                self.submit_action("材料", "MaterialExtension", "3_0", json!({}));
+                self.submit_action("材料", "MaterialExtension", "3_11", json!({}));
                 self.submit_action("背包", "PJXExtension", "2_1_10", json!({}));
             }
             UiAction::ExportResourceLogsCsv => {
@@ -924,11 +924,10 @@ impl ClientRuntime {
             },
             UiAction::RequestRankedMatch(limit, goal) => self.begin_ranked(limit, goal),
             UiAction::StopRanked => self.end_ranked("停止自动操作，进行中的匹配请在游戏内接管"),
-            UiAction::RequestStarHunt {gold_limit,stop_id} => {
-                if gold_limit == 0 || stop_id == 0 {
-                    self.show_toast("请同时填写金币上限和目标编号".into());
-                } else if self.confirm_cost(&format!("提交一次猎星请求，金币参数 {gold_limit}，目标编号 {stop_id}。服务端限制尚未确认，是否继续？")) {
-                    self.submit_action("猎星请求","StarGodExtension","star_hunt_start",json!({"gold_limit":gold_limit,"stop_id":stop_id}));
+            UiAction::RequestStarHunt => {
+                if let Err(reason) = self.run_single_hunt(false) {
+                    self.ui_app.state.hunt_status = reason.to_string();
+                    self.show_toast(reason.to_string());
                 }
             }
             UiAction::ToggleRedPacketListen(start) => {
@@ -1654,6 +1653,26 @@ impl ClientRuntime {
                         }
                     } else {
                         self.hub.fail_live_daily("缺少确认步骤，未发送。");
+                    }
+                }
+                DailyStepAction::InvokeBridge { command, .. } if command == "hunt_once" => {
+                    if let Err(reason) = self.run_single_hunt(true) {
+                        self.daily_event_deadline = None;
+                        self.hub.fail_live_daily(format!("猎星已停止。{reason}"));
+                    }
+                }
+                DailyStepAction::InvokeBridge { command, .. } if command == "league_sign_once" => {
+                    if let Some(timeout_ms) = self.hub.arm_daily_reply() {
+                        self.daily_event_deadline = Some(now + Duration::from_millis(timeout_ms));
+                        let result = self.engine.as_ref().filter(|e| e.has_active_socket())
+                            .ok_or_else(|| anyhow::anyhow!("服务器未连接"))
+                            .and_then(|e| e.league_sign_once());
+                        if let Err(err) = result {
+                            self.daily_event_deadline = None;
+                            self.hub.fail_live_daily(format!("未执行联盟报到。{err}"));
+                        }
+                    } else {
+                        self.hub.fail_live_daily("缺少联盟报到确认步骤，未执行。");
                     }
                 }
                 DailyStepAction::InvokeBridge { .. } => {

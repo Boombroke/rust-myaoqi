@@ -50,6 +50,12 @@ impl QueueDirective {
         let cmd = cmd.trim();
         ext.eq_ignore_ascii_case("RideExtension") || cmd.starts_with("129_") || cmd == "2_45_0"
             || cmd.starts_with("16_6_") || cmd == "rank_match_start"
+            || matches!(cmd, "2_4_B" | "2_4_N" | "2_4_T")
+            || matches!(cmd, "1015_1_2" | "1015_1_3" | "1015_1_4" | "1015_2_M")
+            // Retired cultivation commands still exist in older recordings.
+            || cmd.eq_ignore_ascii_case("cultivation_shop_info")
+            || cmd.eq_ignore_ascii_case("cultivation_shop_buy")
+            || cmd.starts_with("1008_20260313_es_")
             || matches!(cmd, "ride_charge" | "ride_list" | "buy_clothes" | "2_2_10" | "2_2_11"
                 | "2_1_11" | "2_1_12" | "2_1_16" | "2_1_17" | "2_1_18" | "2_1_O" | "2_1_P" | "1022_1" | "star_hunt_start" | "beast_convert" | "beast_hunt_5"
                 | "beast_hunt_50")

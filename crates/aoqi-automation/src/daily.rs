@@ -34,6 +34,39 @@ fn rejected_fields(obj: &Map<String, Value>) -> bool {
     }) || obj.get("code").is_some_and(|v| v != 0 && v != "0")
 }
 
+/// Sgsv3Model expects the refreshed mask and either a drop or experience.
+/// A generic success flag, or the mask on its own, cannot confirm a paid hunt.
+pub fn hunt_confirmed(obj: &Map<String, Value>) -> bool {
+    let has_result = |key: &str| match obj.get(key) {
+        Some(Value::Array(values)) => !values.is_empty(),
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    };
+    !is_rejected(obj)
+        && !has_server_error(obj)
+        && obj.get("sgms").is_some_and(Value::is_number)
+        && ((has_result("pisa") && has_result("pisan"))
+            || obj.get("exp").and_then(Value::as_f64).is_some_and(|exp| exp > 0.0))
+}
+
+fn has_server_error(obj: &Map<String, Value>) -> bool {
+    std::iter::once(obj)
+        .chain(["task", "data", "info"].iter().filter_map(|key| obj.get(*key)?.as_object()))
+        .any(|source| source.contains_key("$"))
+}
+
+// The league camp has its own attendance flag. General daily sign-in (39_0)
+// and the entrance marquee (1015_2_M) are unrelated.
+fn league_signed(obj: &Map<String, Value>) -> Option<bool> {
+    match obj.get("ihs")? {
+        Value::Bool(value) => Some(*value),
+        value if value == 1 || value == "1" => Some(true),
+        value if value == 0 || value == "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// A read response can carry data without an explicit success flag. For writes
 /// keep waiting unless the server has explicitly confirmed the operation.
 fn confirmed(cmd: &str, obj: &Map<String, Value>) -> bool {
@@ -41,6 +74,9 @@ fn confirmed(cmd: &str, obj: &Map<String, Value>) -> bool {
         .iter()
         .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true));
     match cmd {
+        "2_4_B" => hunt_confirmed(obj),
+        "1015_1_1" => league_signed(obj).is_some(),
+        "1015_1_2" => obj.get("sv").and_then(Value::as_array).is_some_and(|sv| !sv.is_empty()),
         "6_0" => ["tasks", "tl", "list", "data"]
             .iter()
             .any(|k| obj.get(*k).is_some_and(Value::is_array)),
@@ -112,6 +148,22 @@ pub enum DailyStepAction {
     DelayMs(u64),
 }
 
+impl DailyStepAction {
+    /// The native hunt button sends the request through the game itself.
+    fn reply_route(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::SendXt { ext, cmd, .. } => Some((ext, cmd)),
+            Self::InvokeBridge { command, .. } if command == "hunt_once" => {
+                Some(("UserExtension", "2_4_B"))
+            }
+            Self::InvokeBridge { command, .. } if command == "league_sign_once" => {
+                Some(("LeagueExtension", "1015_1_2"))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PlannedStep {
     idempotency_key: String,
@@ -134,8 +186,7 @@ struct InFlightStep {
     action: DailyStepAction,
 }
 
-/// Deterministic, idempotent state machine executing the 19-item MyPura 2.0.1
-/// daily preset against official Aoqi extensions.
+/// Daily preset state machine for protocol and in-game actions.
 #[derive(Debug, Default)]
 pub struct DailyEngine {
     active: bool,
@@ -310,12 +361,7 @@ impl DailyEngine {
     /// Arm before handing the request to the VM, so even an immediate reply
     /// cannot fall in the gap between sending and polling the next UI frame.
     pub(crate) fn arm_reply(&mut self, now_ms: u64) -> Option<u64> {
-        if !matches!(
-            self.in_flight_action(),
-            Some((_, DailyStepAction::SendXt { .. }))
-        ) {
-            return None;
-        }
+        self.in_flight_action()?.1.reply_route()?;
         self.sent_at_ms = now_ms;
         self.on_action_result(true, "准备发送".into());
         match self.next_action()? {
@@ -353,11 +399,11 @@ impl DailyEngine {
             return false;
         };
         let item = &self.plan[flight.item_index];
-        let Some(DailyStepAction::SendXt { ext, cmd, .. }) = flight
+        let Some((ext, cmd)) = flight
             .step_index
             .checked_sub(1)
             .and_then(|i| item.steps.get(i))
-            .map(|s| &s.action)
+            .and_then(|s| s.action.reply_route())
         else {
             return false;
         };
@@ -365,7 +411,7 @@ impl DailyEngine {
             || pkt.timestamp_ms < self.sent_at_ms
             || (self.sent_at_ms > 0
                 && pkt.timestamp_ms >= self.sent_at_ms.saturating_add(*timeout_ms))
-            || pkt.ext != *ext
+            || pkt.ext != ext
             || expected_cmd.is_empty()
         {
             return false;
@@ -374,7 +420,9 @@ impl DailyEngine {
             return false;
         };
         let unsigned = pkt.cmd == "39_0" && sign_in_confirmed(obj) == Some(false);
-        if (is_rejected(obj) || unsigned) && (pkt.cmd == *cmd || pkt.cmd == *expected_cmd) {
+        let server_error = matches!(pkt.cmd.as_str(), "2_4_B" | "1015_1_1" | "1015_1_2")
+            && has_server_error(obj);
+        if (is_rejected(obj) || unsigned || server_error) && (pkt.cmd == cmd || pkt.cmd == *expected_cmd) {
             self.stop_unconfirmed(format!(
                 "服务器未确认 {}/{}，已停止，请核对游戏内状态",
                 pkt.ext, pkt.cmd
@@ -384,12 +432,26 @@ impl DailyEngine {
         if pkt.cmd != *expected_cmd || !confirmed(expected_cmd, obj) {
             return false;
         }
-        let msg = format!(
-            "{} 收到服务器确认 {}/{}（精确匹配）",
-            item.item.label_zh(),
-            pkt.ext,
-            pkt.cmd
-        );
+        if item.item == DailyItemId::Sign && pkt.cmd == "1015_1_1" {
+            let signed = league_signed(obj) == Some(true);
+            if flight.step_index == 1 && signed {
+                // Finish the query as the last step. No click, call or prize action.
+                let planned = &mut self.plan[flight.item_index];
+                planned.steps.truncate(2);
+                planned.progress.total_steps = 2;
+                self.on_action_result(true, "联盟今日已报到，跳过重复操作".into());
+                return true;
+            }
+            if flight.step_index > 1 && !signed {
+                self.stop_unconfirmed("联盟报到复查未通过，已停止，未重复点击".into());
+                return true;
+            }
+        }
+        let msg = match (item.item, pkt.cmd.as_str()) {
+            (DailyItemId::Sign, "1015_1_1") if flight.step_index > 1 => "联盟报到已完成，已复查今日状态".into(),
+            (DailyItemId::Hunt, "2_4_B") => "天之境界已猎取一次，详情见资源变动日志".into(),
+            _ => format!("{} 收到服务器确认 {}/{}（精确匹配）", item.item.label_zh(), pkt.ext, pkt.cmd),
+        };
         self.on_action_result(true, msg);
         true
     }
@@ -399,10 +461,16 @@ impl DailyEngine {
     /// - On `ok == true`: records the step's idempotency key, advances to the
     ///   next step (or marks the item `Succeeded` and records its item-level
     ///   idempotency key).
-    /// - On `ok == false`: retries the failed step up to [`MAX_DAILY_STEP_RETRIES`]
+    /// - On `ok == false`: stops a paid hunt immediately. For other items,
+    ///   retries the failed step up to [`MAX_DAILY_STEP_RETRIES`]
     ///   (2) times; once retries are exhausted, marks the item `Failed` and
     ///   advances safely to the next pending item.
     pub fn on_action_result(&mut self, ok: bool, msg: String) {
+        // A failed bridge call may already have consumed coins. Never replay it.
+        if !ok && matches!(self.in_flight_action(), Some((DailyItemId::Hunt | DailyItemId::Sign, _))) {
+            self.stop_unconfirmed(msg);
+            return;
+        }
         let Some(flight) = self.in_flight.take() else {
             return;
         };
@@ -585,6 +653,12 @@ impl DailyEngine {
 fn describe_action_zh(action: &DailyStepAction) -> String {
     match action {
         DailyStepAction::SendXt { ext, cmd, .. } => format!("发送协议 {ext}/{cmd}"),
+        DailyStepAction::InvokeBridge { command, .. } if command == "hunt_once" => {
+            "等待确认天之境界单次猎取，消耗 150 金币".into()
+        }
+        DailyStepAction::InvokeBridge { command, .. } if command == "league_sign_once" => {
+            "请打开联盟的报到营地，保持报到按钮可见".into()
+        }
         DailyStepAction::InvokeBridge { command, .. } => format!("触发桥接 {command}"),
         DailyStepAction::WaitEvent { expected_cmd, .. } => format!("等待回包 {expected_cmd}"),
         DailyStepAction::DelayMs(ms) => format!("冷却等待 {ms}ms"),
@@ -631,29 +705,28 @@ fn plan_actions(item: DailyItemId, preset: &DailyPresetConfig) -> Vec<DailyStepA
         DailyItemId::Sign => vec![
             DailyStepAction::SendXt {
                 ext: "LeagueExtension".to_owned(),
-                cmd: "1015_2A".to_owned(),
+                cmd: "1015_1_1".to_owned(),
                 params: json!({}),
             },
             DailyStepAction::WaitEvent {
-                expected_cmd: "1015_2A".to_owned(),
+                expected_cmd: "1015_1_1".to_owned(),
+                timeout_ms: 5_000,
+            },
+            DailyStepAction::InvokeBridge {
+                command: "league_sign_once".into(),
+                args: json!({}),
+            },
+            DailyStepAction::WaitEvent {
+                expected_cmd: "1015_1_2".to_owned(),
                 timeout_ms: 5_000,
             },
             DailyStepAction::SendXt {
                 ext: "LeagueExtension".to_owned(),
-                cmd: "1015_2_M".to_owned(),
+                cmd: "1015_1_1".to_owned(),
                 params: json!({}),
             },
             DailyStepAction::WaitEvent {
-                expected_cmd: "1015_2_M".to_owned(),
-                timeout_ms: 5_000,
-            },
-            DailyStepAction::SendXt {
-                ext: "SignInExtension".to_owned(),
-                cmd: "39_0".to_owned(),
-                params: json!({}),
-            },
-            DailyStepAction::WaitEvent {
-                expected_cmd: "39_0".to_owned(),
+                expected_cmd: "1015_1_1".to_owned(),
                 timeout_ms: 5_000,
             },
         ],
@@ -880,25 +953,14 @@ fn plan_actions(item: DailyItemId, preset: &DailyPresetConfig) -> Vec<DailyStepA
             DailyStepAction::DelayMs(300),
         ],
         DailyItemId::Hunt => vec![
-            DailyStepAction::SendXt {
-                ext: "TaskExtension".to_owned(),
-                cmd: "6_0".to_owned(),
-                params: json!({ "count": count, "mine": preset.mine }),
+            DailyStepAction::InvokeBridge {
+                command: "hunt_once".into(),
+                args: json!({}),
             },
             DailyStepAction::WaitEvent {
-                expected_cmd: "6_0".to_owned(),
-                timeout_ms: 5_000,
+                expected_cmd: "2_4_B".into(),
+                timeout_ms: 6_000,
             },
-            DailyStepAction::SendXt {
-                ext: "ChallengeExtensionV2".to_owned(),
-                cmd: "1024_0".to_owned(),
-                params: json!({ "mode": "star_hunt", "count": count }),
-            },
-            DailyStepAction::WaitEvent {
-                expected_cmd: "1024_0".to_owned(),
-                timeout_ms: 5_000,
-            },
-            DailyStepAction::DelayMs(300),
         ],
         DailyItemId::FossilGet => vec![
             DailyStepAction::SendXt {
