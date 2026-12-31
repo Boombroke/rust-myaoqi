@@ -705,6 +705,16 @@ mod tests {
             assert!(!out.stage_hovered);
         }
 
+        app.state.login_backdrop = Some(TextureId::User(8));
+        fx.login_phase = LoginPhase::Requested;
+        let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));
+        let stage = out.stage_rect.unwrap();
+        assert!(out.stage_overlay_rects.iter().any(|r| r.contains(stage.center())));
+        let point = stage.center_bottom() - Vec2::new(60., stage.height() * 0.21);
+        let out = fx.run_frame(&ctx, &mut app, click_at(point, 1152., 710.));
+        assert!(matches!(out.actions.as_slice(), [UiAction::OpenWebLogin(Some(_))]));
+        assert!(!out.stage_hovered);
+
         // Re-authentication must not replace a running game with the full welcome view.
         fx.world.player.logged_in = true;
         fx.login_phase = LoginPhase::Requested;
@@ -1253,8 +1263,8 @@ mod tests {
     #[test]
     fn lineup_and_ride_controls_emit_only_requested_actions() {
         for (tab, label, expected) in [
-            (PanelTab::Queue, "已耗尽 · 补 1 次", UiAction::ChargeRide { ride_id: 77, count: 1 }),
-            (PanelTab::Other, "补 2 次", UiAction::ChargeRide { ride_id: 77, count: 2 }),
+            (PanelTab::Queue, "已耗尽 · 补 1 份", UiAction::ChargeRide { ride_id: 77, count: 1 }),
+            (PanelTab::Other, "补 2 份", UiAction::ChargeRide { ride_id: 77, count: 2 }),
             (PanelTab::Battle, "记录进化前阵容", UiAction::RecordBeforeEvolution),
             (PanelTab::Battle, "读取并核对变化", UiAction::CompareAfterEvolution),
         ] {
@@ -1264,7 +1274,11 @@ mod tests {
             fx.settings.display.panel_tab = tab;
             fx.automation.queue.state = QueueRunState::Failed;
             fx.automation.queue.ride_id = Some(77);
-            fx.world.rides.insert(77, if tab == PanelTab::Queue { 0 } else { 498 });
+            fx.world.rides.insert(77, if tab == PanelTab::Queue { 0 } else { 480 });
+            std::sync::Arc::make_mut(&mut fx.world.ride_stock).materials.insert(77, 2);
+            std::sync::Arc::make_mut(&mut fx.world.ride_recipes).insert(2, aoqi_protocol::ride::Recipe {
+                mount: 2, title: "灵骑".into(), exp: 200_000, material: 1, cards: 1, battles: 10, ceiling: 500,
+            });
             fx.world.rides_observed_ms = aoqi_telemetry::unix_millis();
             app.state.ride_selected_id = 77;
             app.state.detached_control_window = true;

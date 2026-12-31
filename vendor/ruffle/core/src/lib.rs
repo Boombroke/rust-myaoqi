@@ -60,7 +60,7 @@ pub mod external;
 pub mod i18n;
 pub mod stub;
 
-pub use avm2::function::{drain_aoqi_recorded_xts, set_aoqi_record_outbound_xt};
+pub use avm2::function::{drain_aoqi_recorded_xts, set_aoqi_record_outbound_xt, watch_aoqi_evolution};
 pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;

@@ -179,6 +179,8 @@ pub struct QueueConfig {
     pub warned: bool,
     /// Check before each run. Spending always needs a separate confirmation.
     pub auto_ride_charge: bool,
+    /// Optional ceiling in material batches. The queue still requires a fresh per-run confirmation.
+    pub ride_refill_limit: u32,
     /// Zero is intentionally unconfigured for imported presets.
     pub ride_id: u32,
     /// 医院回血 (`hospital`)
@@ -207,6 +209,7 @@ impl Default for QueueConfig {
             speak: false,
             warned: false,
             auto_ride_charge: false,
+            ride_refill_limit: 0,
             ride_id: 0,
             hospital_heal: false,
             suicide_interval_ms: 800,

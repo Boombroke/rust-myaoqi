@@ -146,6 +146,8 @@ pub struct GameSettings {
     pub model_battle: bool,
     pub model_bag: bool,
     pub backpack_hd: bool,
+    /// A separate, opt-in file. Imported launcher card artwork never enables this.
+    pub battle_scene_path: String,
     pub ranking: i32,
     pub card_surface: i32,
     pub user_skin: i32,
@@ -181,6 +183,7 @@ impl Default for GameSettings {
             model_battle: false,
             model_bag: false,
             backpack_hd: false,
+            battle_scene_path: String::new(),
             ranking: 0,
             card_surface: 0,
             user_skin: 0,

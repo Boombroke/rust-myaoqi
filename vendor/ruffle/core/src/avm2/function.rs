@@ -13,10 +13,13 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem::DropGuard;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-static AOQI_RECORD_OUTBOUND_XT: AtomicBool = AtomicBool::new(false);
+const RECORD_OFF: u8 = 0;
+const RECORD_QUEUE: u8 = 1;
+const RECORD_EVOLUTION: u8 = 2;
+static AOQI_RECORD_OUTBOUND_XT: AtomicU8 = AtomicU8::new(RECORD_OFF);
 static AOQI_RECORDED_XTS: OnceLock<Mutex<VecDeque<(String, String, crate::external::Value)>>> =
     OnceLock::new();
 
@@ -24,7 +27,7 @@ static AOQI_RECORDED_XTS: OnceLock<Mutex<VecDeque<(String, String, crate::extern
 /// `SocketClient.sendXtMessage(xtName, cmd, paramObj)` calls (used for
 /// MyPura-compatible "录制常规 / 录制重置" protocol recording before FlasCC encryption).
 pub fn set_aoqi_record_outbound_xt(enabled: bool) {
-    AOQI_RECORD_OUTBOUND_XT.store(enabled, Ordering::Relaxed);
+    AOQI_RECORD_OUTBOUND_XT.store(if enabled { RECORD_QUEUE } else { RECORD_OFF }, Ordering::Relaxed);
     if !enabled {
         if let Some(q) = AOQI_RECORDED_XTS.get() {
             if let Ok(mut guard) = q.lock() {
@@ -32,6 +35,13 @@ pub fn set_aoqi_record_outbound_xt(enabled: bool) {
             }
         }
     }
+}
+
+/// During an explicit evolution watch, other traffic never enters the recorder.
+/// The caller uses set_aoqi_record_outbound_xt(false) to disarm and flush it.
+pub fn watch_aoqi_evolution() {
+    set_aoqi_record_outbound_xt(false);
+    AOQI_RECORD_OUTBOUND_XT.store(RECORD_EVOLUTION, Ordering::Relaxed);
 }
 
 /// Drains all intercepted plaintext outbound `sendXtMessage` calls since the last drain.
@@ -388,24 +398,52 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            // Zero-overhead live outbound Xt recorder: branch-predicted false 100% of the time
-            // unless user explicitly activates "录制常规 / 录制重置" in the Queue panel.
-            if AOQI_RECORD_OUTBOUND_XT.load(Ordering::Relaxed) && user_arguments.len() >= 2 {
+            // Track only the two native qualifying panels as they register
+            // their controls. No global player state or retained AVM2 roots.
+            if user_arguments.len() >= 2
+                && let Value::String(key) = user_arguments.get_at(0)
+                && (*key == *b"btnStartMatch" || *key == *b"btnReady")
+                && let Some(panel) = receiver.as_object()
+                && method.bound_class().is_some_and(|c| *c.name().local_name() == *b"AQGPanel")
+            {
+                use crate::avm2::TObject;
+                let name = panel.instance_class().name();
+                if let Some(ns) = name.namespace().as_uri_opt() {
+                    if *name.local_name() == *b"QCMainPanel"
+                        && *ns == *b"mmo.qualifyingcompetition.view.panel"
+                    {
+                        activation.context.avm2.ranked_panels[0] = Some(panel.downgrade());
+                    } else if *name.local_name() == *b"QCFightPanel"
+                        && *ns == *b"mmo.qualifyingcompetition.view.panel.fight"
+                    {
+                        activation.context.avm2.ranked_panels[1] = Some(panel.downgrade());
+                    }
+                }
+            }
+
+            // Check the evolution command before scanning traits or converting arguments.
+            let record_mode = AOQI_RECORD_OUTBOUND_XT.load(Ordering::Relaxed);
+            if record_mode != RECORD_OFF && user_arguments.len() >= 2
+                && (record_mode == RECORD_QUEUE || matches!(user_arguments.get_at(1), Value::String(s) if *s == *b"1022_1"))
+            {
                 let is_send_xt = method.bound_class().is_some_and(|cls| {
                     let cls_name = cls.name().local_name();
-                    (*cls_name == *b"SocketClient" || *cls_name == *b"SmartFoxClient")
+                    (*cls_name == *b"SocketClient" || (record_mode == RECORD_QUEUE && *cls_name == *b"SmartFoxClient"))
                         && cls.traits().iter().any(|t| {
                             t.as_method().is_some_and(|tm| tm == method)
                                 && *t.name().local_name() == *b"sendXtMessage"
                         })
                 });
                 if is_send_xt {
-                    if let (Value::String(ext_s), Value::String(cmd_s)) =
-                        (user_arguments.get_at(0), user_arguments.get_at(1))
-                    {
-                        let ext_str = ext_s.to_utf8_lossy().into_owned();
+                    if let Value::String(cmd_s) = user_arguments.get_at(1) {
+                        // SocketClient can resolve the extension from a numeric
+                        // command even when the caller supplies null or "".
+                        let ext_str = match user_arguments.get_at(0) {
+                            Value::String(s) => s.to_utf8_lossy().into_owned(),
+                            _ => String::new(),
+                        };
                         let cmd_str = cmd_s.to_utf8_lossy().into_owned();
-                        if !ext_str.is_empty() && !cmd_str.is_empty() {
+                        if (record_mode == RECORD_EVOLUTION || !ext_str.is_empty()) && !cmd_str.is_empty() {
                             let param_val = if user_arguments.len() >= 3 {
                                 crate::external::Value::from_avm2(
                                     &mut activation,

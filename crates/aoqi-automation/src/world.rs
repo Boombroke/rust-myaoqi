@@ -91,6 +91,8 @@ impl WorldStateStore {
     pub(crate) fn discard_rides(&mut self, timestamp_ms: u64) {
         self.ride_watermark_ms = self.ride_watermark_ms.max(timestamp_ms);
         self.snapshot.rides.clear();
+        self.snapshot.ride_stock = Default::default();
+        self.snapshot.ride_exp = None;
         self.snapshot.rides_observed_ms = 0;
     }
 
@@ -112,8 +114,12 @@ impl WorldStateStore {
         self.snapshot.recent_ride_balance(id, now)
     }
 
-    pub(crate) fn consume_ride_quote(&mut self, id: u32, count: u32, before: u32, now: u64) -> bool {
-        if self.ride_balance(id, now) != Some(before) || count == 0 || count > 500 - before {
+    pub(crate) fn set_ride_recipes(&mut self, recipes: std::sync::Arc<std::collections::BTreeMap<u32, aoqi_protocol::ride::Recipe>>) {
+        self.snapshot.ride_recipes = recipes;
+    }
+
+    pub(crate) fn consume_ride_order(&mut self, order: &aoqi_protocol::ride::Order, now: u64) -> bool {
+        if self.snapshot.ride_order(order.id, order.units, now).as_ref() != Ok(order) {
             return false;
         }
         self.discard_rides(now);
@@ -143,8 +149,33 @@ impl WorldStateStore {
             self.lineup_watermark_ms = pkt.timestamp_ms;
         }
 
-        if pkt.cmd == "1019_1_0" || (pkt.ext == "RideExtension" && pkt.cmd == "ride_charge") {
+        if pkt.cmd == "1019_1_0" || (pkt.ext == "RideExtension" && matches!(pkt.cmd.as_str(),
+            "ride_charge" | "129_A" | "129_D" | "129_E" | "129_1_4" | "129_1_5")) {
             self.discard_rides(pkt.timestamp_ms);
+        }
+        if pkt.ext == "PJXExtension" && pkt.cmd == "2_45_0" {
+            if pkt.timestamp_ms == 0 || self.snapshot.ride_exp.is_some_and(|(_, ts)| ts >= pkt.timestamp_ms) {
+                return WorldUpdateKind::Ignored;
+            }
+            self.snapshot.ride_exp = payload.filter(|obj| ride_success(obj))
+                .and_then(|obj| ride_number(obj, "exp"))
+                .map(|value| (value, pkt.timestamp_ms));
+            return WorldUpdateKind::InventoryOrPlayer;
+        }
+        if pkt.ext == "RideExtension" && pkt.cmd == "129_0" {
+            if pkt.timestamp_ms <= self.ride_watermark_ms {
+                return WorldUpdateKind::Ignored;
+            }
+            self.ride_watermark_ms = pkt.timestamp_ms;
+            self.snapshot.rides.clear();
+            self.snapshot.ride_stock = Default::default();
+            self.snapshot.rides_observed_ms = 0;
+            if let Some((rides, stock)) = payload.and_then(parse_ride_stock) {
+                self.snapshot.rides = rides;
+                self.snapshot.ride_stock = stock.into();
+                self.snapshot.rides_observed_ms = pkt.timestamp_ms;
+            }
+            return WorldUpdateKind::InventoryOrPlayer;
         }
         if pkt.cmd == "ride_list" {
             if pkt.ext != "RideExtension" || pkt.timestamp_ms <= self.ride_watermark_ms {
@@ -1008,7 +1039,11 @@ impl WorldStateStore {
         let wins = read_u32(source, &["wins", "winCount", "win_count"]);
         let season = read_u32(source, &["season", "seasonId", "season_id"]);
 
+        let label = read_string(source, &["rankName", "tierName", "danName", "gradeName"]);
+        let weekly = read_u32(source, &["weeklyActive", "weekActive", "weekMedal", "activeMedal"]);
         if rank.is_none()
+            && label.is_none()
+            && weekly.is_none()
             && score.is_none()
             && remaining_chances.is_none()
             && wins.is_none()
@@ -1038,10 +1073,10 @@ impl WorldStateStore {
         if let Some(v) = rank {
             self.insert_material("arena_rank".to_owned(), u64::from(v));
         }
-        if let Some(lbl) = read_string(source, &["rankName", "tierName", "danName", "gradeName"]) {
+        if let Some(lbl) = label {
             self.snapshot.arena_rank_label = Some(lbl);
         }
-        if let Some(wa) = read_u32(source, &["weeklyActive", "weekActive", "weekMedal", "activeMedal"]) {
+        if let Some(wa) = weekly {
             self.snapshot.arena_weekly_active = Some(wa);
         }
         if let Some(v) = score {
@@ -1201,7 +1236,7 @@ impl RareBeastMonitor {
         if pkt.direction != aoqi_protocol::PacketDirection::Inbound
             || !matches!((pkt.ext.as_str(), pkt.cmd.as_str()),
                 ("MaterialExtension", "3_0" | "3_1" | "3_2")
-                | ("UserExtension", "2_1_10") | ("SourceBeastExtension", "beast_list"))
+                | ("UserExtension" | "PJXExtension", "2_1_10") | ("SourceBeastExtension", "beast_list"))
         {
             return None;
         }
@@ -1264,6 +1299,49 @@ impl RareBeastMonitor {
         if more > 0 { gains.push(format!("另有 {more} 项")); }
         Some(gains.join("、"))
     }
+}
+
+// AMF3 uses doubles for balances and instance IDs above the signed 29-bit range.
+fn ride_number(obj: &Map<String, Value>, key: &str) -> Option<u64> {
+    let value = obj.get(key)?;
+    value_as_u64(value).or_else(|| {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
+    })
+}
+
+pub fn ride_success(obj: &Map<String, Value>) -> bool {
+    !crate::daily::is_rejected(obj)
+        && (!obj.contains_key("r") || ride_number(obj, "r") == Some(1))
+}
+
+fn parse_ride_stock(obj: &Map<String, Value>) -> Option<(std::collections::BTreeMap<u32, u32>, aoqi_protocol::ride::RideStock)> {
+    let list = obj.get("rc")?.as_array()?;
+    if !ride_success(obj) || list.len() > 32_768 {
+        return None;
+    }
+    let mut stock = aoqi_protocol::ride::RideStock::default();
+    let mut rides = std::collections::BTreeMap::new();
+    for row in list {
+        let row = row.as_object()?;
+        let field = |key| u32::try_from(ride_number(row, key)?).ok();
+        let id = field("i")?;
+        let material = field("c")?;
+        let balance = field("t")?;
+        if id == 0 || material == 0 || balance > 500 || stock.materials.insert(id, material).is_some() {
+            return None;
+        }
+        if field("lc") == Some(1) {
+            // Only show mounts in the active package, never the entire card warehouse.
+            rides.insert(id, balance);
+        } else if field("lc") == Some(0) && field("l") == Some(1)
+            && field("e") == Some(0) && balance == 0
+        {
+            stock.unused.entry(material).or_default().push(id);
+        }
+    }
+    for ids in stock.unused.values_mut() { ids.sort_unstable(); }
+    Some((rides, stock))
 }
 
 fn parse_ride_balances(obj: &Map<String, Value>) -> Option<std::collections::BTreeMap<u32, u32>> {
@@ -1644,18 +1722,59 @@ mod inventory_tests {
     }
 
     #[test]
-    fn ride_balance_cannot_be_replayed_or_spent_twice() {
+    fn ride_material_orders_validate_ownership_cost_and_readback() {
+        let mut world = WorldStateStore::new();
+        let recipe = aoqi_protocol::ride::Recipe {
+            mount: 2, title: "灵骑".into(), exp: 200_000, material: 1, cards: 1,
+            battles: 10, ceiling: 500,
+        };
+        world.set_ride_recipes(std::sync::Arc::new([(2, recipe)].into()));
+        let mut pool = pkt("PJXExtension", "2_45_0", json!({"exp":200000.0}));
+        let mut list = pkt("RideExtension", "129_0", json!({"r":1, "rc":[
+            {"c":2, "i":101.0, "t":0, "lc":1, "l":5},
+            {"c":1, "i":201, "t":0, "lc":0, "l":1, "e":10},
+            {"c":1, "i":202, "t":0, "lc":0, "l":1, "e":0},
+            {"c":1, "i":203, "t":0, "lc":1, "l":1, "e":0}
+        ]}));
+        world.observe_packet(&list);
+        assert!(world.snapshot.ride_order(101, 1, 501).is_err());
+        world.observe_packet(&pool);
+        assert!(world.snapshot.ride_order(101, 2, 501).is_err());
+        assert!(world.snapshot.ride_order(101, 1, 30_501).is_err());
+        assert!(world.snapshot.ride_order(2, 1, 501).is_err());
+        let order = world.snapshot.ride_order(101, 1, 501).unwrap();
+        assert_eq!(order.params(), json!({"i":101, "n":1, "rc":"202"}));
+        assert!(world.consume_ride_order(&order, 501));
+        assert!(!world.consume_ride_order(&order, 502));
+        pool.params = json!({"exp":0});
+        pool.timestamp_ms = 504;
+        list.timestamp_ms = 505;
+        list.params["rc"][0]["t"] = json!(10);
+        world.observe_packet(&pool);
+        world.observe_packet(&list);
+        assert!(!order.verified(&world.snapshot, 503, 506));
+        list.timestamp_ms = 507;
+        list.params["rc"].as_array_mut().unwrap().remove(2);
+        world.observe_packet(&list);
+        assert!(order.verified(&world.snapshot, 503, 508));
+        assert!(!order.verified(&world.snapshot, 505, 508));
+        list.params["r"] = json!(-3);
+        list.timestamp_ms = 509;
+        world.observe_packet(&list);
+        assert!(world.snapshot.rides.is_empty());
+    }
+
+    #[test]
+    fn legacy_ride_balance_is_read_only_and_requires_a_fresh_reply() {
         let mut world = WorldStateStore::new();
         let mut p = pkt("RideExtension", "ride_list", json!({"rides":[{"ride_id":77,"remaining":498}]}));
         world.observe_packet(&p);
         assert_eq!(world.ride_balance(77, 499), None);
         assert_eq!(world.ride_balance(77, 30_501), None);
-        assert!(!world.consume_ride_quote(77, 3, 498, 501));
-        assert!(!world.consume_ride_quote(77, 1, 97, 501));
-        assert!(!world.consume_ride_quote(78, 1, 498, 501));
-        assert!(world.consume_ride_quote(77, 2, 498, 501));
+        assert!(world.snapshot.ride_order(77, 1, 501).is_err());
+        world.discard_rides(501);
         world.observe_packet(&p);
-        assert!(!world.consume_ride_quote(77, 2, 498, 502));
+        assert!(world.snapshot.rides.is_empty());
         p.timestamp_ms = 504;
         p.direction = PacketDirection::Outbound;
         world.observe_packet(&p);

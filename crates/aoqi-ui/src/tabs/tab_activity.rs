@@ -1,7 +1,7 @@
 //! Activity catalog, single submissions and local chat notifications.
 
 use aoqi_protocol::{
-    check_ranked_fairplay_guard, SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
+    SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
 };
 use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
@@ -257,37 +257,27 @@ fn draw_special_activities(
 
     ui.add_space(6.0);
 
-    // 3. 排位脚本 (exact MyPura PVP fairplay guard!)
-    card(ui, palette, Some("单次排位匹配"), None, |ui| {
-        let rank_str = view
-            .world
-            .arena_rank_label
-            .as_deref()
-            .unwrap_or("待同步");
-        let weekly = view.world.arena_weekly_active;
+    card(ui, palette, Some("排位赛"), None, |ui| {
+        ui.label("先在游戏中打开排位主面板并设置守阵。每场自动匹配、准备，结算后复核累计场次。");
+        ui.weak("传说、王者、周活跃达到 100 或无法核对段位时停止。停止后不会自动退赛。");
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("当前段位：{rank_str}")).size(11.0).color(palette.text_primary));
-            ui.label(
-                RichText::new(format!(
-                    "本周活跃：{}",
-                    weekly.map_or_else(|| "待同步".to_owned(), |v| format!("{v}"))
-                ))
-                .size(11.0)
-                .color(palette.text_secondary),
-            );
-        });
-        let guard = check_ranked_fairplay_guard(view.world.arena_rank_label.as_deref(), weekly);
-        ui.label(
-            RichText::new("未同步段位与周活跃、段位含「传说」或周活跃达到 100 时，不能提交匹配。")
-                .size(10.0)
-                .color(palette.warning),
-        );
-        ui.add_space(3.0);
-        ui.add_enabled_ui(view.automation.socket_connected && guard.is_ok() && view.world.arena_rank_label.is_some() && weekly.is_some(), |ui| {
-            if secondary_button(ui, palette, "提交一次匹配").clicked() {
-                actions.push(UiAction::RequestRankedMatch);
+            if state.rank_active {
+                if danger_button(ui, palette, "停止连续排位").clicked() {
+                    actions.push(UiAction::StopRanked);
+                }
+            } else {
+                ui.label("最多");
+                ui.add(DragValue::new(&mut state.rank_limit).range(1..=10).suffix(" 场"));
+                ui.add_enabled_ui(view.automation.socket_connected, |ui| {
+                    if primary_button(ui, palette, "核对并开始").clicked() {
+                        actions.push(UiAction::RequestRankedMatch(state.rank_limit));
+                    }
+                });
             }
         });
+        if !state.rank_status.is_empty() {
+            ui.colored_label(palette.text_primary, &state.rank_status);
+        }
     });
     ui.add_space(6.0);
 

@@ -210,6 +210,7 @@ dependencies = [
  "futures",
  "image",
  "mimalloc",
+ "roxmltree",
  "ruffle_core",
  "ruffle_render",
  "ruffle_render_wgpu",

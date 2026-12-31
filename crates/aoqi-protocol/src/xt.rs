@@ -81,12 +81,12 @@ pub fn parse_xt_frame(
         let val: serde_json::Value = serde_json::from_str(trimmed)?;
         if let Some(obj) = val.as_object() {
             if let Some(b) = obj.get("b").and_then(|v| v.as_object()) {
-                let ext = b
-                    .get("x")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("xt")
-                    .to_owned();
-                let o = b.get("o").cloned().unwrap_or(serde_json::Value::Null);
+                // SmartFox uses b.p on requests and b.o on replies. Do not
+                // treat echoed request arguments as inbound result fields.
+                let o = match direction {
+                    PacketDirection::Outbound => b.get("p").or_else(|| b.get("o")),
+                    PacketDirection::Inbound => b.get("o"),
+                }.cloned().unwrap_or(serde_json::Value::Null);
                 let cmd = b
                     .get("c")
                     .and_then(|v| v.as_str())
@@ -94,6 +94,8 @@ pub fn parse_xt_frame(
                     .unwrap_or("unknown")
                     .to_owned();
                 let room_id = b.get("r").and_then(|v| v.as_i64()).map(|v| v as i32);
+                let ext = b.get("x").and_then(|v| v.as_str())
+                    .unwrap_or_else(|| infer_extension_from_cmd(&cmd)).to_owned();
                 return Ok(XtPacket {
                     direction,
                     ext,
@@ -148,14 +150,17 @@ pub fn infer_extension_from_cmd(cmd: &str) -> &'static str {
         "1015_2A" | "1015_2B" | "1015_2_M" | "1015_5_2" | "1015_5_3" => return "LeagueExtension",
         "1015_5_1" => return "DonateExtension",
         "1015_4A" => return "LeagueTaskExtension",
-        "129_0" | "ride_list" | "ride_charge" => return "RideExtension",
+        "129_0" | "129_A" | "129_D" | "129_E" | "129_1_4" | "129_1_5" | "ride_list" | "ride_charge" => return "RideExtension",
         "buyStarGift" => return "GiftBagExtension",
         "queryWheel" | "spinWheel" => return "LuckGodExtension",
         "queryTreasure" | "exploreTreasure" => return "TreasureExtension",
         "trove_open" | "golden_egg_free" | "guest_gift_claim" => return "TimelinessActExtension",
         "trove_challenge" => return "ChallengeExtensionV2",
         "furnace_refine" => return "FurnaceExtension",
-        "2_2_10" | "2_2_11" => return "PJXExtension",
+        // PetClient and Pwhv2Client use extension 2 for both pack and warehouse.
+        "2_1_0" | "2_1_1" | "2_1_2" | "2_1_10" | "2_1_11" | "2_1_12" | "2_1_16"
+        | "2_1_17" | "2_1_18" | "2_1_25" | "2_1_30" | "2_1_O" | "2_1_P" | "2_1_Q"
+        | "2_1_R" | "2_1_S" | "2_2_10" | "2_2_11" | "2_45_0" => return "PJXExtension",
         "league_members" => return "LeagueExtension",
         "rank_match_start" => return "RankArenaExtension",
         "star_hunt_start" => return "StarGodExtension",
@@ -219,7 +224,9 @@ mod tests {
     #[test]
     fn direct_replies_resolve_known_clashing_prefixes_and_catalog_commands() {
         assert_eq!(infer_extension_from_cmd("2_2_10"), "PJXExtension");
-        assert_eq!(infer_extension_from_cmd("2_1_10"), "UserExtension");
+        for cmd in ["2_1_10", "2_1_11", "2_1_12", "2_1_O", "2_1_R", "2_1_S"] {
+            assert_eq!(infer_extension_from_cmd(cmd), "PJXExtension");
+        }
         assert_eq!(infer_extension_from_cmd("1015_5_1"), "DonateExtension");
         assert_eq!(infer_extension_from_cmd("1015_5_2"), "LeagueExtension");
         assert_eq!(infer_extension_from_cmd("1015_5_100"), "GenericExtension");
@@ -274,5 +281,17 @@ mod tests {
         assert_eq!(v["t"], "xt");
         assert_eq!(v["b"]["x"], "TaskExtension");
         assert_eq!(v["b"]["c"], "6_0");
+    }
+
+    #[test]
+    fn evolution_requests_and_warehouse_replies_keep_direction_specific_data() {
+        let raw = encode_xt_json("xt", "1022_1", -1, &serde_json::json!({"pi":4,"ri":97}));
+        let out = parse_xt_frame(&raw, PacketDirection::Outbound, 1).unwrap();
+        assert_eq!(out.params["ri"], 97);
+        assert_eq!(parse_xt_frame(&raw, PacketDirection::Inbound, 1).unwrap().params, serde_json::Value::Null);
+        let incoming = r#"{"t":"xt","b":{"o":{"_cmd":"2_1_R","p":{"id":4,"pr":2}}}}"#;
+        let pet = parse_xt_frame(incoming, PacketDirection::Inbound, 2).unwrap();
+        assert_eq!(pet.ext, "PJXExtension");
+        assert_eq!(pet.params["p"]["pr"], 2);
     }
 }

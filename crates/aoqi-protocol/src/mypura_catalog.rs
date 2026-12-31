@@ -713,11 +713,11 @@ pub fn check_ranked_fairplay_guard(
     rank_label: Option<&str>,
     weekly_active: Option<u32>,
 ) -> Result<(), &'static str> {
-    let is_legend = rank_label.is_some_and(|r| r.contains("传说"));
+    let is_legend = rank_label.is_some_and(|r| r.contains("传说") || r.contains("王者"));
     let weekly_full = weekly_active.is_some_and(|w| w >= 100);
     if is_legend || weekly_full {
         return Err(
-            "为保证PVP公平，传说段位及以上(排位当周活跃奖章已满)的用户无法使用脚本。",
+            "传说、王者或本周活跃已达 100，已停止自动排位。",
         );
     }
     Ok(())

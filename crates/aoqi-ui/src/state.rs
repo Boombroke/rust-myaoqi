@@ -11,7 +11,7 @@ use aoqi_protocol::{
 use aoqi_telemetry::{LogEntry, LogLevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalFile { Replay, MyPuraSettings, LegacyIni, Poster, Background, FormationLibrary }
+pub enum LocalFile { Replay, MyPuraSettings, LegacyIni, Poster, Background, BattleScene, FormationLibrary }
 
 /// Strongly typed user interaction intents emitted by `aoqi-ui` each frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +142,8 @@ pub enum UiAction {
     },
     RunGoldenEgg,
     ClaimGuestGiftBag(String),
-    RequestRankedMatch,
+    RequestRankedMatch(u8),
+    StopRanked,
     RequestStarHunt {
         gold_limit: u64,
         stop_id: u32,
@@ -154,6 +155,7 @@ pub enum UiAction {
     RecordBeforeEvolution,
     CompareAfterEvolution,
     ClearEvolutionRecord,
+    WatchNextEvolution(bool),
     ParseFormationCode(String),
     CopyFormationCode(FormationSpec),
     ApplyFormation(String),
@@ -431,6 +433,7 @@ pub struct UiState {
     pub applied_theme: Option<ThemeKind>,
     pub dev_mode: bool,
     pub compact_mode: bool,
+    pub login_backdrop: Option<egui::TextureId>,
     pub battle_card: Option<(std::time::Instant, [Option<(egui::TextureId,egui::Vec2)>; 2], String)>,
     pub local_assets: Option<[Vec<Vec<u32>>; 3]>,
     pub stage_fill_mode: bool,
@@ -479,6 +482,9 @@ pub struct UiState {
     pub activity_spirit_search: String,
     pub activity_weekly_search: String,
     pub gift_share_url_input: String,
+    pub rank_active: bool,
+    pub rank_status: String,
+    pub rank_limit: u8,
     pub star_hunt_gold_limit: u64,
     pub star_hunt_stop_id: u32,
     pub red_packet_listening: bool,
@@ -490,6 +496,8 @@ pub struct UiState {
     pub formation_search: String,
     pub bag_preset_name_input: String,
     pub evolution_record: Option<String>,
+    pub elite_active: bool,
+    pub elite_status: String,
     pub strategy_stage_search: String,
     pub strategy_only_usable: bool,
     pub selected_replay_index: usize,
@@ -520,6 +528,7 @@ pub struct UiState {
     pub model_rules_for_bag: bool,
     pub model_import_overwrite: bool,
     pub ride_selected_id: u32,
+    pub ride_status: Option<String>,
     pub beast_convert_mode: u8,
     pub pending_clothes_confirm: Option<(u32, String, u32)>,
     pub alliance_member_search: String,
@@ -556,6 +565,7 @@ impl UiState {
             applied_theme: None,
             dev_mode: false,
             compact_mode: false,
+            login_backdrop: None,
             battle_card: None,
             local_assets: None,
             stage_fill_mode: false,
@@ -597,6 +607,9 @@ impl UiState {
             activity_spirit_search: String::new(),
             activity_weekly_search: String::new(),
             gift_share_url_input: String::new(),
+            rank_active: false,
+            rank_status: String::new(),
+            rank_limit: 1,
             star_hunt_gold_limit: 500_000,
             star_hunt_stop_id: 0,
             red_packet_listening: false,
@@ -607,6 +620,8 @@ impl UiState {
             formation_search: String::new(),
             bag_preset_name_input: "常用背包".to_owned(),
             evolution_record: None,
+            elite_active: false,
+            elite_status: String::new(),
             strategy_stage_search: String::new(),
             strategy_only_usable: false,
             selected_replay_index: 0,
@@ -635,6 +650,7 @@ impl UiState {
             model_rules_for_bag: false,
             model_import_overwrite: false,
             ride_selected_id: 0,
+            ride_status: None,
             beast_convert_mode: 0,
             pending_clothes_confirm: None,
             alliance_member_search: String::new(),

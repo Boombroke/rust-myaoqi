@@ -218,7 +218,7 @@ impl AutomationHub {
         now_ms.saturating_sub(last_ms) >= timeout_ms
     }
 
-    /// Build an official `UserExtension` post-battle auto-recovery Xt tuple.
+    /// Build the free batch recovery request.
     pub fn build_auto_recovery_xt() -> (String, String, Value) {
         build_auto_recovery_xt()
     }
@@ -442,12 +442,15 @@ impl AutomationHub {
     }
 
     pub fn step_queue(&self) -> Option<QueueDirective> {
+        self.step_queue_or_refill(None)?.ok()
+    }
+
+    /// Err(id) asks the desktop runtime to authorize one material charge. The
+    /// scheduler remains idle until a fresh read proves the charge took effect.
+    pub fn step_queue_or_refill(&self, authorized: Option<u32>) -> Option<Result<QueueDirective, u32>> {
         let mut g = self.inner.lock().ok()?;
         let HubInner { queue, world, formations, .. } = &mut *g;
-        let dir = queue.step_with_inventory(
-            |key| world.inventory_sample(key),
-            |id| world.ride_balance(id, aoqi_telemetry::unix_millis()),
-        )?;
+        let dir = queue.prepare_step(|key| world.inventory_sample(key))?;
         if queue.needs_lineup() {
             let Some(live) = world.recent_lineup(aoqi_telemetry::unix_millis()) else {
                 queue.suspend("当前阵容未核实，请检查连接后继续");
@@ -472,7 +475,20 @@ impl AutomationHub {
                 return None;
             }
         }
-        Some(dir)
+        let cfg = queue.config();
+        let id = cfg.ride_id;
+        let now = aoqi_telemetry::unix_millis();
+        if cfg.auto_ride_charge && cfg.ride_refill_limit > 0 && id != 0 && authorized == Some(id)
+            && world.ride_balance(id, now) == Some(0) {
+            let (ext, cmd, _) = dir.resolve_xt_command();
+            if (dir.target_code.trim().is_empty() && dir.recorded_cmd.is_none())
+                || (ext == "ArenaExtension" && cmd == "16_24_A") {
+                queue.suspend("缺少有效挑战目标，未充能");
+                return None;
+            }
+            return Some(Err(id));
+        }
+        queue.commit_step(dir, |ride| world.ride_balance(ride, now)).map(Ok)
     }
 
     pub fn queue_needs_lineup(&self) -> bool {
@@ -497,9 +513,15 @@ impl AutomationHub {
         }
     }
 
-    pub fn consume_ride_quote(&self, id: u32, count: u32, before: u32) -> bool {
+    pub fn set_ride_recipes(&self, recipes: Arc<std::collections::BTreeMap<u32, aoqi_protocol::ride::Recipe>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.world.set_ride_recipes(recipes);
+        }
+    }
+
+    pub fn consume_ride_order(&self, order: &aoqi_protocol::ride::Order) -> bool {
         self.inner.lock().is_ok_and(|mut g| {
-            g.world.consume_ride_quote(id, count, before, aoqi_telemetry::unix_millis())
+            g.world.consume_ride_order(order, aoqi_telemetry::unix_millis())
         })
     }
 

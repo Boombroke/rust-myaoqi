@@ -264,7 +264,7 @@ fn draw_bag_codes_card(
         ui.add_space(4.0);
         if view.settings.game.bag_presets.is_empty() {
             ui.label(
-                RichText::new("暂无本地背包码，点击「保存背包」即可记录当前出战精灵背包。")
+                RichText::new("暂无本地背包码，点击「保存背包」即可记录普通背包中的精灵顺序。")
                     .size(11.0)
                     .color(palette.text_muted),
             );

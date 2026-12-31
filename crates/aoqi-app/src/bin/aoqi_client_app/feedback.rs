@@ -8,11 +8,15 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Feedback {
+    pub bag: Option<super::bag::BagRequest>,
+    pub ranked: Option<super::ranked::Ranked>,
     pending: Vec<Pending>,
     rare_beasts: aoqi_automation::world::RareBeastMonitor,
     pub lineup_request: Option<super::lineup::LineupRequest>,
     pub evolution_record: Option<aoqi_automation::evolution::ActiveTeam>,
+    pub elite: aoqi_automation::elite::EliteWatch,
     pub queue_checks_due: bool,
+    pub ride: super::ride::RideSession,
     last_notice: Option<Instant>,
 }
 
@@ -90,6 +94,9 @@ impl Feedback {
         if pending.ext == "PJXExtension" && pending.cmd == "2_2_10" {
             self.lineup_request = None;
         }
+        if pending.ext == "PJXExtension" && matches!(pending.cmd.as_str(), "2_1_10" | "2_1_11") {
+            self.bag = None;
+        }
         let label = pending.label;
         let why = if connected { "超时" } else { "连接中断" };
         Some(format!("{label} · {why}，结果未知，未自动重试"))
@@ -138,12 +145,29 @@ impl ClientRuntime {
         });
     }
     pub fn observe_feedback(&mut self, packet: &XtPacket) {
+        self.ranked_reply(packet);
+        self.advance_elite_watch(Some(packet));
+        self.observe_ride(packet);
         if let Some(mut message) = self.feedback.observe(packet) {
-            if packet.ext == "RideExtension" && packet.cmd == "ride_charge" {
-                if !self.feedback.waiting("RideExtension", "ride_list") {
-                    self.submit_action("刷新灵骑", "RideExtension", "ride_list", serde_json::json!({}));
+            if packet.ext == "PJXExtension" && matches!(packet.cmd.as_str(), "2_1_10" | "2_1_11") {
+                if let Some(request) = self.feedback.bag.take() {
+                    self.handle_bag_reply(request, packet);
+                    return;
                 }
-                message.push_str("，请核对刷新后的剩余次数");
+            }
+            if packet.ext == "PJXExtension" && packet.cmd == "2_1_18" {
+                let confirmed = object(&packet.params).is_some_and(|o| {
+                    !aoqi_automation::daily::is_rejected(o) && !o.contains_key("$")
+                        && o.get("r").is_some_and(|v| v.as_f64() == Some(1.0) || v == "1")
+                });
+                if confirmed {
+                    message = "已收到免费回血成功回执".into();
+                } else {
+                    message = "免费回血未确认，未尝试付费恢复".into();
+                    if self.hub.queue_snapshot().state == aoqi_protocol::QueueRunState::Running {
+                        self.hub.suspend_queue(&message);
+                    }
+                }
             }
             if packet.cmd == "2_2_10" && packet.ext == "PJXExtension" {
                 if let Some(request) = self.feedback.lineup_request.take() {
@@ -171,12 +195,21 @@ impl ClientRuntime {
         }
     }
     pub fn expire_feedback(&mut self, now: Instant, connected: bool) {
+        self.tick_ranked(now, connected);
+        self.advance_elite_watch(None);
         if !connected {
             self.clear_evolution_record();
             self.feedback.lineup_request = None;
             self.feedback.rare_beasts = Default::default();
         }
+        self.expire_ride(now, connected);
+        let healing = self.feedback.waiting("PJXExtension", "2_1_18");
         if let Some(message) = self.feedback.expire(now, connected) {
+            if healing && !self.feedback.waiting("PJXExtension", "2_1_18")
+                && self.hub.queue_snapshot().state == aoqi_protocol::QueueRunState::Running
+            {
+                self.hub.suspend_queue("免费回血未确认，请检查队伍状态");
+            }
             self.show_toast(message);
         }
         if !connected && self.ui_app.state.red_packet_listening {

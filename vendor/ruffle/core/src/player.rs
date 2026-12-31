@@ -2938,6 +2938,55 @@ impl Player {
         evicted
     }
 
+    /// Dispatch through the visible Flash button, keeping the game's own
+    /// validation, dialogs, preparation logic and callbacks in control.
+    /// Returns false while the panel is loading, disabled or covered.
+    pub fn click_aoqi_ranked_button(&mut self, ready: bool) -> bool {
+        let point = self.mutate_with_update_context(|context| {
+            use crate::avm2::{Activation, FunctionArgs, Multiname, TObject, Value};
+            use crate::string::AvmString;
+            if context.input.is_mouse_down(MouseButton::Left) {
+                return None;
+            }
+            let panel = context.avm2.ranked_panels[usize::from(ready)]?.upgrade(context.gc())?;
+            let mut class = panel.instance_class();
+            while *class.name().local_name() != *b"AQGPanel" {
+                class = class.super_class()?;
+            }
+            let mut activation = Activation::from_nothing(context);
+            let mc = activation.gc();
+            let get_child = Multiname::new(class.protected_namespace()?, AvmString::new_utf8(mc, "getChildEx"));
+            let name = if ready { "btnReady" } else { "btnStartMatch" };
+            let button = Value::Object(panel).call_property(
+                &get_child, FunctionArgs::from_slice(&[AvmString::new_utf8(mc, name).into()]),
+                &mut activation,
+            ).ok()?;
+            for field in ["onStage", "visible", "touchable", "enabled"] {
+                if !matches!(button.get_public_property(AvmString::new_utf8(mc, field), &mut activation).ok()?, Value::Bool(true)) {
+                    return None;
+                }
+            }
+            let display = button.get_public_property(AvmString::new_utf8(mc, "displayObject"), &mut activation)
+                .ok()?.as_object()?.as_display_object()?;
+            let bounds = display.world_bounds(crate::display_object::BoundsMode::Engine);
+            if bounds.width().get() <= 0 || bounds.height().get() <= 0 {
+                return None;
+            }
+            let center = Point::new(bounds.x_min + bounds.width() / 2, bounds.y_min + bounds.height() / 2);
+            // A popup or another panel must not receive the click.
+            let mut hit = run_mouse_pick_at(context, center, true)?.as_displayobject();
+            while !DisplayObject::ptr_eq(hit, display) {
+                hit = hit.parent()?;
+            }
+            Some(context.stage.view_matrix() * center)
+        });
+        let Some(point) = point else { return false };
+        let (x, y) = (point.x.to_pixels(), point.y.to_pixels());
+        self.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: Some(1) });
+        self.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });
+        true
+    }
+
     /// Invokes Aoqi Legend's in-game `mmo.framework.comm.SocketClient.instance.sendXtMessage`
     /// (falling back to `ExtMap.getExtId` + `mmo.ServerClient.instance.socketServerClient.sendXtMessage`)
     /// directly inside AVM2 so outbound commands use real integer `xtId` mapping and live FlasCC `MsgSeq` encryption.
@@ -4070,11 +4119,19 @@ fn run_mouse_pick<'gc>(
     context: &mut UpdateContext<'gc>,
     require_button_mode: bool,
 ) -> Option<InteractiveObject<'gc>> {
+    run_mouse_pick_at(context, *context.mouse_position, require_button_mode)
+}
+
+fn run_mouse_pick_at<'gc>(
+    context: &mut UpdateContext<'gc>,
+    point: Point<Twips>,
+    require_button_mode: bool,
+) -> Option<InteractiveObject<'gc>> {
     context.stage.iter_render_list().rev().find_map(|level| {
         level.as_interactive().and_then(|l| {
             if l.as_displayobject().movie().is_action_script_3() {
                 let pick = l
-                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
+                    .mouse_pick_avm2(context, point, require_button_mode)
                     .combine_with_parent(context.stage.into());
 
                 if let Avm2MousePick::Hit(target) = pick {
@@ -4089,7 +4146,7 @@ fn run_mouse_pick<'gc>(
                     None
                 }
             } else {
-                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
+                l.mouse_pick_avm1(context, point, require_button_mode)
             }
         })
     })

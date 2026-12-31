@@ -1408,6 +1408,10 @@ impl AoqiFlashEngine {
         Ok(())
     }
 
+    pub fn click_ranked_button(&self, ready: bool) -> bool {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).click_aoqi_ranked_button(ready)
+    }
+
     /// Sends an outbound Xt command to the live game server.
     ///
     /// When Aoqi Legend's live `mmo.ServerClient` is loaded inside AVM2, dispatches
@@ -1504,6 +1508,11 @@ impl AoqiFlashEngine {
     /// Arms or disarms zero-cost live AVM2 outbound `sendXtMessage` protocol recording.
     pub fn set_record_outbound_xt(&self, enabled: bool) {
         ruffle_core::set_aoqi_record_outbound_xt(enabled);
+    }
+
+    /// Record the next standard evolution choice without collecting other commands.
+    pub fn watch_evolution(&self) {
+        ruffle_core::watch_aoqi_evolution();
     }
 
     /// Directly invokes a registered ActionScript ExternalInterface callback.

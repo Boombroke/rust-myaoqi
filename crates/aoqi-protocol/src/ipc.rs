@@ -122,6 +122,13 @@ pub struct WorldSnapshot {
     pub queried_player: Option<(String, String)>,
     pub rides: BTreeMap<u32, u32>,
     pub rides_observed_ms: u64,
+    // Session-only inventory, never reconstruct a spending quote from IPC or a checkpoint.
+    #[serde(skip)]
+    pub ride_stock: std::sync::Arc<crate::ride::RideStock>,
+    #[serde(skip)]
+    pub ride_exp: Option<(u64, u64)>,
+    #[serde(skip)]
+    pub ride_recipes: std::sync::Arc<BTreeMap<u32, crate::ride::Recipe>>,
     pub material_changes: Vec<ResourceChangeEntry>,
     pub alliance_members: Vec<AllianceMemberPower>,
     pub cultivation_results: Vec<CultivationCheckEntry>,

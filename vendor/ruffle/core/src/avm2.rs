@@ -128,6 +128,10 @@ pub struct Avm2<'gc> {
     /// (which can be observed from ActionScript)
     stage_domain: Domain<'gc>,
 
+    // Per-player, weak references only. Closing a panel or switching movies must
+    // never keep a display tree or callbacks alive.
+    pub(crate) ranked_panels: [Option<object::WeakObject<'gc>>; 2],
+
     /// System classes.
     system_classes: Option<SystemClasses<'gc>>,
 
@@ -219,6 +223,7 @@ impl<'gc> Avm2<'gc> {
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             playerglobals_domain,
             stage_domain,
+            ranked_panels: [None; 2],
             system_classes: None,
             system_class_defs: None,
             toplevel_global_object: None,

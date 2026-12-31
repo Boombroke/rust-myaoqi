@@ -102,6 +102,8 @@ pub struct AssetCache {
 
 #[derive(Default, Debug)]
 struct VisualRules {
+    backpack_hd: bool,
+    battle_scene: String,
     battle: HashMap<u32, u32>,
     icons: HashMap<u32, u32>,
     pairs: [[u32; 2]; 3],
@@ -148,6 +150,23 @@ impl VisualRules {
 }
 
 impl AssetCache {
+    pub fn set_scene_layers(&self, backpack_hd: bool, battle_scene: String) {
+        let mut rules = self.visuals.lock().unwrap_or_else(|e| e.into_inner());
+        rules.backpack_hd = backpack_hd;
+        rules.battle_scene = battle_scene;
+    }
+
+    /// Keep the original SWF linkage id even when a bag rule chooses another poster.
+    pub fn hd_poster_id(&self, face: u32) -> Option<u32> {
+        let rules = self.visuals.lock().unwrap_or_else(|e| e.into_inner());
+        rules.backpack_hd.then(|| rules.icons.get(&face).copied().unwrap_or(face))
+    }
+
+    pub fn battle_scene(&self) -> Option<String> {
+        let rules = self.visuals.lock().unwrap_or_else(|e| e.into_inner());
+        (!rules.battle_scene.is_empty()).then(|| rules.battle_scene.clone())
+    }
+
     pub fn set_visual_rules(&self, battle: impl Iterator<Item=(u32,u32)>, icons: impl Iterator<Item=(u32,u32)>) {
         let mut rules = self.visuals.lock().unwrap_or_else(|e| e.into_inner());
         rules.battle = battle.collect();
@@ -156,6 +175,28 @@ impl AssetCache {
 
     pub fn set_local_visual_pairs(&self, pairs: [[u32; 2]; 3]) {
         self.visuals.lock().unwrap_or_else(|e| e.into_inner()).pairs = pairs;
+    }
+
+    /// The last official RideV2 module actually requested by this profile.
+    /// Skip unrelated mini panels, local overrides and third-party origins.
+    pub fn ride_module(&self) -> Option<Vec<u8>> {
+        self.recent_game_module("ridev2/ridev2")
+    }
+
+    pub fn login_backdrop(&self) -> Option<Vec<u8>> {
+        self.recent_game_module("loader_bg")
+    }
+
+    fn recent_game_module(&self, name: &str) -> Option<Vec<u8>> {
+        let url = self.lock_state().entries.iter().filter_map(|(key, entry)| {
+            let url = key.strip_prefix(URL_KEY_PREFIX)?;
+            let rev = url.strip_prefix("https://aoqi.100bt.com/play/")
+                .or_else(|| url.strip_prefix("http://aoqi.100bt.com/play/"))?
+                .strip_prefix(name)?.strip_prefix('~')?.strip_suffix(".swf")?;
+            (!rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()))
+                .then_some((entry.last_access_seq, url))
+        }).max_by_key(|(seq, _)| *seq)?.1.to_owned();
+        self.get_bytes(&url)
     }
 
     /// Only offer pairs actually present in the same origin and revision.

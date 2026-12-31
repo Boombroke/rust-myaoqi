@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod mypura_catalog;
 pub mod presets;
 pub mod queue;
+pub mod ride;
 pub mod xt;
 
 pub use battle::*;

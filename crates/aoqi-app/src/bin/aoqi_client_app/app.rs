@@ -492,6 +492,7 @@ pub struct ClientRuntime {
     // 5. egui_winit State
     // 6. winit Window (HWND destroyed LAST!)
     pub tool_window: Option<ToolWindowRuntime>,
+    pub(super) login_backdrop: Option<egui::TextureHandle>,
     pub(super) card_images: [Option<egui::TextureHandle>; 2],
     pub(super) companion: Option<super::companion::Companion>,
     pub engine: Option<AoqiFlashEngine>,
@@ -851,6 +852,7 @@ impl ClientRuntime {
         let mut rt = Self {
             tool_window: None,
             companion: None,
+            login_backdrop: None,
             card_images: [None, None],
             window,
             hwnd,
@@ -1021,6 +1023,8 @@ impl ClientRuntime {
     }
 
     pub fn start_or_restart_engine(&mut self, is_restart: bool) {
+        self.expire_ride(Instant::now(), false);
+        if self.feedback.elite.active() { self.toggle_elite_watch(false); }
         self.frame_pacing.reset();
         self.frame_times_ms.clear();
         self.sync_visual_rules();
@@ -1126,8 +1130,14 @@ impl ClientRuntime {
     }
 
     pub fn reset_profile_view(&mut self) {
+        self.login_backdrop = None;
+        self.ui_app.state.login_backdrop = None;
         self.card_images = [None, None];
         self.ui_app.state.evolution_record = None;
+        self.ui_app.state.rank_active = false;
+        self.ui_app.state.rank_status.clear();
+        self.ui_app.state.elite_active = false;
+        self.ui_app.state.elite_status.clear();
         self.external_page = None;
         self.feedback = Default::default();
         self.saved_replays.clear();
@@ -1185,6 +1195,7 @@ impl ClientRuntime {
     pub fn sync_visual_rules(&self) {
         let game = &self.settings.game;
         self.cache.set_local_visual_pairs(game.local_visual_pairs);
+        self.cache.set_scene_layers(game.backpack_hd, game.battle_scene_path.clone());
         self.cache.set_visual_rules(
             game.model_rules.iter().filter(|_| game.model_battle).map(|r| (r.source_id,r.target_id)),
             game.bag_transmog_rules.iter().filter(|_| game.model_bag).map(|r| (r.source_id,r.target_id)),
@@ -2963,6 +2974,7 @@ impl ClientRuntime {
         };
         if self.ui_snapshots_dirty || now.duration_since(self.last_diag_refresh) >= refresh_interval {
             self.cached_automation_snap = self.hub.status_snapshot();
+            self.ui_app.state.ride_status = self.feedback.ride.status();
             self.cached_world_snap = self.hub.world_snapshot();
             if diag_visible {
                 self.cached_recent_logs = self.logger.recent();
@@ -3373,8 +3385,9 @@ impl ClientRuntime {
         if self.log_frame_pacing {
             if let Some(s) = &low_spec {
                 self.logger.log_src(LogLevel::Info, "frame_pacing", format!(
-                    "t={elapsed_s:.1}s focused={} stage={:?} headless={} internal={}x{} output={}x{} quality={} target={} interp={} n={} elapsed_ms={:.0} present_fps={:.1} output_fps={:.1} swf_fps={:.1} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} over_50_ms={} over_100_ms={} engine_work_p95_ms={frame_p95:.2}",
-                    self.window_focused, self.stage_load(), self.is_headless_paused(),
+                    "t={elapsed_s:.1}s focused={} stage={:?} connected={} login_ui={} headless={} internal={}x{} output={}x{} quality={} target={} interp={} n={} elapsed_ms={:.0} present_fps={:.1} output_fps={:.1} swf_fps={:.1} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} over_50_ms={} over_100_ms={} engine_work_p95_ms={frame_p95:.2}",
+                    self.window_focused, self.stage_load(), self.companion_connected(),
+                    self.login_phase != LoginPhase::Idle, self.is_headless_paused(),
                     s.internal_width, s.internal_height, s.present_width, s.present_height,
                     s.effective_quality.as_str(), s.target_fps, s.frame_interp, present.interval_count,
                     present.elapsed_ms, present.present_fps, present.output_fps, present.swf_fps,
@@ -3636,6 +3649,7 @@ impl ClientRuntime {
             return;
         }
         self.cleaned_up = true;
+        if self.feedback.elite.active() { self.toggle_elite_watch(false); }
 
         // 1. Guarantee 0 orphan ephemeral browser processes.
         if let Some(mut session) = self.login_session.take() {

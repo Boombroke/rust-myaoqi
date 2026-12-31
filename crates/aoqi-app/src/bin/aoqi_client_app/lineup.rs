@@ -2,12 +2,11 @@
 //! Neither a preview nor a local replacement sends a formation write.
 use super::app::ClientRuntime;
 use aoqi_automation::evolution::ActiveTeam;
-use aoqi_protocol::{BagCodePreset, FormationSpec, PacketRecordMode, XtPacket};
+use aoqi_protocol::{BagCodePreset, PacketRecordMode, XtPacket};
 use aoqi_telemetry::unix_millis;
 
 pub enum LineupRequest {
     Preview(String),
-    SaveBag(String),
     Before,
     After,
 }
@@ -56,12 +55,6 @@ impl ClientRuntime {
                 state.parsed_formation_preview = Some(spec);
                 "当前阵容已载入预览，保存前请核对站位".into()
             }
-            LineupRequest::SaveBag(name) => {
-                if !aoqi_automation::world::explicit_positions(packet, &spec) {
-                    return "当前阵容缺少明确站位，未保存背包码".into();
-                }
-                self.save_live_bag(name, spec)
-            }
             LineupRequest::Before | LineupRequest::After => {
                 let Some(team) = ActiveTeam::from_reply(packet) else {
                     return "无法确认唯一的阵型和精灵站位，请在游戏内核对".into();
@@ -77,9 +70,7 @@ impl ClientRuntime {
         }
     }
 
-    fn save_live_bag(&mut self, name: String, mut spec: FormationSpec) -> String {
-        spec.slots.sort_by_key(|s| s.slot_index);
-        let ids = spec.slots.iter().map(|s| s.pet_id).collect();
+    pub(super) fn save_live_bag(&mut self, name: String, ids: Vec<u32>) -> String {
         let Some(entry) = BagCodePreset::from_pets(&name, ids, unix_millis()) else {
             return "阵容或背包名称无效，未保存".into();
         };
@@ -100,7 +91,7 @@ impl ClientRuntime {
             return format!("背包码保存失败：{e}");
         }
         self.settings.game.bag_presets = next.game.bag_presets;
-        format!("已根据最新阵容保存本地背包「{name}」")
+        format!("已根据普通背包顺序保存本地背包「{name}」")
     }
 
     fn reconcile_evolution(&mut self, team: ActiveTeam) -> String {

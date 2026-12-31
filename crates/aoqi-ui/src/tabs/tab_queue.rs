@@ -317,8 +317,8 @@ pub fn draw(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
                 ui.add_enabled_ui(!queue_active(q_snap.state), |ui| {
-                    ui.checkbox(&mut view.settings.queue.auto_ride_charge, "灵骑耗尽暂停")
-                        .on_hover_text("每场前读取剩余次数，耗尽或无法确认时暂停。充能需单独确认。");
+                    ui.checkbox(&mut view.settings.queue.auto_ride_charge, "检查灵骑次数")
+                        .on_hover_text("每场前刷新余量。默认耗尽后暂停，也可授权限额自动补充。");
                 });
                 ui.checkbox(
                     &mut view.settings.queue.hospital_heal,
@@ -327,6 +327,9 @@ pub fn draw(
                 .on_hover_text("战后前往精灵医院自动恢复血量");
             });
             ride_controls(ui, palette, q_snap, &mut view.settings.queue, view.world, actions);
+            if let Some(status) = &state.ride_status {
+                ui.weak(status);
+            }
         },
     );
 
@@ -741,13 +744,14 @@ fn ride_controls(
                         ui.weak("请先刷新灵骑");
                     }
                     for (ride, count) in &world.rides {
-                        ui.selectable_value(&mut cfg.ride_id, *ride, format!("#{ride} · 余 {count} 次"));
+                        let title = world.ride_recipe(*ride).map_or("", |r| r.title.as_str());
+                        ui.selectable_value(&mut cfg.ride_id, *ride, format!("{title} #{ride} · 余 {count} 次"));
                     }
                 });
         }
         match world.recent_ride_balance(id, aoqi_telemetry::unix_millis()) {
             Some(0) if snapshot.state != QueueRunState::Running => {
-                if mini_action_button(ui, palette, "已耗尽 · 补 1 次").clicked() {
+                if world.ride_recipe(id).is_some() && mini_action_button(ui, palette, "已耗尽 · 补 1 份").clicked() {
                     actions.push(UiAction::ChargeRide { ride_id: id, count: 1 });
                 }
             }
@@ -758,6 +762,37 @@ fn ride_controls(
             actions.push(UiAction::RefreshRides);
         }
     });
+    if !active {
+        ui.horizontal_wrapped(|ui| {
+            let mut automatic = cfg.ride_refill_limit != 0;
+            if ui.checkbox(&mut automatic, "耗尽时自动充能").changed() {
+                cfg.ride_refill_limit = u32::from(automatic);
+            }
+            if automatic {
+                ui.label("本轮最多");
+                ui.add(DragValue::new(&mut cfg.ride_refill_limit).range(1..=50).suffix(" 份"));
+            } else {
+                ui.weak("耗尽后暂停");
+            }
+        });
+        if cfg.ride_refill_limit != 0 {
+            ui.weak("启动前确认费用。每次补 1 份，核实扣料与余量后继续。断线或停止会取消授权。");
+        }
+    }
+    ride_cost(ui, world, id);
+}
+
+pub(super) fn ride_cost(ui: &mut Ui, world: &aoqi_protocol::WorldSnapshot, id: u32) {
+    if let Some(recipe) = world.ride_recipe(id) {
+        let left = world.ride_stock.unused.get(&recipe.material).map_or(0, Vec::len);
+        ui.label(format!("{} · 每份 +{} 场，消耗 {} 经验和 {} 张 #{} 卡",
+            recipe.title, recipe.battles, recipe.exp, recipe.cards, recipe.material));
+        if let Some((pool, _)) = world.ride_exp {
+            ui.weak(format!("经验池 {pool} · 仓库可用 {left} 张 · 仅使用未培养卡"));
+        }
+    } else if world.rides.contains_key(&id) {
+        ui.weak("未找到可用配方，请打开游戏内灵骑面板后刷新。");
+    }
 }
 
 fn draw_single_grind_controls(

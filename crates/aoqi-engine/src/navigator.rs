@@ -311,6 +311,7 @@ pub fn is_cacheable_get_response(url: &Url, content_type: Option<&str>) -> bool 
 /// Custom `NavigatorBackend` with live cookie/Referer injection, local LRU disk
 /// cache, SHA-256 verified compatibility patches, and full SmartFox TCP tapping.
 pub struct AoqiNavigatorBackend {
+    scene_layers: crate::scene_layers::SceneLayers,
     closed_movie: Arc<std::sync::atomic::AtomicBool>,
     spawner: futures::executor::LocalSpawner,
     runtime: tokio::runtime::Handle,
@@ -374,6 +375,7 @@ impl AoqiNavigatorBackend {
             socket_mode: config.socket_mode,
             extra_allowed_hosts: config.extra_allowed_hosts,
             closed_movie: bridge.begin_movie(),
+            scene_layers: Default::default(),
             bridge,
             packet_tap,
             cache,
@@ -497,6 +499,7 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                 .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
             .then(|| self.closed_movie.clone());
         let requested_url_str = resolved_url.to_string();
+        let scene_layers = self.scene_layers.clone();
         let method = request.method();
         let body = request.body().clone();
         let headers = request.headers().clone();
@@ -539,6 +542,7 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                         cached_bytes,
                         &logger,
                     );
+                    let served = scene_layers.apply(&runtime, &cache, &logger, &requested_url_str, served).await;
                     let resp: Box<dyn SuccessResponse> = Box::new(AoqiSuccessResponse::memory(
                         requested_url_str,
                         served,
@@ -710,6 +714,11 @@ impl NavigatorBackend for AoqiNavigatorBackend {
                     raw_bytes,
                     &logger,
                 );
+                let served = if should_cache && !redirected {
+                    scene_layers.apply(&runtime, &cache, &logger, &requested_url_str, served).await
+                } else {
+                    served
+                };
                 let resp: Box<dyn SuccessResponse> = Box::new(AoqiSuccessResponse::memory(
                     final_url_str,
                     served,
@@ -1318,6 +1327,81 @@ mod tests {
         )
         .unwrap();
         (rt, pool, nav, bridge, cache, tap)
+    }
+
+    #[test]
+    #[ignore = "reads current official SWFs and H5 artwork over HTTPS, no account or socket"]
+    fn official_scene_layers_round_trip() {
+        use ruffle_core::swf::{decompress_swf, parse_swf, Tag};
+        let dir = TempNavDir::new("scene");
+        let (_rt, mut pool, nav, _, cache, _) =
+            build_test_navigator(&dir, "https://aoqi.100bt.com/play/", PatchManifest::empty());
+        let path = dir.0.join("scene.png");
+        image::RgbImage::new(1200, 700).save(&path).unwrap();
+        let mut fetch = |url: &str| {
+            let resp = pool.run_until(nav.fetch(Request::get(url.to_owned())))
+                .unwrap_or_else(|e| panic!("fetch failed for {}: {}", e.url, e.error));
+            pool.run_until(resp.body()).unwrap()
+        };
+        for resource in [
+            "battlebg/default~2000",
+            "battlebg/superbaihuround~2000",
+            "battlebackground/bg_2~2026121031983173",
+            "battlebackground/bg_15~2025032744251834",
+            "battlebackground/bg_16~2025032744251834",
+            "battlebackground/bg_22~2025080836280024",
+            "battlebackground/bg_23~2025082819978950",
+            "peticon/peticon6986~2000",
+            "peticon/peticon7075~2000",
+        ] {
+            let url = format!("https://aoqi.100bt.com/play/{resource}.swf");
+            cache.set_scene_layers(true, path.to_string_lossy().into());
+            let replaced = fetch(&url);
+            let original = cache.get_bytes(&url).expect("unmodified HTTP asset");
+            let before = decompress_swf(&original[..]).unwrap();
+            let after = decompress_swf(&replaced[..]).unwrap();
+            let original_tags = parse_swf(&before).unwrap().tags;
+            let changed_tags = parse_swf(&after).unwrap().tags;
+            assert_eq!(original_tags.len(), changed_tags.len());
+            let mut changed = 0;
+            for (a, b) in original_tags.iter().zip(&changed_tags) {
+                if a == b { continue; }
+                match (a, b) {
+                    (Tag::DefineBitsJpeg2 {id, ..}, Tag::DefineBitsJpeg2 {id: new_id, jpeg_data}) => {
+                        assert_eq!(id, new_id);
+                        let img = ruffle_render::utils::decode_define_bits_jpeg(jpeg_data, None, None).unwrap();
+                        println!("{resource} bitmap #{id} {}×{}", img.width(), img.height());
+                        if resource.starts_with("battle") {
+                            assert_eq!((img.width(), img.height()), (1200, 700));
+                        } else {
+                            assert!(jpeg_data.starts_with(b"\x89PNG"));
+                        }
+                        changed += 1;
+                    }
+                    (Tag::DefineBitsJpeg3(a), Tag::DefineBitsJpeg3(b)) => {
+                        assert_eq!(a.id, b.id);
+                        assert!(a.alpha_data == b.alpha_data);
+                        let img = ruffle_render::utils::decode_define_bits_jpeg(b.data, Some(b.alpha_data), None).unwrap();
+                        println!("{resource} masked bitmap #{} {}×{}", b.id, img.width(), img.height());
+                        changed += 1;
+                    }
+                    (Tag::DefineShape(a), Tag::DefineShape(b)) => {
+                        assert_eq!(a.id, b.id);
+                        assert_eq!(a.shape_bounds, b.shape_bounds);
+                        assert_eq!(a.shape, b.shape);
+                    }
+                    _ => panic!("unexpected change to an unrelated SWF tag"),
+                }
+            }
+            assert_eq!(changed, 1, "{resource} {:?}", nav.logger.recent_lines());
+            assert!(fetch(&url) == replaced, "warm cache result changed");
+            if resource.starts_with("battle") {
+                cache.set_scene_layers(false, dir.0.join("gone.png").to_string_lossy().into());
+                assert!(fetch(&url) == original, "missing image must fall back to the SWF");
+            }
+            cache.set_scene_layers(false, String::new());
+            assert!(fetch(&url) == original, "restore must serve the authentic SWF");
+        }
     }
 
     #[test]

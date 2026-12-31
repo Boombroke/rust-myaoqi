@@ -7,6 +7,8 @@ pub mod external;
 pub mod navigator;
 pub mod postprocess;
 pub mod renderer;
+mod scene_layers;
+pub use scene_layers::battle_scene_dimensions;
 pub mod ui_backend;
 
 pub use controller::{

@@ -16,6 +16,7 @@ pub mod battle_analyzer;
 pub mod daily;
 pub mod error;
 pub mod evolution;
+pub mod elite;
 pub mod hub;
 pub mod queue;
 mod story;
@@ -675,6 +676,27 @@ mod tests {
         hub.observe_packet(&reply("42#-1#51", now));
         hub.resume_queue();
         assert!(hub.step_queue().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ride_preflight_never_begins_a_battle_before_refill() {
+        let dir = temp_test_dir("ride_preflight");
+        let hub = AutomationHub::new(&dir, dir.join("replays"), Logger::in_memory());
+        let stage = QueueStage::new("试跑", GrindAction::Run, "test");
+        hub.start_queue(QueueConfig {
+            stages: vec![stage], ride_id: 77, auto_ride_charge: true,
+            ride_refill_limit: 1, ..Default::default()
+        });
+        let now = aoqi_telemetry::unix_millis();
+        let rides = |balance, ts| make_xt("RideExtension", "129_0",
+            json!({"rc":[{"i":77, "c":2, "t":balance, "lc":1}]}), ts);
+        hub.observe_packet(&rides(0, now - 100));
+        assert_eq!(hub.step_queue_or_refill(Some(77)), Some(Err(77)));
+        assert_eq!(hub.queue_snapshot().total_runs, 0);
+        hub.observe_packet(&rides(10, now - 80));
+        assert!(matches!(hub.step_queue_or_refill(Some(77)), Some(Ok(_))));
+        assert!(hub.step_queue_or_refill(Some(77)).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1923,10 +1945,9 @@ mod tests {
     #[test]
     fn recovery_restore_and_formation_apply_xt_builders_produce_structured_payloads() {
         let (rec_ext, rec_cmd, rec_params) = build_auto_recovery_xt();
-        assert_eq!(rec_ext, "UserExtension");
-        assert_eq!(rec_cmd, "autoRecover");
-        assert_eq!(rec_params["recover_hp"], true);
-        assert_eq!(rec_params["recover_pp"], true);
+        assert_eq!(rec_ext, "PJXExtension");
+        assert_eq!(rec_cmd, "2_1_18");
+        assert!(rec_params.is_null());
         assert_eq!(AutomationHub::build_auto_recovery_xt(), (rec_ext, rec_cmd, rec_params));
 
         let (res_ext, res_cmd, res_params) = build_restore_xt();

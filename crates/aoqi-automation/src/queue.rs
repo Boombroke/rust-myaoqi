@@ -48,9 +48,10 @@ impl QueueDirective {
     pub fn requires_manual_action(ext: &str, cmd: &str) -> bool {
         let ext = ext.trim();
         let cmd = cmd.trim();
-        ext.eq_ignore_ascii_case("RideExtension")
+        ext.eq_ignore_ascii_case("RideExtension") || cmd.starts_with("129_") || cmd == "2_45_0"
+            || cmd.starts_with("16_6_") || cmd == "rank_match_start"
             || matches!(cmd, "ride_charge" | "ride_list" | "buy_clothes" | "2_2_10" | "2_2_11"
-                | "2_1_11" | "2_1_12" | "star_hunt_start" | "beast_convert" | "beast_hunt_5"
+                | "2_1_11" | "2_1_12" | "2_1_16" | "2_1_17" | "2_1_18" | "2_1_O" | "2_1_P" | "1022_1" | "star_hunt_start" | "beast_convert" | "beast_hunt_5"
                 | "beast_hunt_50")
             || aoqi_protocol::ExchangeShopId::ALL.iter().any(|shop| {
                 let (shop_ext, _, buy) = shop.xt_extension_and_query();
@@ -237,19 +238,9 @@ fn eval_trait_expr(raw: &str, summary: Option<&BattleSummary>) -> Option<bool> {
     Some(matched)
 }
 
-/// Build an official `UserExtension` Xt command for post-battle automatic pet
-/// HP/PP recovery between grind rounds.
+/// PetClient.sendHealPetBatchFree. Never escalate to paid healing.
 pub fn build_auto_recovery_xt() -> (String, String, Value) {
-    (
-        "UserExtension".to_owned(),
-        "autoRecover".to_owned(),
-        json!({
-            "op": "auto_recovery",
-            "recover_hp": true,
-            "recover_pp": true,
-            "all_pets": true,
-        }),
-    )
+    ("PJXExtension".to_owned(), "2_1_18".to_owned(), Value::Null)
 }
 
 /// Build an official `UserExtension` Xt command for post-battle full status
@@ -528,13 +519,13 @@ impl QueueScheduler {
     /// Emit the next [`QueueDirective`] if the queue is running and idle between
     /// battles, atomically persisting the checkpoint before returning.
     pub fn step(&mut self) -> Option<QueueDirective> {
-        self.step_with_inventory(|_| None, |_| None)
+        let dir = self.prepare_step(|_| None)?;
+        self.commit_step(dir, |_| None)
     }
 
-    pub(crate) fn step_with_inventory(
+    pub(crate) fn prepare_step(
         &mut self,
         balance: impl FnOnce(&str) -> Option<(u64, u64)>,
-        ride_balance: impl FnOnce(u32) -> Option<u32>,
     ) -> Option<QueueDirective> {
         if self.state != QueueRunState::Running || self.in_flight {
             return None;
@@ -551,18 +542,6 @@ impl QueueScheduler {
         }
 
         let stage = self.config.stages.get(self.current_stage_index)?.clone();
-        if self.config.auto_ride_charge {
-            let id = self.config.ride_id;
-            match ride_balance(id) {
-                _ if id == 0 => self.suspend("未指定灵骑，请停止并选择灵骑后重新开始"),
-                None => self.suspend(&format!("灵骑 #{id} 次数未核实，请刷新后继续")),
-                Some(0) => self.suspend(&format!("灵骑 #{id} 次数已耗尽，请确认充能并刷新后继续")),
-                Some(_) => {}
-            }
-            if self.state != QueueRunState::Running {
-                return None;
-            }
-        }
         self.inventory_before = None;
         let expr = stage.condition_expr.trim();
         let valid = match stage.effective_stop_condition() {
@@ -610,13 +589,31 @@ impl QueueScheduler {
             self.suspend("该操作不能作为关卡循环执行，请停止并重新录制挑战");
             return None;
         }
+        Some(directive)
+    }
+
+    // The preflight path must never persist a fictitious in-flight battle while charging.
+    pub(crate) fn commit_step(&mut self, directive: QueueDirective,
+        ride_balance: impl FnOnce(u32) -> Option<u32>) -> Option<QueueDirective> {
+        if self.config.auto_ride_charge {
+            let id = self.config.ride_id;
+            match ride_balance(id) {
+                _ if id == 0 => self.suspend("未指定灵骑，请停止并选择灵骑后重新开始"),
+                None => self.suspend(&format!("灵骑 #{id} 次数未核实，请刷新后继续")),
+                Some(0) => self.suspend(&format!("灵骑 #{id} 次数已耗尽，请确认充能并刷新后继续")),
+                Some(_) => {}
+            }
+            if self.state != QueueRunState::Running {
+                return None;
+            }
+        }
         self.in_flight = true;
         self.last_message = format!(
             "执行 [{}] 第 {}/{} 次 ({})",
-            stage.name,
+            directive.stage_name,
             self.current_repeat.saturating_add(1),
-            stage.repeat,
-            stage.action.label_zh()
+            directive.target_repeat,
+            directive.action.label_zh()
         );
         if self.persist_checkpoint().is_err() {
             self.suspend("断点写入失败，未发送挑战");

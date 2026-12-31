@@ -471,16 +471,35 @@ pub fn draw(
             );
             ui.weak("关键词用逗号分隔，留空使用上面三项。只匹配源兽名称。");
         }
-        ui.collapsing("查看未启用的旧版配置", |ui| {
-            ui.weak("以下值仅用于迁移，当前不会触发游戏内操作。");
-            let g = &view.settings.game;
-            for (label, value) in [
-                ("进化后设置精英", g.auto_elite),
-                ("背包 H5 模型", g.backpack_hd),
-            ] {
-                ui.label(format!("{label} · 旧配置{}", if value { "已勾选" } else { "未勾选" }));
+        toggle_row(ui, palette, "背包 H5 高清立绘",
+            Some("保存后下次加载时使用官方 H5 海报，保留原动画。没有匹配图层时显示原图。"),
+            &mut view.settings.game.backpack_hd);
+        toggle_row(ui, palette, "领取或进化后自动设置精英",
+            Some("每次点击开始后生效一次。先等待背包和仓库读取完成，再到游戏内选择领取或进化。"),
+            &mut view.settings.game.auto_elite);
+        if view.settings.game.auto_elite {
+            ui.horizontal_wrapped(|ui| {
+                if state.elite_active {
+                    if secondary_button(ui, palette, "停止监听").clicked() {
+                        actions.push(UiAction::WatchNextEvolution(false));
+                    }
+                } else {
+                    ui.add_enabled_ui(view.world.player.logged_in, |ui| {
+                        if primary_button(ui, palette, "开始监听下一只").clicked() {
+                            actions.push(UiAction::WatchNextEvolution(true));
+                        }
+                    });
+                    ui.weak(if view.world.player.logged_in {
+                        "15 分钟有效，仅标记能唯一核对的新精灵"
+                    } else {
+                        "进入服务器后可开启"
+                    });
+                }
+            });
+            if !state.elite_status.is_empty() {
+                ui.label(&state.elite_status);
             }
-        });
+        }
     });
 
     ui.add_space(6.0);

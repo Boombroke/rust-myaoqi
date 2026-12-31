@@ -16,7 +16,7 @@ bytemuck = { workspace = true }
 cpal = { workspace = true }
 fontdb = { workspace = true }
 futures = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
 reqwest = { workspace = true }
 ruffle_common = { workspace = true }
 ruffle_core = { workspace = true }

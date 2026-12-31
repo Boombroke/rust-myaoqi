@@ -1,7 +1,11 @@
 mod profile;
+mod ranked;
+mod bag;
 mod companion;
 mod battle_card;
 mod feedback;
+mod elite;
+mod ride;
 mod lineup;
 mod external_page;
 pub mod actions;

@@ -21,6 +21,30 @@ pub fn draw(
     view: &mut UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
+    ui.collapsing("战斗场景与背包高清立绘", |ui| {
+        let g = &mut view.settings.game;
+        ui.weak("替换默认、白虎回合及兼容的编号战场背景，保留站位、回合与技能动画。图片按 12∶7 居中裁切，只在本机显示。");
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, palette, "选择战场图片").clicked() {
+                actions.push(UiAction::Browse(crate::state::LocalFile::BattleScene));
+            }
+            if g.battle_scene_path.is_empty() {
+                ui.weak("使用游戏原图");
+            } else {
+                if ui.small_button("还原").clicked() { g.battle_scene_path.clear(); }
+                if let Some(name) = std::path::Path::new(&g.battle_scene_path).file_name() {
+                    ui.label(name.to_string_lossy().as_ref()).on_hover_text(&g.battle_scene_path);
+                }
+            }
+        });
+        toggle_row(ui, palette, "背包 H5 高清立绘", None, &mut g.backpack_hd);
+        ui.weak("可与背包改模规则联用。保存配置后下次加载生效，已经载入的素材需刷新游戏。缺少官方海报或图层不兼容时使用原图。");
+        for source in ["battle_scene", "h5_poster"] {
+            if let Some(entry) = view.recent_logs.iter().rev().find(|e| e.source == source) {
+                ui.label(format!("最近加载 · {}", entry.message));
+            }
+        }
+    });
     ui.collapsing("服饰、昵称卡和技能特效", |ui| {
         ui.weak("从这个账号的缓存中选择同版本资源。影响本机所有使用相同资源的角色，保存后下次加载生效。");
         if secondary_button(ui, palette, "扫描本地资源").clicked() {
@@ -190,7 +214,8 @@ pub fn draw(
                 .show_ui(ui, |ui| {
                     if view.world.rides.is_empty() { ui.weak("请先刷新灵骑"); }
                     for (id, balance) in &view.world.rides {
-                        ui.selectable_value(&mut state.ride_selected_id, *id, format!("#{id} · 余 {balance} 次"));
+                        let title = view.world.ride_recipe(*id).map_or("", |r| r.title.as_str());
+                        ui.selectable_value(&mut state.ride_selected_id, *id, format!("{title} #{id} · 余 {balance} 次"));
                     }
                 });
             if mini_action_button(ui, palette, "刷新灵骑").clicked() {
@@ -198,12 +223,14 @@ pub fn draw(
             }
         });
         if let Some(remaining) = view.world.recent_ride_balance(state.ride_selected_id, aoqi_telemetry::unix_millis()) {
-            ui.label(format!("剩余 {remaining} / 500 次 · 可能消耗经验和卡牌"));
+            ui.label(format!("剩余 {remaining} / 500 次"));
+            super::tab_queue::ride_cost(ui, view.world, state.ride_selected_id);
             ui.horizontal_wrapped(|ui| {
-                let max = 500 - remaining;
+                let Some(recipe) = view.world.ride_recipe(state.ride_selected_id) else { return; };
+                let max = recipe.ceiling.saturating_sub(remaining) / recipe.battles;
                 for count in [1, 10, max].into_iter().collect::<std::collections::BTreeSet<_>>() {
                     if count == 0 || count > max { continue; }
-                    if secondary_button(ui, palette, &format!("补 {count} 次")).clicked() {
+                    if secondary_button(ui, palette, &format!("补 {count} 份")).clicked() {
                         actions.push(UiAction::ChargeRide { ride_id: state.ride_selected_id, count });
                     }
                 }
@@ -213,6 +240,9 @@ pub fn draw(
         }
 
         ui.add_space(5.0);
+        if let Some(status) = &state.ride_status {
+            ui.weak(status);
+        }
         const BEAST_MODES: [&str; 3] = ["源兽转换", "五连猎神使", "五十连猎神使"];
         let b_idx = (state.beast_convert_mode as usize).min(BEAST_MODES.len() - 1);
         ui.horizontal_wrapped(|ui| {

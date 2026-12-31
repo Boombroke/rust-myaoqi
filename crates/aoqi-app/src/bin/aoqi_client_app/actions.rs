@@ -19,7 +19,7 @@ use aoqi_compat::{HostAction, HostValue};
 use aoqi_config::sanitize_account_id;
 use aoqi_ipc::{EngineControlCmd, EngineEvent};
 use aoqi_protocol::{
-    check_ranked_fairplay_guard, decode_formation_code, decode_model_rules_code,
+    decode_formation_code, decode_model_rules_code,
     encode_formation_code, encode_model_rules_code, format_mb, validate_furnace_recipe,
     validate_gift_share_url, AccountProfileSummary, AutomationCommand, BattleMode,
     CommandPriority, CultivationCheckEntry, EngineBackendKind, EngineState, FrameRateTarget,
@@ -47,6 +47,32 @@ impl ClientRuntime {
     }
 
     fn handle_single_ui_action(&mut self, action: UiAction) {
+        if self.feedback.ride.busy() && matches!(action,
+            UiAction::StartDaily | UiAction::ResumeDaily | UiAction::RequestRankedMatch(_)
+            | UiAction::TriggerSuicideGrind | UiAction::RecoverQueueCheckpoint
+            | UiAction::RunStoryTasks(_) | UiAction::ContinueStoryTask { .. }
+            | UiAction::ToggleRecordPacket(_) | UiAction::SendCustomXt { .. }
+        ) {
+            self.show_toast("请先等待灵骑操作完成".into());
+            return;
+        }
+        if (self.feedback.ranked.is_some() || self.feedback.elite.active()) && matches!(action,
+            UiAction::StartDaily | UiAction::ResumeDaily | UiAction::StartQueue
+            | UiAction::StartSingleQueue(_) | UiAction::ResumeQueue | UiAction::TriggerSuicideGrind
+            | UiAction::RunStoryTasks(_) | UiAction::ContinueStoryTask { .. }
+            | UiAction::OpenActivityEntry { .. } | UiAction::SubmitQuickCommand { .. }
+            | UiAction::ToggleRecordPacket(_) | UiAction::SendCustomXt { .. }
+            | UiAction::ApplyPreview { .. } | UiAction::ApplyFormation(_) | UiAction::ApplyBagCode(_)
+            | UiAction::WatchNextEvolution(true) | UiAction::HealAtHospital
+            | UiAction::ClearBag | UiAction::ChallengeTreasureVault(_) | UiAction::ChargeRide { .. }
+        ) {
+            self.show_toast(if self.feedback.elite.active() {
+                "请先在设置中停止自动精英监听"
+            } else {
+                "排位进行中，请先停止连续排位"
+            }.into());
+            return;
+        }
         match action {
             UiAction::Browse(kind) => self.pick_file(kind),
             // --- Engine & Performance ---
@@ -428,7 +454,7 @@ impl ClientRuntime {
             }
             UiAction::RefreshResources => {
                 self.submit_action("材料", "MaterialExtension", "3_0", json!({}));
-                self.submit_action("背包", "UserExtension", "2_1_10", json!({}));
+                self.submit_action("背包", "PJXExtension", "2_1_10", json!({}));
             }
             UiAction::ExportResourceLogsCsv => {
                 let csv = self.hub.export_material_changes_csv();
@@ -619,6 +645,9 @@ impl ClientRuntime {
                 self.queue_in_flight = None;
                 self.queue_next_step_at = None;
                 self.queue_notified_terminal = false;
+                if !self.arm_ride(&cfg) {
+                    return;
+                }
                 let show_card = self.settings.game.show_queue_card && !cfg.headless;
                 self.hub.start_queue(cfg);
                 if show_card {
@@ -652,6 +681,7 @@ impl ClientRuntime {
             UiAction::CancelQueue => {
                 self.queue_in_flight = None;
                 self.queue_next_step_at = None;
+                self.feedback.ride.disarm();
                 self.hub.cancel_queue();
                 self.sync_queue_headless();
                 self.show_toast("刷关队列已停止".to_owned());
@@ -660,6 +690,7 @@ impl ClientRuntime {
                 self.queue_in_flight = None;
                 self.queue_next_step_at = None;
                 self.queue_notified_terminal = false;
+                self.feedback.ride.disarm();
                 self.hub.reset_queue_progress();
                 self.sync_queue_headless();
                 self.show_toast("刷关进度已重置回第 1 阶段".to_owned());
@@ -747,6 +778,7 @@ impl ClientRuntime {
                     self.queue_next_step_at = Some(Instant::now() +
                         Duration::from_millis(suicide_cfg.suicide_interval_ms.clamp(200, 10_000)));
                     self.queue_notified_terminal = false;
+                    self.feedback.ride.disarm();
                     self.hub.start_queue(suicide_cfg);
                     self.feedback.queue_checks_due = true;
                     self.show_toast("单次挑战已排队，开始前可停止队列".to_owned());
@@ -758,6 +790,7 @@ impl ClientRuntime {
             }
             UiAction::RecoverQueueCheckpoint => match self.hub.recover_queue_checkpoint(None) {
                 Ok(true) => {
+                    self.feedback.ride.disarm();
                     self.hub.pause_queue();
                     self.queue_in_flight = None;
                     self.queue_next_step_at = None;
@@ -889,17 +922,8 @@ impl ClientRuntime {
                 Err(msg) => self.show_toast(msg.to_owned()),
                 Ok(url) => self.submit_action("访客福袋","TimelinessActExtension","guest_gift_claim",json!({"share_url":url})),
             },
-            UiAction::RequestRankedMatch => {
-                let world=self.hub.world_snapshot();
-                if world.arena_rank_label.is_none() || world.arena_weekly_active.is_none() {
-                    self.show_toast("未同步段位与周活跃，已阻止提交".into());
-                    return;
-                }
-                match check_ranked_fairplay_guard(world.arena_rank_label.as_deref(),world.arena_weekly_active) {
-                    Err(msg)=>self.show_toast(msg.to_owned()),
-                    Ok(())=>self.submit_action("单次排位匹配","RankArenaExtension","rank_match_start",json!({})),
-                }
-            }
+            UiAction::RequestRankedMatch(limit) => self.begin_ranked(limit),
+            UiAction::StopRanked => self.end_ranked("停止自动操作，进行中的匹配请在游戏内接管"),
             UiAction::RequestStarHunt {gold_limit,stop_id} => {
                 if gold_limit == 0 || stop_id == 0 {
                     self.show_toast("请同时填写金币上限和目标编号".into());
@@ -959,7 +983,7 @@ impl ClientRuntime {
                     self.show_toast("请填写背包名称，不能包含分隔符 | 或换行".into());
                     return;
                 }
-                self.request_lineup(super::lineup::LineupRequest::SaveBag(name.to_owned()));
+                self.request_bag(super::bag::BagRequest::Save(name.to_owned()));
             }
             UiAction::ApplyBagCode(name) => {
                 let Some(bp) = self.settings.game.bag_presets.iter().find(|b| b.name == name).cloned() else {
@@ -969,17 +993,11 @@ impl ClientRuntime {
                 if aoqi_protocol::BagCodePreset::from_pets(&bp.name, bp.pet_ids.clone(), bp.updated_at_ms)
                     .as_ref() != Some(&bp) {
                     self.show_toast("背包码和精灵编号不一致，请重新保存".into());
-                } else if self.confirm_cost(&format!("确认替换游戏内出战背包？\n{}", bp.code)) {
-                    self.hub.discard_lineup();
-                    self.submit_action(&format!("应用背包码「{name}」"),"UserExtension","2_1_11",json!({"pet_ids":bp.pet_ids}));
+                } else {
+                    self.request_bag(super::bag::BagRequest::Prepare(bp.pet_ids));
                 }
             }
-            UiAction::ClearBag => {
-                if self.confirm_cost("确认清空当前游戏出战背包？") {
-                    self.hub.discard_lineup();
-                    self.submit_action("清空背包","UserExtension","2_1_12",json!({"clear":true}));
-                }
-            }
+            UiAction::ClearBag => self.request_bag(super::bag::BagRequest::Prepare(Vec::new())),
             UiAction::RemoveBagCode(name) => {
                 if !self.confirm_local(&format!("确认删除本地背包码「{name}」？")) {
                     return;
@@ -1017,29 +1035,7 @@ impl ClientRuntime {
 
             // --- Other: Ride, Beast, Clothes, Alliance Power, Lucky DID (其它) ---
             UiAction::RefreshRides => self.refresh_rides(),
-            UiAction::ChargeRide { ride_id, count } => {
-                if self.feedback.waiting("RideExtension", "ride_charge")
-                    || self.feedback.waiting("RideExtension", "ride_list")
-                    || self.queue_in_flight.is_some() || self.hub.queue_snapshot().state == QueueRunState::Running
-                    || self.ui_app.state.record_mode != PacketRecordMode::Idle {
-                    self.show_toast("请先停止录制或暂停队列，并等待当前操作完成".into());
-                    return;
-                }
-                let Some(before) = self.hub.world_snapshot().recent_ride_balance(ride_id, unix_millis()) else {
-                    self.show_toast("缺少最近 30 秒内的灵骑回包，请刷新后重试".into());
-                    return;
-                };
-                if count == 0 || count > 500 - before {
-                    self.show_toast("充能次数无效或将超过 500 次".into());
-                } else if self.confirm_cost(&format!("灵骑 #{ride_id} 当前剩余 {before} 次，确认提交 {count} 次充能？可能消耗经验与卡牌，实际消耗以游戏为准。")) {
-                    if !self.hub.consume_ride_quote(ride_id, count, before) {
-                        self.show_toast("灵骑次数已变动或过期，请刷新后重新核对".into());
-                        return;
-                    }
-                    self.ui_snapshots_dirty = true;
-                    self.submit_action("灵骑充能","RideExtension","ride_charge",json!({"ride_id":ride_id,"count":count}));
-                }
-            }
+            UiAction::ChargeRide { ride_id, count } => self.manual_charge(ride_id, count),
             UiAction::RefreshBeasts => self.submit_action("刷新源兽","SourceBeastExtension","beast_list",json!({})),
             UiAction::ConvertBeast { mode } => {
                 let cmd=match mode {1=>"beast_hunt_5",2=>"beast_hunt_50",0=>"beast_convert",_=>return};
@@ -1065,6 +1061,7 @@ impl ClientRuntime {
             UiAction::RecordBeforeEvolution => self.request_lineup(super::lineup::LineupRequest::Before),
             UiAction::CompareAfterEvolution => self.request_lineup(super::lineup::LineupRequest::After),
             UiAction::ClearEvolutionRecord => self.clear_evolution_record(),
+            UiAction::WatchNextEvolution(start) => self.toggle_elite_watch(start),
             UiAction::ApplyFormation(name) => {
                 if let Some((ext,cmd,params))=self.hub.resolve_formation_apply_xt(&name) {
                     if !self.confirm_cost(&format!("确认将「{name}」应用到游戏内？提交后请核对实际站位。")) {
@@ -1230,6 +1227,10 @@ impl ClientRuntime {
                     );
                     self.pending_login_url = Some(target.clone());
                     self.login_phase = LoginPhase::Requested;
+                    if self.login_backdrop.is_none() {
+                        self.login_backdrop = self.load_login_backdrop();
+                        self.ui_app.state.login_backdrop = self.login_backdrop.as_ref().map(|t| t.id());
+                    }
                     self.login_status_text = "游戏正在等待官方登录".to_owned();
                     self.ui_dirty = true;
                     self.broadcast_ipc(EngineEvent::WebLoginRequested { url: target, kind });
@@ -1378,9 +1379,11 @@ impl ClientRuntime {
             }
             LoginState::WaitingUserLogin { browser, .. } => {
                 self.login_status_text =
-                    format!("请在 {browser} 中完成登录，登录后将返回游戏");
+                    format!("请在 {browser} 中于 10 分钟内完成登录，登录后将返回游戏");
             }
             LoginState::Succeeded { cookie_count } => {
+                self.login_backdrop = None;
+                self.ui_app.state.login_backdrop = None;
                 let captured = self
                     .login_session
                     .as_ref()
@@ -1427,10 +1430,14 @@ impl ClientRuntime {
             LoginState::Failed(err) => {
                 self.login_session = None;
                 self.login_phase = LoginPhase::Failed;
-                self.login_status_text = format!("登录失败：{err}");
+                self.login_status_text = if err == aoqi_auth::AuthError::Timeout.to_string() {
+                    "登录等待超时".into()
+                } else {
+                    format!("登录失败：{err}")
+                };
                 self.logger
                     .log_src(LogLevel::Warn, "auth", format!("官方登录失败: {err}"));
-                self.show_toast(format!("登录失败：{err}"));
+                self.show_toast(self.login_status_text.clone());
                 self.ui_dirty = true;
             }
         }
@@ -1469,11 +1476,10 @@ impl ClientRuntime {
                     },
                     "packet_tap",
                     format!(
-                        "{:?} {}/{} -> {}",
+                        "{:?} {}/{}",
                         pkt.direction,
                         pkt.ext,
-                        pkt.cmd,
-                        pkt.raw_preview.chars().take(140).collect::<String>()
+                        pkt.cmd
                     ),
                 );
             }
@@ -1540,16 +1546,15 @@ impl ClientRuntime {
                             self.queue_next_step_at =
                                 Some(Instant::now() + Duration::from_millis(dir.cooldown_ms));
                         }
-                        // Trigger MyPura post-battle auto-recovery / hospital heal when enabled.
-                        if let Some(engine) = self.engine.as_ref() {
-                            if (self.settings.game.auto_recovery || (was_queued && self.settings.queue.hospital_heal))
-                                && self.hub.queue_snapshot().state != QueueRunState::Failed
-                            {
-                                let (ext, cmd, params) = build_auto_recovery_xt();
-                                if let Err(err) = engine.send_xt(&ext, &cmd, &params) {
-                                    self.hub.suspend_queue("战后回血请求失败，请核对当前状态");
-                                    self.show_toast(format!("回血请求失败：{err}"));
-                                }
+                        if (self.settings.game.auto_recovery || (was_queued && self.settings.queue.hospital_heal))
+                            && self.hub.queue_snapshot().state != QueueRunState::Failed
+                            && self.feedback.ranked.is_none()
+                            && !self.feedback.waiting("PJXExtension", "2_1_18")
+                        {
+                            let (ext, cmd, params) = build_auto_recovery_xt();
+                            self.submit_action("战后免费回血", &ext, &cmd, params);
+                            if was_queued && !self.feedback.waiting(&ext, &cmd) {
+                                self.hub.suspend_queue("战后回血请求失败，请核对当前状态");
                             }
                         }
                         self.broadcast_ipc(EngineEvent::BattleCaptured {
@@ -1613,7 +1618,7 @@ impl ClientRuntime {
         }
 
         // 2. Drive DailyEngine state machine.
-        if self.hub.auto_daily_on_login(&self.settings.daily_preset) {
+        if self.feedback.ranked.is_none() && self.hub.auto_daily_on_login(&self.settings.daily_preset) {
             self.daily_wait_until = None;
             self.daily_event_deadline = None;
             self.show_toast("进服自动项目已启动，仅执行已勾选的联盟签到。".into());
@@ -1696,7 +1701,14 @@ impl ClientRuntime {
             } else if self.queue_checks_waiting() {
                 // Run checks after cooldown so a long delay cannot expire the readings.
                 return;
-            } else if let Some(dir) = self.hub.step_queue() {
+            } else if let Some(step) = self.hub.step_queue_or_refill(self.feedback.ride.authorized_id()) {
+                let dir = match step {
+                    Ok(dir) => dir,
+                    Err(id) => {
+                        self.auto_charge(id);
+                        return;
+                    }
+                };
                 let (ext, cmd_name, params) = dir.resolve_xt_command();
                 if (dir.target_code.trim().is_empty() && dir.recorded_cmd.is_none())
                     || (ext == "ArenaExtension" && cmd_name == "16_24_A") {
@@ -1894,6 +1906,9 @@ impl ClientRuntime {
     }
 
     fn reload_movie(&mut self, url_override: Option<String>) {
+        self.end_ranked("游戏已关闭或重新加载");
+        self.expire_ride(Instant::now(), false);
+        if self.feedback.elite.active() { self.toggle_elite_watch(false); }
         let Some(engine) = self.engine.as_mut() else {
             self.start_or_restart_engine(false);
             return;
@@ -1944,6 +1959,8 @@ impl ClientRuntime {
     }
 
     pub(super) fn reset_web_login(&mut self) {
+        self.login_backdrop = None;
+        self.ui_app.state.login_backdrop = None;
         self.external_page = None;
         if let Some(mut session) = self.login_session.take() {
             session.cancel();
@@ -2227,7 +2244,7 @@ impl ClientRuntime {
             return false;
         }
         let needs_lineup = self.hub.queue_needs_lineup();
-        if self.lineup_write_pending() {
+        if self.lineup_write_pending() || self.feedback.waiting("PJXExtension", "2_1_18") {
             return true;
         }
         let needs_ride = self.hub.queue_ride_target().is_some();
@@ -2243,25 +2260,13 @@ impl ClientRuntime {
             }
         }
         (needs_lineup && self.feedback.waiting("PJXExtension", "2_2_10"))
-            || (needs_ride && (self.feedback.waiting("RideExtension", "ride_list")
-                || self.feedback.waiting("RideExtension", "ride_charge")))
-    }
-
-    fn refresh_rides(&mut self) {
-        if self.feedback.waiting("RideExtension", "ride_list")
-            || self.feedback.waiting("RideExtension", "ride_charge") {
-            self.show_toast("灵骑操作等待回包中，请勿重复提交".into());
-            return;
-        }
-        self.hub.discard_rides();
-        self.ui_snapshots_dirty = true;
-        self.submit_action("刷新灵骑", "RideExtension", "ride_list", json!({}));
+            || self.feedback.ride.busy()
     }
 
     pub(super) fn lineup_write_pending(&self) -> bool {
         self.feedback.waiting("PJXExtension", "2_2_11")
-            || self.feedback.waiting("UserExtension", "2_1_11")
-            || self.feedback.waiting("UserExtension", "2_1_12")
+            || self.feedback.bag.is_some()
+            || self.feedback.waiting("PJXExtension", "2_1_11")
     }
 
     pub(super) fn confirm_cost(&mut self, question: &str) -> bool {
@@ -2285,7 +2290,8 @@ impl ClientRuntime {
             Replay => ("打开战报", "*.json"),
             FormationLibrary => ("导入阵型库", "*.json"),
             Poster => ("选择战前海报", "*.png;*.jpg;*.jpeg"),
-            Background => ("选择战斗背景", "*.png;*.jpg;*.jpeg"),
+            Background => ("选择名片背景", "*.png;*.jpg;*.jpeg"),
+            BattleScene => ("选择战斗场景图片", "*.png;*.jpg;*.jpeg"),
         };
         let owner = self.tool_window.as_ref().and_then(|tw| tw.hwnd).or(self.hwnd).unwrap_or(0);
         match aoqi_win32::dialogs::choose_file(owner, title, pattern) {
@@ -2311,6 +2317,13 @@ impl ClientRuntime {
                     LegacyIni => self.ui_app.state.legacy_ini_import_path = value,
                     Poster => self.settings.game.poster_path = value,
                     Background => self.settings.game.background_path = value,
+                    BattleScene => match aoqi_engine::battle_scene_dimensions(&path) {
+                        Ok((w, h)) => {
+                            self.settings.game.battle_scene_path = value;
+                            self.show_toast(format!("已选 {w}×{h} 图片，保存后下次加载战斗背景时应用"));
+                        }
+                        Err(e) => self.show_toast(format!("无法使用该战斗背景：{e}")),
+                    },
                 }
             }
             Ok(None) => {}
@@ -2419,6 +2432,8 @@ impl ClientRuntime {
     }
 
     pub fn stop_engine(&mut self) {
+        self.end_ranked("游戏已关闭或重新加载");
+        if self.feedback.elite.active() { self.toggle_elite_watch(false); }
         self.reset_web_login();
         self.engine = None;
         if let Some(id) = self.stage_texture_id.take() {

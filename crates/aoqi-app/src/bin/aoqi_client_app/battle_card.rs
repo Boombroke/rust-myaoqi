@@ -44,6 +44,42 @@ fn load(ctx: &egui::Context, name: &str, raw: &str) -> Result<Option<TextureHand
 }
 
 impl ClientRuntime {
+    /// Read only the cached loader artwork. Do not execute any movie tags or
+    /// make extra requests on the login path.
+    pub(super) fn load_login_backdrop(&self) -> Option<TextureHandle> {
+        use ruffle_core::swf::{decompress_swf, parse_swf, Tag};
+        let bytes = self.cache.login_backdrop()?;
+        if bytes.len() > 4_000_000
+            || u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) > 8_000_000
+        {
+            return None;
+        }
+        let raw = decompress_swf(bytes.as_slice()).ok()?;
+        let movie = parse_swf(&raw).ok()?;
+        let jpeg = movie.tags.iter().find_map(|tag| match tag {
+            Tag::DefineBitsJpeg2 { id: 1, jpeg_data } => Some(*jpeg_data),
+            _ => None,
+        })?;
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(3840);
+        limits.max_image_height = Some(2240);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let img = reader.decode().ok()?.to_rgba8();
+        if (img.width() as f32 / img.height() as f32 - 12.0 / 7.0).abs() > 0.06 {
+            return None;
+        }
+        let pixels =
+            ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
+        Some(self.egui_winit.egui_ctx().load_texture(
+            "游戏登录背景",
+            pixels,
+            TextureOptions::LINEAR,
+        ))
+    }
+
     pub(super) fn show_battle_card(&mut self, title: String, preview: bool) -> Option<Instant> {
         let ctx = self.egui_winit.egui_ctx();
         let game = &self.settings.game;

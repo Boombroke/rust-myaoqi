@@ -134,8 +134,15 @@ pub fn draw_stage(
         let playing = view.world.player.logged_in
             && view.automation.socket_connected
             && view.stage_texture.is_some();
-        let show_welcome = !playing && login;
-        if show_welcome || matches!(view.stage_load, StageLoad::Failed | StageLoad::Stopped) {
+        let live_title = !playing && !is_headless && view.stage_load == StageLoad::Ready
+            && state.login_backdrop.is_some()
+            && matches!(view.login_phase, LoginPhase::Requested | LoginPhase::Cancelled);
+        let show_welcome = !playing && login && !live_title;
+        if let Some(id) = state.login_backdrop.filter(|_| live_title) {
+            draw_sky(&ui.painter_at(full_rect), full_rect, palette.accent);
+            ui.painter().image(id, stage_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), Color32::WHITE);
+            output.stage_overlay_rects.push(stage_rect);
+        } else if show_welcome || matches!(view.stage_load, StageLoad::Failed | StageLoad::Stopped) {
             draw_welcome(ui, full_rect, palette, view, &mut output.actions);
             output.stage_overlay_rects.push(full_rect);
         } else if is_headless {
@@ -353,6 +360,28 @@ pub fn draw_stage(
             }
             output.stage_overlay_rects.push(rect);
             if ui.ctx().pointer_hover_pos().is_some_and(|pos| rect.contains(pos)) {
+                output.stage_hovered = false;
+            }
+        }
+
+        // The web-login movie renders a blank stage. Its cached loader artwork
+        // stays local and is never used after login.
+        if live_title {
+            let cancelled = view.login_phase == LoginPhase::Cancelled;
+            // Keep the baked-in update headline and weekly event text readable.
+            let center = stage_rect.center_bottom() - Vec2::new(0., stage_rect.height() * 0.21);
+            let width = if cancelled { 156. } else { 296. };
+            let strip = Rect::from_center_size(center, Vec2::new(width, 52.));
+            ui.painter().rect_filled(strip, 13, Color32::from_rgba_unmultiplied(9, 23, 45, 238));
+            if cancelled {
+                if welcome_button(ui, center, 138., "重新登录", palette, false) {
+                    output.actions.push(UiAction::OpenWebLogin(view.pending_login_url.map(str::to_owned)));
+                }
+            } else {
+                draw_login_buttons(ui, center, palette, view, &mut output.actions);
+            }
+            output.stage_overlay_rects.push(strip);
+            if ui.ctx().pointer_hover_pos().is_some_and(|pos| strip.contains(pos)) {
                 output.stage_hovered = false;
             }
         }
@@ -730,6 +759,9 @@ fn draw_welcome(
             LoginPhase::Requested => ("奥奇传说", "通过百田、QQ 或微信登录，完成后返回游戏", None),
             LoginPhase::InProgress => ("等待登录", view.login_status_text, None),
             LoginPhase::Cancelled => ("登录已取消", "可以重新打开登录窗口，或重新加载游戏", None),
+            LoginPhase::Failed if view.login_status_text == "登录等待超时" => (
+                "登录等待超时", "请重新打开官方登录窗口，并在 10 分钟内完成登录", None,
+            ),
             LoginPhase::Failed => ("登录未完成", "请检查默认浏览器及网络连接后重试", None),
             LoginPhase::Idle => (
                 "奥奇传说",
