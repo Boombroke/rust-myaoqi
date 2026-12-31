@@ -43,6 +43,9 @@ impl ClientRuntime {
         packet: &XtPacket,
     ) -> String {
         let Some(spec) = aoqi_automation::world::formation_from_reply(packet) else {
+            if let Some(id) = aoqi_automation::world::missing_active_formation(packet) {
+                return format!("服务器未返回当前阵型 #{id} 的站位，请打开游戏内战术面板核对");
+            }
             return "回包中未找到有效的当前阵容，请在游戏里核对出战状态".into();
         };
         match request {

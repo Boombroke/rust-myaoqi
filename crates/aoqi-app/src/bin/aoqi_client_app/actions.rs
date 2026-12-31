@@ -48,7 +48,7 @@ impl ClientRuntime {
 
     fn handle_single_ui_action(&mut self, action: UiAction) {
         if self.feedback.ride.busy() && matches!(action,
-            UiAction::StartDaily | UiAction::ResumeDaily | UiAction::RequestRankedMatch(_)
+            UiAction::StartDaily | UiAction::ResumeDaily | UiAction::RequestRankedMatch(..)
             | UiAction::TriggerSuicideGrind | UiAction::RecoverQueueCheckpoint
             | UiAction::RunStoryTasks(_) | UiAction::ContinueStoryTask { .. }
             | UiAction::ToggleRecordPacket(_) | UiAction::SendCustomXt { .. }
@@ -922,7 +922,7 @@ impl ClientRuntime {
                 Err(msg) => self.show_toast(msg.to_owned()),
                 Ok(url) => self.submit_action("访客福袋","TimelinessActExtension","guest_gift_claim",json!({"share_url":url})),
             },
-            UiAction::RequestRankedMatch(limit) => self.begin_ranked(limit),
+            UiAction::RequestRankedMatch(limit, goal) => self.begin_ranked(limit, goal),
             UiAction::StopRanked => self.end_ranked("停止自动操作，进行中的匹配请在游戏内接管"),
             UiAction::RequestStarHunt {gold_limit,stop_id} => {
                 if gold_limit == 0 || stop_id == 0 {

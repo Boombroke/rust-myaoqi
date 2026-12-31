@@ -5,7 +5,7 @@ use aoqi_config::{AppSettings, HardwareProfile};
 use aoqi_protocol::{
     AutomationStatusSnapshot, BattleMode, BattleSummary, EngineBackendKind, ExchangeShopId,
     ExternalInterfaceLogEntry, FormationSpec, FrameRateTarget, GraphicsBackendPref, GrindAction,
-    PacketRecordMode, PerformancePreset, ResolutionTarget, ResourceCategory, StageQualityPref,
+    PacketRecordMode, PerformancePreset, RankedGoal, ResolutionTarget, ResourceCategory, StageQualityPref,
     TelemetrySnapshot, ThemeKind, WorldSnapshot, XtPacket,
 };
 use aoqi_telemetry::{LogEntry, LogLevel};
@@ -142,7 +142,7 @@ pub enum UiAction {
     },
     RunGoldenEgg,
     ClaimGuestGiftBag(String),
-    RequestRankedMatch(u8),
+    RequestRankedMatch(u8, RankedGoal),
     StopRanked,
     RequestStarHunt {
         gold_limit: u64,
@@ -486,6 +486,7 @@ pub struct UiState {
     pub rank_active: bool,
     pub rank_status: String,
     pub rank_limit: u8,
+    pub rank_goal: RankedGoal,
     pub star_hunt_gold_limit: u64,
     pub star_hunt_stop_id: u32,
     pub red_packet_listening: bool,
@@ -612,6 +613,7 @@ impl UiState {
             rank_active: false,
             rank_status: String::new(),
             rank_limit: 1,
+            rank_goal: RankedGoal::default(),
             star_hunt_gold_limit: 500_000,
             star_hunt_stop_id: 0,
             red_packet_listening: false,

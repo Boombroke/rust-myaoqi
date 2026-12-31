@@ -398,11 +398,12 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            // Track only the two native qualifying panels as they register
-            // their controls. No global player state or retained AVM2 roots.
-            if user_arguments.len() >= 2
+            // Track native qualifying panels while they register/look up
+            // controls. No global player state or retained AVM2 roots.
+            if user_arguments.len() >= 1
                 && let Value::String(key) = user_arguments.get_at(0)
-                && (*key == *b"btnStartMatch" || *key == *b"btnReady")
+                && (*key == *b"btnStartMatch" || *key == *b"btnReady"
+                    || *key == *b"btnClose" || *key == *b"spResult.spMyFight")
                 && let Some(panel) = receiver.as_object()
                 && method.bound_class().is_some_and(|c| *c.name().local_name() == *b"AQGPanel")
             {
@@ -417,6 +418,14 @@ pub fn exec<'gc>(
                         && *ns == *b"mmo.qualifyingcompetition.view.panel.fight"
                     {
                         activation.context.avm2.ranked_panels[1] = Some(panel.downgrade());
+                    } else if *name.local_name() == *b"QCResultPanel"
+                        && *ns == *b"mmo.qualifyingcompetition.view.panel.fight"
+                    {
+                        activation.context.avm2.ranked_panels[2] = Some(panel.downgrade());
+                    } else if *name.local_name() == *b"QCFightDetailPanel"
+                        && *ns == *b"mmo.qualifyingcompetition.view.panel.fight"
+                    {
+                        activation.context.avm2.ranked_panels[3] = Some(panel.downgrade());
                     }
                 }
             }

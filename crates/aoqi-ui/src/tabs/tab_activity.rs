@@ -1,7 +1,7 @@
 //! Activity catalog, single submissions and local chat notifications.
 
 use aoqi_protocol::{
-    SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
+    RankedGoal, SPIRIT_ACTIVITY_CATALOG, WEEKLY_ACTIVITY_CATALOG,
 };
 use egui::{Button, CornerRadius, DragValue, Frame, Grid, Margin, RichText, Stroke, Ui, Vec2};
 
@@ -259,7 +259,19 @@ fn draw_special_activities(
 
     card(ui, palette, Some("排位赛"), None, |ui| {
         ui.label("先在游戏中打开排位主面板并设置守阵。每场自动匹配、准备，结算后复核累计场次。");
-        ui.weak("传说、王者、周活跃达到 100 或无法核对段位时停止。停止后不会自动退赛。");
+        ui.weak("传说、王者、未定级或资料不全时停止。停止后不会自动退赛。");
+        if !state.rank_active {
+            ui.horizontal_wrapped(|ui| {
+                for goal in [RankedGoal::Weekly100, RankedGoal::Weekly150, RankedGoal::MatchesOnly] {
+                    ui.selectable_value(&mut state.rank_goal, goal, goal.label());
+                }
+            });
+            if state.rank_goal == RankedGoal::MatchesOnly {
+                ui.weak("不因周活跃达标停止，本轮最多 2 场。");
+            } else {
+                ui.weak("达到所选周活跃目标或场次上限即停止。");
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if state.rank_active {
                 if danger_button(ui, palette, "停止连续排位").clicked() {
@@ -267,10 +279,12 @@ fn draw_special_activities(
                 }
             } else {
                 ui.label("最多");
-                ui.add(DragValue::new(&mut state.rank_limit).range(1..=10).suffix(" 场"));
+                let max = state.rank_goal.max_matches();
+                state.rank_limit = state.rank_limit.clamp(1, max);
+                ui.add(DragValue::new(&mut state.rank_limit).range(1..=max).suffix(" 场"));
                 ui.add_enabled_ui(view.automation.socket_connected, |ui| {
                     if primary_button(ui, palette, "核对并开始").clicked() {
-                        actions.push(UiAction::RequestRankedMatch(state.rank_limit));
+                        actions.push(UiAction::RequestRankedMatch(state.rank_limit, state.rank_goal));
                     }
                 });
             }

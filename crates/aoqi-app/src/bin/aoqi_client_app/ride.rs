@@ -23,6 +23,7 @@ const PET: &str = "PJXExtension";
 pub struct RideSession {
     budget: Option<(u32, Recipe, u32)>,
     pending: Option<Request>,
+    receipt: Option<String>,
 }
 
 struct Request {
@@ -56,6 +57,7 @@ impl RideSession {
                 verify: Some(_), ..
             }) => Some("核对上阵次数、经验池和材料卡".into()),
             Some(Phase::Read { .. }) => Some("正在读取灵骑余量".into()),
+            None if self.budget.is_none() => self.receipt.clone(),
             None => self.budget.as_ref().map(|(_, _, left)| {
                 if *left == 0 {
                     "本轮授权已用完，下次耗尽时暂停".into()
@@ -171,6 +173,7 @@ impl ClientRuntime {
     }
 
     fn ride_failed(&mut self, why: &str) {
+        self.feedback.ride.receipt = Some(why.to_owned());
         self.feedback.ride = RideSession::default();
         self.hub.discard_rides();
         if self.hub.queue_ride_target().is_some() && self.queue_in_flight.is_none() {
@@ -204,6 +207,7 @@ impl ClientRuntime {
     }
 
     fn request_stock(&mut self, verify: Option<Order>) {
+        self.feedback.ride.receipt = None;
         self.hub.discard_rides();
         self.ui_snapshots_dirty = true;
         let sent_ms = unix_millis();
@@ -357,7 +361,12 @@ impl ClientRuntime {
                     if let Some((_, _, left)) = &self.feedback.ride.budget {
                         self.show_toast(format!("充能已核实，本轮还可补 {left} 份"));
                     } else {
-                        self.show_toast("已核实充能后的上阵次数、经验和卡牌".into());
+                        let receipt = format!(
+                            "已核实 {} #{} 上阵 {} → {} 次，消耗 {} 经验和 {} 张卡。已打开的游戏列表需重新打开。",
+                            order.recipe.title, order.id, order.before, order.after(), order.cost(), order.cards.len()
+                        );
+                        self.feedback.ride.receipt = Some(receipt);
+                        self.show_toast("充能已核实，请重开游戏内灵骑列表查看".into());
                     }
                 }
                 self.feedback.ride.pending = None;
@@ -368,6 +377,9 @@ impl ClientRuntime {
     }
 
     pub(super) fn expire_ride(&mut self, now: Instant, connected: bool) {
+        if !connected {
+            self.feedback.ride.receipt = None;
+        }
         if !connected
             || (self.feedback.ride.budget.is_some()
                 && matches!(

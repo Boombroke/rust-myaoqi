@@ -130,7 +130,7 @@ pub struct Avm2<'gc> {
 
     // Per-player, weak references only. Closing a panel or switching movies must
     // never keep a display tree or callbacks alive.
-    pub(crate) ranked_panels: [Option<object::WeakObject<'gc>>; 2],
+    pub(crate) ranked_panels: [Option<object::WeakObject<'gc>>; 4],
 
     /// System classes.
     system_classes: Option<SystemClasses<'gc>>,
@@ -223,7 +223,7 @@ impl<'gc> Avm2<'gc> {
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             playerglobals_domain,
             stage_domain,
-            ranked_panels: [None; 2],
+            ranked_panels: [None; 4],
             system_classes: None,
             system_class_defs: None,
             toplevel_global_object: None,

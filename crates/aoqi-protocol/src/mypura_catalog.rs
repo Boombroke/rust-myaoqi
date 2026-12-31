@@ -708,19 +708,55 @@ pub fn validate_lineup(slots: &[FormationSlot]) -> Result<(), String> {
     Ok(())
 }
 
-/// Exact MyPura 2.0.1 fair-play guard for Ranked script (`活动 -> 排位脚本`).
+/// A per-run choice. The MyPura 2.0.1 limit remains the default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RankedGoal {
+    #[default]
+    Weekly100,
+    Weekly150,
+    MatchesOnly,
+}
+
+impl RankedGoal {
+    pub fn max_matches(self) -> u8 {
+        match self {
+            Self::MatchesOnly => 2,
+            Self::Weekly100 | Self::Weekly150 => 10,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Weekly100 => "周活跃 100",
+            Self::Weekly150 => "周活跃 150",
+            Self::MatchesOnly => "仅按场数",
+        }
+    }
+
+    pub fn check(self, rank: &str, week: u32) -> Result<(), &'static str> {
+        if rank.trim().is_empty() || rank.contains("未定级") {
+            return Err("无法确认段位，已停止自动排位。");
+        }
+        if rank.contains("传说") || rank.contains("王者") {
+            return Err("已达到传说或王者段位，已停止自动排位。");
+        }
+        match self {
+            Self::Weekly100 if week >= 100 => Err("本周活跃已达 100，已停止自动排位。"),
+            Self::Weekly150 if week >= 150 => Err("本周活跃已达 150，已停止自动排位。"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Original MyPura 2.0.1 weekly limit for callers using the default policy.
 pub fn check_ranked_fairplay_guard(
     rank_label: Option<&str>,
     weekly_active: Option<u32>,
 ) -> Result<(), &'static str> {
-    let is_legend = rank_label.is_some_and(|r| r.contains("传说") || r.contains("王者"));
-    let weekly_full = weekly_active.is_some_and(|w| w >= 100);
-    if is_legend || weekly_full {
-        return Err(
-            "传说、王者或本周活跃已达 100，已停止自动排位。",
-        );
-    }
-    Ok(())
+    RankedGoal::default().check(
+        rank_label.ok_or("无法确认段位，已停止自动排位。")?,
+        weekly_active.ok_or("无法确认周活跃，已停止自动排位。")?,
+    )
 }
 
 /// Validates a GuoBao / Guest Gift Bag share URL (`活动 -> 访客福袋`).

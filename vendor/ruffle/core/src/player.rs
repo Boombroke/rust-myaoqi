@@ -2104,18 +2104,17 @@ impl Player {
         let frame_time = Duration::from_nanos(frame_time as u64);
         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
             LoadBehavior::Streaming => (
-                // Allow up to 4 MB of already-decompressed SWF tags to preload per tick
-                // within an 8 ms frame budget (upstream 10_000 bytes/tick throttled in-RAM
-                // SWFs to ~250 KB/s and added seconds of artificial waterfall delay!).
+                // The operation count is a time-check interval, not a per-frame cap.
+                // Check often enough to yield while decoding battle assets.
                 ExecutionLimit::with_max_ops_and_time(
-                    4_000_000,
+                    ExecutionLimit::SWF_CHECK_INTERVAL,
                     frame_time.min(Duration::from_millis(8)),
                 ),
                 true,
             ),
             LoadBehavior::Delayed => (
                 ExecutionLimit::with_max_ops_and_time(
-                    4_000_000,
+                    ExecutionLimit::SWF_CHECK_INTERVAL,
                     frame_time.min(Duration::from_millis(8)),
                 ),
                 false,
@@ -2942,13 +2941,85 @@ impl Player {
     /// validation, dialogs, preparation logic and callbacks in control.
     /// Returns false while the panel is loading, disabled or covered.
     pub fn click_aoqi_ranked_button(&mut self, ready: bool) -> bool {
+        self.aoqi_ranked_button(usize::from(ready), true)
+    }
+
+    /// Only check for an accessible result, detail or main panel. A running
+    /// battle or locked result animation is not a safe time to query again.
+    pub fn aoqi_ranked_playback_finished(&mut self) -> bool {
+        [2, 3, 0, 4].into_iter().any(|slot| self.aoqi_ranked_button(slot, false))
+    }
+
+    pub fn close_aoqi_ranked_battle_notice(&mut self) -> bool {
+        self.aoqi_ranked_button(4, true)
+    }
+
+    pub fn close_aoqi_ranked_result(&mut self, detail: bool) -> bool {
+        self.aoqi_ranked_button(2 + usize::from(detail), true)
+    }
+
+    /// The battle movie's final OK is a native SimpleButton, separate from
+    /// the FairyGUI league results. Many *other* panels have an "ok" child,
+    /// including evolution, item collection and experience. Never accept
+    /// those panels or a button below an unrecognised intermediate parent.
+    fn aoqi_battle_notice<'gc>(context: &UpdateContext<'gc>) -> Option<DisplayObject<'gc>> {
+        use crate::avm2::TObject;
+        let mut pending: Vec<_> = context.stage.iter_render_list().collect();
+        let mut found = None;
+        while let Some(obj) = pending.pop() {
+            if !obj.visible() || obj.alpha() <= 0.0 {
+                continue;
+            }
+            if let Some(container) = obj.as_container() {
+                pending.extend(container.iter_render_list());
+            }
+            if !obj.name().is_some_and(|name| *name == *b"ok")
+                || !obj.as_avm2_button().is_some_and(|button| button.enabled())
+            {
+                continue;
+            }
+            let Some(parent) = obj.parent().and_then(|parent| parent.object2()) else {
+                continue;
+            };
+            let class = parent.instance_class().name();
+            if !class.namespace().as_uri_opt().is_some_and(|ns| *ns == *b"mmo.battle.common") {
+                continue;
+            }
+            let name = class.local_name();
+            if *name == *b"BattleWinPanelRes" || *name == *b"BattleLosePanelRes"
+                || *name == *b"BattlePkLosePanelRes" || *name == *b"PvpWinPanelRes"
+                || *name == *b"PvpLosePanelRes"
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(obj);
+            }
+        }
+        found
+    }
+
+    fn aoqi_ranked_button(&mut self, slot: usize, click: bool) -> bool {
         let point = self.mutate_with_update_context(|context| {
             use crate::avm2::{Activation, FunctionArgs, Multiname, TObject, Value};
             use crate::string::AvmString;
             if context.input.is_mouse_down(MouseButton::Left) {
                 return None;
             }
-            let panel = context.avm2.ranked_panels[usize::from(ready)]?.upgrade(context.gc())?;
+            if slot == 4 {
+                let display = Self::aoqi_battle_notice(context)?;
+                let bounds = display.world_bounds(crate::display_object::BoundsMode::Engine);
+                if bounds.width().get() <= 0 || bounds.height().get() <= 0 {
+                    return None;
+                }
+                let center = Point::new(bounds.x_min + bounds.width() / 2, bounds.y_min + bounds.height() / 2);
+                let hit = run_mouse_pick_at(context, center, true)?.as_displayobject();
+                if !DisplayObject::ptr_eq(hit, display) {
+                    return None;
+                }
+                return Some(context.stage.view_matrix() * center);
+            }
+            let panel = context.avm2.ranked_panels[slot]?.upgrade(context.gc())?;
             let mut class = panel.instance_class();
             while *class.name().local_name() != *b"AQGPanel" {
                 class = class.super_class()?;
@@ -2956,11 +3027,21 @@ impl Player {
             let mut activation = Activation::from_nothing(context);
             let mc = activation.gc();
             let get_child = Multiname::new(class.protected_namespace()?, AvmString::new_utf8(mc, "getChildEx"));
-            let name = if ready { "btnReady" } else { "btnStartMatch" };
-            let button = Value::Object(panel).call_property(
-                &get_child, FunctionArgs::from_slice(&[AvmString::new_utf8(mc, name).into()]),
-                &mut activation,
-            ).ok()?;
+            // The event is called btnStartMatch, but the current FairyGUI
+            // layout nests its display object under the mcMatch component.
+            let paths: &[&str] = match slot {
+                0 => &["mcMatch.btnStartMatch", "btnStartMatch"],
+                1 => &["btnReady"],
+                2 | 3 => &["btnClose"],
+                _ => return None,
+            };
+            let button = paths.iter().find_map(|&path| {
+                let value = Value::Object(panel).call_property(
+                    &get_child, FunctionArgs::from_slice(&[AvmString::new_utf8(mc, path).into()]),
+                    &mut activation,
+                ).ok()?;
+                matches!(value, Value::Object(_)).then_some(value)
+            })?;
             for field in ["onStage", "visible", "touchable", "enabled"] {
                 if !matches!(button.get_public_property(AvmString::new_utf8(mc, field), &mut activation).ok()?, Value::Bool(true)) {
                     return None;
@@ -2981,6 +3062,14 @@ impl Player {
             Some(context.stage.view_matrix() * center)
         });
         let Some(point) = point else { return false };
+        if !click {
+            return true;
+        }
+        if slot == 0 {
+            self.mutate_with_update_context(|context| {
+                context.avm2.ranked_panels[2..].fill(None);
+            });
+        }
         let (x, y) = (point.x.to_pixels(), point.y.to_pixels());
         self.handle_event(PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: Some(1) });
         self.handle_event(PlayerEvent::MouseUp { x, y, button: MouseButton::Left });

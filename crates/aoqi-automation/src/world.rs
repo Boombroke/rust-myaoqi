@@ -1557,6 +1557,22 @@ fn extract_ps_slots(entry: &Map<String, Value>) -> Option<Vec<FormationSlot>> {
     Some(slots)
 }
 
+/// Some live accounts reference an active special formation outside the
+/// returned preset list. Never guess its slots from the highest power preset.
+pub fn missing_active_formation(pkt: &XtPacket) -> Option<u32> {
+    if pkt.direction != aoqi_protocol::PacketDirection::Inbound
+        || pkt.ext != "PJXExtension" || pkt.cmd != "2_2_10" {
+        return None;
+    }
+    let obj = unwrap_payload_object(&pkt.params)?;
+    if crate::daily::is_rejected(obj) { return None; }
+    let fis = obj.get("fis")?.as_object()?;
+    let id = read_u32(fis, &["cfid", "fid"])?;
+    let forms = fis.get("fl")?.as_array()?;
+    (id > 0 && !forms.iter().filter_map(Value::as_object)
+        .any(|f| read_u32(f, &["id"]) == Some(id))).then_some(id)
+}
+
 /// Use only the active lineup. A stronger, inactive preset is not the live team.
 pub fn formation_from_reply(pkt: &XtPacket) -> Option<FormationSpec> {
     if pkt.direction != aoqi_protocol::PacketDirection::Inbound
@@ -1805,7 +1821,11 @@ mod inventory_tests {
         let mut p = pkt("PJXExtension","2_2_10",json!({"fis":{"cfid":2,"fl":[
             {"id":1,"ps":"123#456","p":900},{"id":2,"ps":"-1#-1","p":0}]}}));
         assert!(formation_from_reply(&p).is_none());
+        p.params=json!({"fis":{"cfid":17,"fl":[{"id":1,"ps":"-1#42#-1"}]}});
+        assert_eq!(missing_active_formation(&p), Some(17));
+        assert!(formation_from_reply(&p).is_none());
         p.params=json!({"fis":{"cfid":2,"fl":[{"id":2,"ps":"-1#42#-1"}]}});
+        assert_eq!(missing_active_formation(&p), None);
         assert_eq!(formation_from_reply(&p).unwrap().slots[0].slot_index, 2);
         p.params=json!({"pets":[{"pos":257,"petId":42}]});
         assert!(formation_from_reply(&p).is_none());

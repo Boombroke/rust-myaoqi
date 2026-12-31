@@ -1,9 +1,7 @@
 //! Bounded qualifying runs. Only the info query is sent by the launcher.
 //! Matching and readiness use the game's own panels and their validation.
 use super::app::ClientRuntime;
-use aoqi_protocol::{
-    check_ranked_fairplay_guard, PacketDirection, PacketRecordMode, QueueRunState, XtPacket,
-};
+use aoqi_protocol::{PacketDirection, PacketRecordMode, QueueRunState, RankedGoal, XtPacket};
 use aoqi_telemetry::unix_millis;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -29,9 +27,15 @@ pub struct Ranked {
     next: Instant,
     since_ms: u64,
     limit: u8,
+    goal: RankedGoal,
     completed: u8,
     initial_count: Option<u32>,
-    last_fight: Option<(u64, u64)>,
+    initial_week: u32,
+    pending_draw: bool,
+    reports: Vec<(u64, u64)>,
+    notice_closed_after: u8,
+    closed_result: bool,
+    closed_detail: bool,
     info: String,
 }
 
@@ -59,16 +63,22 @@ fn tier(stars: u32, king: bool) -> Option<&'static str> {
     }
 }
 impl Ranked {
-    fn new(limit: u8, now: Instant) -> Self {
+    fn new(limit: u8, goal: RankedGoal, now: Instant) -> Self {
         Self {
             phase: Query,
             deadline: now,
             next: now,
             since_ms: unix_millis(),
             limit,
+            goal,
             completed: 0,
             initial_count: None,
-            last_fight: None,
+            initial_week: 0,
+            pending_draw: false,
+            reports: Vec::new(),
+            notice_closed_after: 0,
+            closed_result: false,
+            closed_detail: false,
             info: String::new(),
         }
     }
@@ -77,20 +87,30 @@ impl Ranked {
         self.deadline = now + Duration::from_secs(seconds);
         self.next = now;
     }
+    fn can_close_result(&self) -> bool {
+        self.phase == FindMatch
+            && self.completed > 0
+            && self.completed < self.limit
+            && self.reports.len() == usize::from(self.completed)
+    }
     fn progress(&self) -> String {
         let action = match self.phase {
             Query | Reading => "正在复核段位及场次",
+            FindMatch if self.can_close_result() => "等待返回排位主面板后匹配下一场",
             FindMatch => "请保持游戏排位主面板可见",
             MatchSent => "等待匹配受理",
             Matching => "匹配中",
             FindReady => "等待准备按钮",
             ReadySent => "等待准备确认",
             Fighting => "等待排位战报",
-            Cooldown => "结算冷却中，请返回排位主面板",
+            Cooldown => "已收到战报，等待播放结束。请关闭战斗提示和奖励弹窗",
         };
         format!(
-            "已结算 {}/{} 场 · {action}  {}",
-            self.completed, self.limit, self.info
+            "已结算 {}/{} 场 · {} · {action}  {}",
+            self.completed,
+            self.limit,
+            self.goal.label(),
+            self.info
         )
     }
     fn observe(&mut self, p: &XtPacket, now: Instant) -> Result<(), &'static str> {
@@ -100,11 +120,15 @@ impl Ranked {
         {
             return Ok(());
         }
-        if now >= self.deadline {
-            return Err("回执晚于截止时间，请在游戏内接管");
-        }
         if !matches!(p.ext.as_str(), "ArenaExtension" | "16" | "" | "xt") {
             return Ok(());
+        }
+        // A panel refresh can be queued between the confirmation and our first query.
+        if self.phase == Query && p.cmd == "16_6_0" {
+            return Ok(());
+        }
+        if now >= self.deadline {
+            return Err("回执晚于截止时间，请在游戏内接管");
         }
         let cmd = p.cmd.as_str();
         if matches!(
@@ -139,16 +163,28 @@ impl Ranked {
                 let count = field("tc")?;
                 self.info = format!("{rank} · 周活跃 {week}");
                 if let Some(old) = self.initial_count {
-                    if old.checked_add(1) != Some(count) {
-                        return Err("累计场次未增加一场，请检查排位记录");
+                    // The official model increments tc for wins/losses only. A draw
+                    // must have its own report, equal survivors and the +10 credit.
+                    let counted = if self.pending_draw {
+                        old == count && self.initial_week.checked_add(10) == Some(week)
+                    } else {
+                        old.checked_add(1) == Some(count)
+                    };
+                    if !counted || self.reports.len() != usize::from(self.completed) + 1 {
+                        return Err("战报与胜负场次或平局活跃不符，未重试，请检查排位记录");
+                    }
+                    if self.pending_draw {
+                        self.info.push_str(" · 平局");
                     }
                     self.completed += 1;
+                    self.pending_draw = false;
                 }
                 self.initial_count = Some(count);
+                self.initial_week = week;
                 if self.completed == self.limit {
                     return Ok(());
                 }
-                check_ranked_fairplay_guard(Some(rank), Some(week))?;
+                self.goal.check(rank, week)?;
                 if !o["dinfo"]["p"]["cl"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
@@ -172,11 +208,19 @@ impl Ranked {
                     number(&rec["abid"]).ok_or("缺少进攻战报编号")?,
                     number(&rec["dbid"]).ok_or("缺少防守战报编号")?,
                 );
-                if id == (0, 0) || self.last_fight == Some(id) {
+                if id == (0, 0) || self.reports.contains(&id) {
                     return Err("战报重复或编号无效");
                 }
-                self.last_fight = Some(id);
-                self.enter(Cooldown, now, 45);
+                self.pending_draw = matches!(
+                    (number(&rec["as"]), number(&rec["ds"])),
+                    (Some(a), Some(d)) if a == d && a <= 9
+                );
+                self.reports.push(id);
+                self.closed_result = false;
+                self.closed_detail = false;
+                // The official game starts playback on receipt of the report.
+                // Do not poll the server or skip animation while it is playing.
+                self.enter(Cooldown, now, 600);
                 self.next = now
                     + Duration::from_secs(if self.completed + 1 == self.limit {
                         2
@@ -208,13 +252,26 @@ impl ClientRuntime {
             || self.feedback.ride.busy()
             || self.feedback.waiting("PJXExtension", "2_1_18")
     }
-    pub(super) fn begin_ranked(&mut self, limit: u8) {
-        if self.feedback.ranked.is_some() || !(1..=10).contains(&limit) || self.ranked_busy() {
+    pub(super) fn begin_ranked(&mut self, limit: u8, goal: RankedGoal) {
+        if !(1..=goal.max_matches()).contains(&limit) {
+            self.show_toast(format!("当前排位模式限 1 至 {} 场", goal.max_matches()));
+            return;
+        }
+        if self.feedback.ranked.is_some() || self.ranked_busy() {
             self.show_toast("请先结束其它自动任务、录制及阵容操作".into());
             return;
         }
-        if !self.confirm_cost(&format!("使用游戏内的守阵和当前出战阵容，最多匹配 {limit} 场并自动准备。结果会影响段位和战绩。请保持排位主面板可见，是否继续？")){return}
-        let run = Ranked::new(limit, Instant::now());
+        let stop = match goal {
+            RankedGoal::MatchesOnly => "仅按场数，周活跃达标后仍会继续。".to_owned(),
+            _ => format!("达到{}时提前停止。", goal.label()),
+        };
+        if !self.confirm_cost(&format!(
+            "使用游戏内的守阵和当前出战阵容，最多匹配 {limit} 场并自动准备。{stop}\n续场前自动关闭上场结算和战斗详情。传说、王者或无法核对资料时停止。结果会影响段位和战绩。请保持排位主面板可见，是否继续？"
+        )) {
+            return;
+        }
+        let run = Ranked::new(limit, goal, Instant::now());
+        self.ui_app.state.rank_goal = RankedGoal::default();
         self.ui_app.state.rank_status = run.progress();
         self.ui_app.state.rank_active = true;
         self.feedback.ranked = Some(run);
@@ -268,6 +325,10 @@ impl ClientRuntime {
         };
         match run.phase {
             Query | Cooldown => {
+                if run.phase == Cooldown && !engine.ranked_playback_finished() {
+                    run.next = now + Duration::from_millis(750);
+                    return;
+                }
                 run.since_ms = unix_millis();
                 if engine
                     .send_xt("ArenaExtension", "16_6_0", &json!({}))
@@ -278,6 +339,31 @@ impl ClientRuntime {
                 run.enter(Reading, now, 12);
             }
             FindMatch | FindReady => {
+                // Only advance after a fresh report and verified server settlement.
+                // Leave the final result visible and never click a generic popup.
+                if run.can_close_result() && !run.closed_detail {
+                    // A native battle notice may precede the ranked result.
+                    // Recheck the hit after the info reply. Only one click
+                    // per verified match, and never click on the final one.
+                    if !run.closed_result
+                        && run.notice_closed_after < run.completed
+                        && engine.close_ranked_battle_notice()
+                    {
+                        run.notice_closed_after = run.completed;
+                        run.next = now + Duration::from_millis(900);
+                        return;
+                    }
+                    if !run.closed_result && engine.close_ranked_result(false) {
+                        run.closed_result = true;
+                        run.next = now + Duration::from_millis(900);
+                        return;
+                    }
+                    if engine.close_ranked_result(true) {
+                        run.closed_detail = true;
+                        run.next = now + Duration::from_millis(900);
+                        return;
+                    }
+                }
                 let ready = run.phase == FindReady;
                 let sent = unix_millis();
                 if !engine.click_ranked_button(ready) {
@@ -320,7 +406,7 @@ mod tests {
     #[test]
     fn ranked_never_uses_missing_stale_wrong_direction_or_blocked_status() {
         let now = Instant::now();
-        let mut run = Ranked::new(2, now);
+        let mut run = Ranked::new(2, RankedGoal::default(), now);
         run.enter(Reading, now, 12);
         let mut p = info(1, 4, 4);
         p.direction = PacketDirection::Outbound;
@@ -339,16 +425,45 @@ mod tests {
             assert!(run.observe(&p, now).is_err());
             assert_eq!(run.phase, Reading);
         }
-        assert!(check_ranked_fairplay_guard(Some("王者"), Some(0)).is_err());
+        assert!(aoqi_protocol::check_ranked_fairplay_guard(Some("王者"), Some(0)).is_err());
+    }
+    #[test]
+    fn ranked_goals_preserve_tier_checks_and_stop_at_weekly_limit() {
+        let now = Instant::now();
+        assert_eq!(RankedGoal::default(), RankedGoal::Weekly100);
+        assert_eq!(RankedGoal::MatchesOnly.max_matches(), 2);
+        for goal in [
+            RankedGoal::Weekly100,
+            RankedGoal::Weekly150,
+            RankedGoal::MatchesOnly,
+        ] {
+            assert!(goal.check("传说", 5).is_err());
+            assert!(goal.check("王者", 5).is_err());
+            assert!(goal.check("未定级", 5).is_err());
+        }
+        let mut run = Ranked::new(2, RankedGoal::Weekly150, now);
+        run.observe(&info(19, 0, 1), now).unwrap();
+        assert_eq!(run.initial_count, None);
+        run.enter(Reading, now, 12);
+        run.observe(&info(19, 145, 50), now).unwrap();
+        assert_eq!(run.phase, FindMatch);
+        run.enter(Fighting, now, 240);
+        run.observe(&reply("16_6_12", json!({"rec":{"abid":1,"dbid":2}})), now)
+            .unwrap();
+        run.enter(Reading, now, 12);
+        assert!(run.observe(&info(19, 150, 51), now).is_err());
+        assert_eq!(run.completed, 1);
+        assert_ne!(run.phase, FindMatch);
     }
     #[test]
     fn ranked_counts_only_fresh_unique_settlements_with_one_more_fight() {
         let now = Instant::now();
-        let mut run = Ranked::new(2, now);
+        let mut run = Ranked::new(2, RankedGoal::MatchesOnly, now);
         run.enter(Reading, now, 12);
-        run.observe(&info(6, 0, 50), now).unwrap();
+        run.observe(&info(19, 145, 50), now).unwrap();
         for i in 0..2 {
             assert_eq!(run.phase, FindMatch);
+            assert_eq!(run.can_close_result(), i == 1);
             run.enter(MatchSent, now, 15);
             run.observe(&reply("16_6_5", json!({"r":1})), now).unwrap();
             run.observe(&reply("16_6_11", json!({"p":{},"rn":"opponent"})), now)
@@ -360,17 +475,44 @@ mod tests {
             run.observe(&record, now).unwrap();
             run.observe(&record, now).unwrap();
             assert_eq!(run.phase, Cooldown);
+            assert!(!run.can_close_result());
+            assert_eq!(run.deadline, now + Duration::from_secs(600));
             assert_eq!(run.completed, i as u8);
             run.enter(Reading, now, 12);
-            run.observe(&info(7, 15, 51 + i), now).unwrap();
+            run.observe(&info(20, 150, 51 + i), now).unwrap();
         }
         assert_eq!(run.completed, 2);
+        assert!(!run.can_close_result());
         assert_ne!(run.phase, FindMatch);
+    }
+    #[test]
+    fn ranked_draw_requires_report_and_exact_credit_without_counting_a_win_or_loss() {
+        let now = Instant::now();
+        for (attack, defense, week, tc, expected) in [
+            (Some(0), Some(0), 155, 0, true),
+            (Some(3), Some(3), 155, 0, true),
+            (None, None, 155, 0, false),
+            (Some(0), Some(1), 155, 0, false),
+            (Some(0), Some(0), 145, 0, false),
+            (Some(0), Some(0), 155, 1, false),
+        ] {
+            let mut run = Ranked::new(2, RankedGoal::MatchesOnly, now);
+            run.enter(Reading, now, 12);
+            run.observe(&info(19, 145, 0), now).unwrap();
+            run.enter(Fighting, now, 240);
+            let record = reply("16_6_12", json!({"rec":{
+                "abid":1, "dbid":2, "as": attack, "ds": defense
+            }}));
+            run.observe(&record, now).unwrap();
+            run.enter(Reading, now, 12);
+            assert_eq!(run.observe(&info(19, week, tc), now).is_ok(), expected);
+            assert_eq!(run.can_close_result(), expected);
+        }
     }
     #[test]
     fn ranked_stops_on_timeout_refusal_unrelated_and_replayed_battles() {
         let now = Instant::now();
-        let mut run = Ranked::new(2, now);
+        let mut run = Ranked::new(2, RankedGoal::default(), now);
         run.enter(MatchSent, now, 15);
         assert!(run
             .observe(&reply("16_6_5", json!({"r":5659})), now)
@@ -382,7 +524,7 @@ mod tests {
             )
             .is_err());
         run.enter(Fighting, now, 240);
-        run.last_fight = Some((3, 4));
+        run.reports.extend([(3, 4), (5, 6)]);
         run.observe(&reply("1019_1_0", json!({"winner":1})), now)
             .unwrap();
         assert_eq!(run.phase, Fighting);

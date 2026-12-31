@@ -1412,6 +1412,18 @@ impl AoqiFlashEngine {
         self.player.lock().unwrap_or_else(|e| e.into_inner()).click_aoqi_ranked_button(ready)
     }
 
+    pub fn ranked_playback_finished(&self) -> bool {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).aoqi_ranked_playback_finished()
+    }
+
+    pub fn close_ranked_battle_notice(&self) -> bool {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).close_aoqi_ranked_battle_notice()
+    }
+
+    pub fn close_ranked_result(&self, detail: bool) -> bool {
+        self.player.lock().unwrap_or_else(|e| e.into_inner()).close_aoqi_ranked_result(detail)
+    }
+
     /// Sends an outbound Xt command to the live game server.
     ///
     /// When Aoqi Legend's live `mmo.ServerClient` is loaded inside AVM2, dispatches
