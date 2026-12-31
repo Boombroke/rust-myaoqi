@@ -2,7 +2,7 @@
 //! - All `aoqi_ui::UiAction` intents
 //! - `aoqi_compat::HostAction` callbacks from the Flash movie
 //! - `aoqi_ipc::EngineControlCmd` messages from supervisor / CLI
-//! - Live `EphemeralLoginSession` polling & DPAPI encrypted cookie persistence
+//! - Live `EmbeddedLoginSession` polling & DPAPI encrypted cookie persistence
 //! - `AutomationHub` driver for DailyEngine, QueueScheduler, and QuickCommands
 
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use super::external_page::ExternalPage;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use aoqi_auth::{account_session_path, CookieJarStore, EphemeralLoginSession, LoginState, DEFAULT_LOGIN_URL};
+use aoqi_auth::{account_session_path, CookieJarStore, EmbeddedLoginSession, LoginState, EMBEDDED_LOGIN_URL};
 use aoqi_automation::{
     analyze_battle_json, build_auto_recovery_xt, DailyStepAction, ReplayStore,
 };
@@ -405,7 +405,7 @@ impl ClientRuntime {
                 let target = url_opt
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| self.pending_login_url.clone())
-                    .unwrap_or_else(|| DEFAULT_LOGIN_URL.to_owned());
+                    .unwrap_or_else(|| EMBEDDED_LOGIN_URL.to_owned());
                 self.start_web_login(target);
             }
             UiAction::CancelWebLogin => {
@@ -1216,7 +1216,7 @@ impl ClientRuntime {
                         continue;
                     }
                     let target = if url.trim().is_empty() {
-                        DEFAULT_LOGIN_URL.to_owned()
+                        EMBEDDED_LOGIN_URL.to_owned()
                     } else {
                         url
                     };
@@ -1225,13 +1225,11 @@ impl ClientRuntime {
                         "auth",
                         format!("SWF 触发官方登录请求 ({kind})"),
                     );
-                    self.pending_login_url = Some(target.clone());
-                    self.login_phase = LoginPhase::Requested;
+                    self.start_web_login(target.clone());
                     if self.login_backdrop.is_none() {
                         self.login_backdrop = self.load_login_backdrop();
                         self.ui_app.state.login_backdrop = self.login_backdrop.as_ref().map(|t| t.id());
                     }
-                    self.login_status_text = "游戏正在等待官方登录".to_owned();
                     self.ui_dirty = true;
                     self.broadcast_ipc(EngineEvent::WebLoginRequested { url: target, kind });
                 }
@@ -1365,21 +1363,24 @@ impl ClientRuntime {
         }
     }
 
-    /// Poll an active [`EphemeralLoginSession`], persisting encrypted DPAPI cookies
+    /// Poll an active [`EmbeddedLoginSession`], persisting encrypted DPAPI cookies
     /// and injecting them into the engine as soon as login succeeds.
     pub fn poll_web_login(&mut self) {
-        let Some(state) = self.login_session.as_ref().map(EphemeralLoginSession::state) else {
-            return;
-        };
+        let Some(session) = &self.login_session else { return };
+        let scale = self.egui_winit.egui_ctx().pixels_per_point();
+        let bounds = self.last_stage_rect.map(|stage| {
+            let (_, r) = aoqi_ui::stage::login_panel(stage, self.ui_app.state.login_full_page);
+            [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32)
+        });
+        let state = session.poll(bounds, self.ui_app.state.login_full_page);
 
         match state {
             LoginState::Idle => {}
             LoginState::Launching => {
-                self.login_status_text = "正在打开官方登录窗口…".to_owned();
+                self.login_status_text = "正在加载百田登录页…".to_owned();
             }
-            LoginState::WaitingUserLogin { browser, .. } => {
-                self.login_status_text =
-                    format!("请在 {browser} 中于 10 分钟内完成登录，登录后将返回游戏");
+            LoginState::WaitingUserLogin { .. } => {
+                self.login_status_text = "请在游戏内完成百田登录".to_owned();
             }
             LoginState::Succeeded { cookie_count } => {
                 self.login_backdrop = None;
@@ -1387,7 +1388,7 @@ impl ClientRuntime {
                 let captured = self
                     .login_session
                     .as_ref()
-                    .and_then(EphemeralLoginSession::take_captured_cookies)
+                    .and_then(EmbeddedLoginSession::take_captured_cookies)
                     .unwrap_or_default();
                 self.login_session = None;
                 self.pending_login_url = None;
@@ -1931,28 +1932,23 @@ impl ClientRuntime {
 
     fn start_web_login(&mut self, url: String) {
         if self.login_session.is_some() {
-            self.show_toast("登录窗口已打开，请在浏览器中完成登录".to_owned());
             return;
         }
-        let preferred = if self.settings.engine.browser_path.trim().is_empty() {
-            None
-        } else {
-            Some(self.settings.engine.browser_path.as_str())
-        };
         let tmp_root = self.paths.data_dir.join("login_tmp");
+        self.ui_app.state.login_full_page = !url.starts_with("https://account.100bt.com/game/auth/login");
         self.pending_login_url = Some(url.clone());
-        match EphemeralLoginSession::start(&url, preferred, &tmp_root) {
+        match EmbeddedLoginSession::start(self.hwnd.unwrap_or_default(), &url, &tmp_root) {
             Ok(session) => {
                 self.login_phase = LoginPhase::InProgress;
-                self.login_status_text = "正在打开官方登录窗口…".to_owned();
+                self.login_status_text = "正在加载百田登录页…".to_owned();
                 self.login_session = Some(session);
             }
             Err(err) => {
                 self.login_phase = LoginPhase::Failed;
-                self.login_status_text = format!("无法启动登录窗口：{err}");
+                self.login_status_text = format!("无法加载内置登录：{err}");
                 self.logger
-                    .log_src(LogLevel::Error, "auth", format!("启动一次性登录失败: {err}"));
-                self.show_toast(format!("无法启动登录窗口：{err}"));
+                    .log_src(LogLevel::Error, "auth", format!("启动内置登录失败: {err}"));
+                self.show_toast(format!("无法加载内置登录：{err}"));
             }
         }
         self.ui_dirty = true;
@@ -1982,10 +1978,16 @@ impl ClientRuntime {
     }
 
     fn clear_saved_session(&mut self) {
+        if self.login_session.is_some() {
+            self.cancel_web_login();
+        }
         let session_path = account_session_path(&self.paths, &self.settings.active_account_id);
         match self.cookie_jar.clear_and_delete(&session_path) {
             Ok(()) => {
                 for key in [
+                    "game_auth_sid",
+                    "his_auth_sid",
+                    "game_auth_web_login_sid",
                     "btst_f_sessionstr",
                     "btst_uuid",
                     "aq_qq_login_sid",

@@ -42,6 +42,9 @@ try {
     $dist = Join-Path $root "dist"
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
+    & (Join-Path $PSScriptRoot "webview-loader.ps1") -Destination $rel
+    Copy-Item (Join-Path $rel "WebView2Loader.dll") -Destination $dist -Force
+
     # Clean old developer/debug binaries & artifacts from end-user dist folder unless requested
     if (-not $IncludeDevTools) {
         foreach ($stale in @(

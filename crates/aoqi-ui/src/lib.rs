@@ -677,7 +677,20 @@ mod tests {
     }
 
     #[test]
-    fn login_screen_blocks_white_texture_and_routes_browser_actions() {
+    fn embedded_panel_fits_the_stage_and_can_expand_without_losing_login() {
+        for (w, h) in [(640., 374.), (960., 560.), (1536., 896.)] {
+            let stage = egui::Rect::from_min_size(egui::pos2(8., 42.), Vec2::new(w, h));
+            for full in [false, true] {
+                let (header, content) = stage::login_panel(stage, full);
+                assert!(stage.expand(0.01).contains_rect(header.union(content)));
+                assert_eq!(header.bottom(), content.top());
+                assert!((content.aspect_ratio() - if full { 960. / 560. } else { 1.3 }).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn login_screen_blocks_white_texture_and_routes_embedded_actions() {
         let ctx = Context::default();
         let mut app = AoqiUiApp::new();
         let mut fx = TestFixture::rich();
@@ -699,12 +712,28 @@ mod tests {
             let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));
             let stage = out.stage_rect.unwrap();
             assert!(out.stage_overlay_rects.iter().any(|rect| rect.contains(stage.center())));
-            let point = stage.center() + Vec2::new(dx, 88.0);
+            let point = if phase == LoginPhase::InProgress {
+                let (header, content) = stage::login_panel(stage, false);
+                assert!(stage.contains_rect(content));
+                assert_eq!(header.bottom(), content.top());
+                header.right_center() - Vec2::new(62., 0.)
+            } else {
+                stage.center() + Vec2::new(dx, 88.0)
+            };
             let out = fx.run_frame(&ctx, &mut app, click_at(point, 1152.0, 710.0));
             assert_eq!(out.actions, vec![expected], "{phase:?}");
             assert!(!out.stage_hovered);
         }
 
+        fx.login_phase = LoginPhase::InProgress;
+        for full in [false, true] {
+            let out = fx.run_frame(&ctx, &mut app, default_input(1152., 710.));
+            let (header, _) = stage::login_panel(out.stage_rect.unwrap(), full);
+            let point = header.right_center() - Vec2::new(174., 0.);
+            let out = fx.run_frame(&ctx, &mut app, click_at(point, 1152., 710.));
+            assert!(out.actions.is_empty());
+            assert_eq!(app.state.login_full_page, !full);
+        }
         app.state.login_backdrop = Some(TextureId::User(8));
         fx.login_phase = LoginPhase::Requested;
         let out = fx.run_frame(&ctx, &mut app, default_input(1152.0, 710.0));

@@ -130,6 +130,32 @@ pub fn draw_stage(
         let stage_rect = snap_rect_to_physical_pixels(raw_stage_rect, ui.ctx().pixels_per_point());
         output.stage_rect = Some(stage_rect);
 
+        if view.login_phase == LoginPhase::InProgress {
+            let painter = ui.painter_at(full_rect);
+            draw_sky(&painter, full_rect, palette.accent);
+            if let Some(id) = state.login_backdrop {
+                painter.image(id, stage_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), Color32::WHITE);
+                painter.rect_filled(stage_rect, 0., Color32::from_black_alpha(70));
+            }
+            let (header, content) = login_panel(stage_rect, state.login_full_page);
+            painter.rect_filled(header.union(content).expand(3.), 6., palette.card_bg);
+            painter.text(header.left_center() + Vec2::new(16., 0.), Align2::LEFT_CENTER,
+                "百田账号登录", FontId::proportional(15.), palette.text_primary);
+            painter.text(content.center(), Align2::CENTER_CENTER,
+                view.login_status_text, FontId::proportional(14.), palette.text_primary);
+            let toggle = if state.login_full_page { "居中显示" } else { "完整页面" };
+            if welcome_button(ui, header.right_center() - Vec2::new(174., 0.), 104., toggle, palette, false) {
+                state.login_full_page = !state.login_full_page;
+                ui.ctx().request_repaint();
+            }
+            if welcome_button(ui, header.right_center() - Vec2::new(62., 0.), 108., "取消登录", palette, false) {
+                output.actions.push(UiAction::CancelWebLogin);
+            }
+            output.stage_overlay_rects.push(full_rect);
+            output.stage_hovered = false;
+            return;
+        }
+
         let login = view.login_phase != LoginPhase::Idle;
         let playing = view.world.player.logged_in
             && view.automation.socket_connected
@@ -408,6 +434,21 @@ pub fn draw_stage(
             }
         }
     });
+}
+
+/// The WebView2 HWND occupies only this region. Keep the Rust cancel button accessible.
+pub fn login_panel(stage: Rect, full: bool) -> (Rect, Rect) {
+    let (w, h) = if full { (960., 560.) } else { (520., 400.) };
+    let scale = (stage.width() / w).min((stage.height() - 44.).max(0.) / h).min(if full { 1.5 } else { 1. });
+    let width = w * scale;
+    let height = stage.height().min(h * scale + 44.);
+    let panel = Rect::from_center_size(stage.center(), Vec2::new(width, height));
+    let split = panel.top() + 44_f32.min(height);
+    let mut header = panel;
+    header.max.y = split;
+    let mut content = panel;
+    content.min.y = split;
+    (header, content)
 }
 
 fn draw_zen_headless_dashboard(
@@ -758,11 +799,11 @@ fn draw_welcome(
         _ => match view.login_phase {
             LoginPhase::Requested => ("奥奇传说", "通过百田、QQ 或微信登录，完成后返回游戏", None),
             LoginPhase::InProgress => ("等待登录", view.login_status_text, None),
-            LoginPhase::Cancelled => ("登录已取消", "可以重新打开登录窗口，或重新加载游戏", None),
+            LoginPhase::Cancelled => ("登录已取消", "可以重新登录或重新加载游戏", None),
             LoginPhase::Failed if view.login_status_text == "登录等待超时" => (
-                "登录等待超时", "请重新打开官方登录窗口，并在 10 分钟内完成登录", None,
+                "登录等待超时", "请重新登录，并在 10 分钟内完成认证", None,
             ),
-            LoginPhase::Failed => ("登录未完成", "请检查默认浏览器及网络连接后重试", None),
+            LoginPhase::Failed => ("登录未完成", view.login_status_text, None),
             LoginPhase::Idle => (
                 "奥奇传说",
                 "正在加载游戏资源…",
@@ -809,18 +850,12 @@ fn draw_login_buttons(
     view: &UiViewData<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    if view.login_phase == LoginPhase::InProgress {
-        if welcome_button(ui, center, 154.0, "取消登录", palette, false) {
-            actions.push(UiAction::CancelWebLogin);
-        }
-        return;
-    }
     let cancelled = view.login_phase == LoginPhase::Cancelled;
     let retry = cancelled || view.login_phase == LoginPhase::Failed;
     let label = if retry {
         "重新登录"
     } else {
-        "打开官方登录"
+        "账号登录"
     };
     if welcome_button(
         ui,

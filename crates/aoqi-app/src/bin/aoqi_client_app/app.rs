@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
-use aoqi_auth::{account_session_path, CookieJarStore, EphemeralLoginSession};
+use aoqi_auth::{account_session_path, CookieJarStore, EmbeddedLoginSession};
 use aoqi_automation::{AutomationHub, QueueDirective, ReplayStore};
 use aoqi_cache::AssetCache;
 use aoqi_compat::{AoqiHostBridge, PacketTap, PatchManifest};
@@ -553,7 +553,7 @@ pub struct ClientRuntime {
     pub ipc_server: Option<IpcServer>,
 
     // Auth, replays, formations, and UI overlays
-    pub login_session: Option<EphemeralLoginSession>,
+    pub login_session: Option<EmbeddedLoginSession>,
     pub login_phase: LoginPhase,
     pub pending_login_url: Option<String>,
     pub(super) external_page: Option<ExternalPage>,
@@ -2057,7 +2057,8 @@ impl ClientRuntime {
 
         // Route stage input cleanly without letting CentralPanel's `egui_wants_pointer_input()`
         // swallow clicks, and coalesce high-frequency CursorMoved so 1000Hz mice never stall VSync!
-        let routed_to_stage = if !self.is_headless_paused() && self.engine.is_some() {
+        let routed_to_stage = if self.login_session.is_none()
+            && !self.is_headless_paused() && self.engine.is_some() {
             self.forward_event_to_stage(&event, egui_resp.consumed)
         } else {
             false
@@ -2338,7 +2339,7 @@ impl ClientRuntime {
             }
         }
 
-        // Poll IPC, ephemeral browser login, observed Xt packets, and AutomationHub.
+        // Poll IPC, embedded login, observed Xt packets, and AutomationHub.
         self.drain_ipc_commands();
         if self.shutdown_requested {
             self.shutdown_cleanup();
@@ -3651,9 +3652,9 @@ impl ClientRuntime {
         self.cleaned_up = true;
         if self.feedback.elite.active() { self.toggle_elite_watch(false); }
 
-        // 1. Guarantee 0 orphan ephemeral browser processes.
-        if let Some(mut session) = self.login_session.take() {
-            session.cancel();
+        // 1. Close the child HWND and finish temporary profile cleanup before exit.
+        if let Some(session) = self.login_session.take() {
+            session.shutdown();
         }
 
         // 2. Save settings.toml cleanly (skip overwriting user config during automated smoke QA).

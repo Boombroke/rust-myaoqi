@@ -12,7 +12,9 @@ $env:TEMP = $tmp
 
 Push-Location $root
 try {
-    & cargo test --workspace --offline
+    $loader = & (Join-Path $PSScriptRoot "webview-loader.ps1")
+    $env:PATH = "$loader;$env:PATH"
+    & cargo test --workspace --offline --locked
     if ($LASTEXITCODE -ne 0) { throw "workspace tests failed: $LASTEXITCODE" }
 } finally {
     Pop-Location

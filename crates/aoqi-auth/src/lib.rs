@@ -1,17 +1,19 @@
-﻿//! Privacy-first, ultra-low-memory Ephemeral Official Login Manager and
-//! Windows DPAPI-encrypted cookie jar for the Aoqi Legend suite.
+﻿//! Embedded official login and Windows DPAPI-encrypted account sessions.
 //!
 //! # Guarantees
 //! - Plaintext session cookies are **never** written to disk.
 //! - Cookie values are **never** printed in `Debug`, `Display`, or errors.
-//! - Ephemeral browser login windows run in an isolated temporary profile and
-//!   their entire process tree is immediately terminated and cleaned up upon
-//!   cookie capture, cancellation, timeout, or [`Drop`].
+//! - The game client uses an InPrivate child WebView2 with a per-login profile.
+//!   The older browser session API is retained for compatibility only.
 
 mod browser;
 mod cdp_lite;
 mod cookie_jar;
 mod ephemeral;
+mod embedded;
+pub use embedded::EmbeddedLoginSession;
+/// Account manager entry used before the SWF has supplied its login URL.
+pub const EMBEDDED_LOGIN_URL: &str = "https://account.100bt.com/game/auth/login.html?gameName=aoqi&action=login";
 mod error;
 
 pub use browser::detect_system_browser;

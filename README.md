@@ -6,7 +6,7 @@ Windows 桌面客户端，使用 Rust、仓库内的 Ruffle 分支、wgpu 和 eg
 
 八个模块的实现、已验证行为和未闭环项目见 [逐项验收表](PURA_PARITY.md)。原版对照材料包括 MyPura 2.0.1、MyPro 发布目录和两份本地战报。没有原版源码，也没有覆盖全流程的实服回执。仓库中的旧方案、命令名称和静态商品表均不能单独证明当前版本可用。
 
-- 登录前显示加载、登录、取消或重试入口。影片请求打开外部页面时，先检查地址并显示来源域，等待用户确认。
+- 收到游戏登录请求后，在主窗口内使用 WebView2 加载百田官方页面。可选“完整页面”查看整个官方页面，取消后可在标题画面重新登录。登录组件不保存密码，客户端按账号用 Windows DPAPI 保存会话。影片请求打开外部页面时，先检查地址并显示来源域，等待用户确认。
 - 主窗口维护账号列表。每个账号单独保存任务、队列断点、阵型、回放和缓存。同一账号已有实例运行时，第二个实例会提示冲突。
 - 日常、剧情和刷关互斥。确认消耗前核对数量与对象。若显示“超时”或“结果未知”，先在游戏内核对，避免重复提交。
 - 本地预览、导入、CSV 导出与回放分析均能独立使用。进化支持同步本地背包码和回位预览。普通背包按服务器返回的精灵实例顺序保存，应用或清空后会再次读取核对。
@@ -32,12 +32,15 @@ Windows 桌面客户端，使用 Rust、仓库内的 Ruffle 分支、wgpu 和 eg
 需要 Rust 稳定工具链、Windows GNU 目标及 MinGW-w64，源码依赖位于 `vendor/ruffle`。本机脚本使用仓库旁的 `.cargo`、`.rustup` 和 `tools/winlibs`。离线构建须事先准备依赖缓存。使用全局工具链时，从仓库根目录执行以下命令。
 
 ```powershell
+$loader = .\scripts\webview-loader.ps1
+$env:PATH = "$loader;$env:PATH"
 cargo test --workspace --locked --offline --target x86_64-pc-windows-gnu
 cargo build --release --locked --offline --target x86_64-pc-windows-gnu -p aoqi-app --bin aoqi-client --bin aoqi-cli
+.\scripts\webview-loader.ps1 -Destination .\target\x86_64-pc-windows-gnu\release
 .\scripts\check-ui.ps1 -Profile release -Theme dark
 ```
 
-可执行文件位于 `target/x86_64-pc-windows-gnu/release/`。可传入 `--root <目录>` 指定独立运行目录。使用 `scripts/build.ps1` 前请检查其打包清理和快捷方式逻辑。
+系统需安装 Microsoft Edge WebView2 运行时。GNU 发行包中请将 `WebView2Loader.dll` 与 `aoqi-client.exe` 放在同一目录。可执行文件位于 `target/x86_64-pc-windows-gnu/release/`。可传入 `--root <目录>` 指定独立运行目录。使用 `scripts/build.ps1` 前请检查其打包清理和快捷方式逻辑。
 
 ## 数据和升级
 

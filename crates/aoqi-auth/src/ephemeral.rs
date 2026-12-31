@@ -380,7 +380,7 @@ fn pick_free_loopback_port() -> Result<u16, AuthError> {
     Ok(port)
 }
 
-fn create_ephemeral_profile_dir(temp_root: &Path) -> Result<PathBuf, AuthError> {
+pub(crate) fn create_ephemeral_profile_dir(temp_root: &Path) -> Result<PathBuf, AuthError> {
     fs::create_dir_all(temp_root)?;
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -389,7 +389,7 @@ fn create_ephemeral_profile_dir(temp_root: &Path) -> Result<PathBuf, AuthError> 
     let seq = PROFILE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir_name = format!("aoqi-login-{}-{millis}-{seq}", std::process::id());
     let profile_dir = temp_root.join(dir_name);
-    fs::create_dir_all(&profile_dir)?;
+    fs::create_dir(&profile_dir)?;
     Ok(profile_dir)
 }
 
@@ -533,7 +533,7 @@ fn select_preferred_target(targets: &[CdpPageTarget]) -> Option<&CdpPageTarget> 
         .or_else(|| targets.first())
 }
 
-fn has_primary_login_cookie(jar: &CookieJarStore) -> bool {
+pub(crate) fn has_primary_login_cookie(jar: &CookieJarStore) -> bool {
     let has_non_empty = |name: &str| {
         jar.get_cookie(name)
             .map(|v| !v.trim().is_empty())
@@ -572,7 +572,7 @@ fn sleep_interruptible(total: Duration, cancelled: &AtomicBool) -> bool {
 }
 
 /// Best-effort recursive removal with short retries for post-termination file locks.
-fn remove_dir_with_retries(dir: &Path) {
+pub(crate) fn remove_dir_with_retries(dir: &Path) {
     if !dir.exists() {
         return;
     }
