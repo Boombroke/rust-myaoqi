@@ -57,6 +57,25 @@ impl Clone for Box<dyn ShaderObject> {
     }
 }
 
+/// Gradient glow uses the same displaced blur footprint as a drop shadow.
+/// Its ON_TOP bit is not part of the blur pass count.
+pub fn gradient_glow_shadow(g: &swf::GradientFilter) -> swf::DropShadowFilter {
+    let mut flags = swf::DropShadowFilterFlags::from_passes(g.num_passes());
+    flags.set(swf::DropShadowFilterFlags::INNER_SHADOW, g.is_inner());
+    flags.set(swf::DropShadowFilterFlags::KNOCKOUT, g.is_knockout());
+    flags.set(swf::DropShadowFilterFlags::COMPOSITE_SOURCE,
+        g.flags.contains(swf::GradientFilterFlags::COMPOSITE_SOURCE));
+    swf::DropShadowFilter {
+        color: swf::Color::WHITE,
+        blur_x: g.blur_x,
+        blur_y: g.blur_y,
+        angle: g.angle,
+        distance: g.distance,
+        strength: g.strength,
+        flags,
+    }
+}
+
 impl Filter {
     pub fn name(&self) -> &'static str {
         match self {
@@ -97,6 +116,7 @@ impl Filter {
             Filter::BlurFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::GlowFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::DropShadowFilter(filter) => filter.calculate_dest_rect(source_rect),
+            Filter::GradientGlowFilter(filter) => gradient_glow_shadow(filter).calculate_dest_rect(source_rect),
             Filter::BevelFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::DisplacementMapFilter(filter) => filter.calculate_dest_rect(source_rect),
             _ => source_rect,

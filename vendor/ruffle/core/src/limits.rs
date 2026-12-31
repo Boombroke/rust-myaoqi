@@ -34,6 +34,10 @@ pub struct ExecutionLimit {
 }
 
 impl ExecutionLimit {
+    // Compressed textures and shapes vary widely in decoding cost. The counter
+    // resets when time remains, so small tags can still stream at full speed.
+    pub(crate) const SWF_CHECK_INTERVAL: usize = 16 * 1024;
+
     /// Construct an execution limit that allows unlimited execution.
     pub fn none() -> ExecutionLimit {
         Self {

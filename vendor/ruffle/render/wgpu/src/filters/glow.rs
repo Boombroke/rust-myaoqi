@@ -19,7 +19,36 @@ struct GlowUniform {
     strength: f32,
     inner: u32,            // a wasteful bool, but we need to be aligned anyway
     knockout: u32,         // a wasteful bool, but we need to be aligned anyway
-    composite_source: u32, // undocumented flash feature, another bool
+    composite_source: u32,
+    gradient: u32,
+    on_top: u32,
+    padding: [u32; 2],
+}
+
+// Precompute the SWF byte ratios once per draw instead of scanning gradient
+// stops for each fragment. Preserve straight RGB until compositing in WGSL.
+type Ramp = [[f32; 4]; 256];
+
+fn gradient_ramp(records: &[swf::GradientRecord]) -> Ramp {
+    let mut stops = records.to_vec();
+    if stops.is_empty() {
+        return [[0.; 4]; 256];
+    }
+    stops.sort_by_key(|s| s.ratio);
+    let mut next = 0;
+    std::array::from_fn(|index| {
+        while next < stops.len() && usize::from(stops[next].ratio) <= index {
+            next += 1;
+        }
+        let a = &stops[next.saturating_sub(1)];
+        let b = &stops[next.min(stops.len() - 1)];
+        let t = if a.ratio == b.ratio { 0. } else {
+            (index as f32 - f32::from(a.ratio)) / f32::from(b.ratio - a.ratio)
+        };
+        let lerp = |x, y| (f32::from(x) * (1. - t) + f32::from(y) * t) / 255.;
+        [lerp(a.color.r, b.color.r), lerp(a.color.g, b.color.g),
+         lerp(a.color.b, b.color.b), lerp(a.color.a, b.color.a)]
+    })
 }
 
 pub struct GlowFilter {
@@ -34,7 +63,8 @@ pub struct GlowFilter {
 
 impl GlowFilter {
     pub fn new(device: &wgpu::Device) -> Self {
-        let uniform_size = std::mem::size_of::<GlowUniform>() as u64;
+        let header_size = std::mem::size_of::<GlowUniform>() as u64;
+        let uniform_size = header_size + std::mem::size_of::<Ramp>() as u64;
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -104,7 +134,7 @@ impl GlowFilter {
             vertex_buffer,
             uniform_buffer,
             bind_group_layout,
-            uniform_size: wgpu::BufferSize::new(uniform_size).expect("Definitely not zero."),
+            uniform_size: wgpu::BufferSize::new(header_size).expect("Definitely not zero."),
             vertices_size: wgpu::BufferSize::new(vertices_size).expect("Definitely not zero."),
         }
     }
@@ -161,6 +191,7 @@ impl GlowFilter {
         filter: &GlowFilterArgs,
         blur_filter: &BlurFilter,
         blur_offset: (f32, f32),
+        gradient: Option<&swf::GradientFilter>,
     ) -> CommandTarget {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
@@ -207,7 +238,17 @@ impl GlowFilter {
                 inner: if filter.is_inner() { 1 } else { 0 },
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: if filter.composite_source() { 1 } else { 0 },
+                gradient: u32::from(gradient.is_some()),
+                on_top: u32::from(gradient.is_some_and(|g| g.is_on_top())),
+                padding: [0; 2],
             }]));
+        if let Some(g) = gradient {
+            let ramp = gradient_ramp(&g.colors);
+            staging_belt.write_buffer(
+                draw_encoder, &self.uniform_buffer, self.uniform_size.get(),
+                wgpu::BufferSize::new(std::mem::size_of::<Ramp>() as u64).unwrap(),
+            ).copy_from_slice(bytemuck::cast_slice(&ramp));
+        }
         let use_static_vertices = blur_offset == (0.0, 0.0)
             && source.point == (0, 0)
             && source.size.0 == source.texture.width()

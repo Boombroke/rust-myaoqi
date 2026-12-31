@@ -4,6 +4,10 @@ struct Filter {
     inner: u32,
     knockout: u32,
     composite_source: u32,
+    gradient: u32,
+    on_top: u32,
+    padding: vec2<u32>,
+    ramp: array<vec4<f32>, 256>,
 }
 
 @group(0) @binding(0) var texture: texture_2d<f32>;
@@ -48,6 +52,25 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // [NA] It'd be nice to use hardware blending but the operation is too complex :( Only knockouts would work.
+
+    if (filter_args.gradient != 0u) {
+        let full = filter_args.on_top != 0u;
+        let coverage = select(blur, 1.0 - blur, inner && !full);
+        let index = u32(round(saturate(coverage * filter_args.strength) * 255.0));
+        let paint = filter_args.ramp[index];
+        let glow = vec4<f32>(paint.rgb * paint.a, paint.a);
+        if (full) {
+            return select(glow, glow + dest * (1.0 - paint.a), composite_source && !knockout);
+        }
+        if (inner) {
+            let clipped = glow * dest.a;
+            return select(clipped, clipped + dest * (1.0 - paint.a), composite_source && !knockout);
+        }
+        if (knockout) {
+            return glow * (1.0 - dest.a);
+        }
+        return select(glow, dest + glow * (1.0 - dest.a), composite_source);
+    }
 
     // Start with 1 alpha because we'll be multiplying the whole thing
     var color = vec4<f32>(filter_args.color.r, filter_args.color.g, filter_args.color.b, 1.0);

@@ -1353,6 +1353,9 @@ mod tests {
             "battlebackground/bg_23~2025082819978950",
             "peticon/peticon6986~2000",
             "peticon/peticon7075~2000",
+            "peticon/peticon4691~2025060596869460",
+            "peticon/peticon7327~2000",
+            "peticon/peticon6505001~2000",
         ] {
             let url = format!("https://aoqi.100bt.com/play/{resource}.swf");
             cache.set_scene_layers(true, path.to_string_lossy().into());
@@ -1367,7 +1370,15 @@ mod tests {
             for (a, b) in original_tags.iter().zip(&changed_tags) {
                 if a == b { continue; }
                 match (a, b) {
-                    (Tag::DefineBitsJpeg2 {id, ..}, Tag::DefineBitsJpeg2 {id: new_id, jpeg_data}) => {
+                    (Tag::DefineBitsJpeg3(old), Tag::DefineBitsJpeg2 {id, jpeg_data}) => {
+                        assert!(resource.starts_with("peticon/"));
+                        assert_eq!(old.id, *id);
+                        assert!(jpeg_data.starts_with(b"\x89PNG"));
+                        let img = ruffle_render::utils::decode_define_bits_jpeg(jpeg_data, None, None).unwrap();
+                        assert_eq!((img.width(), img.height()), (960, 480));
+                        changed += 1;
+                    }
+                    (Tag::DefineBits {id, ..} | Tag::DefineBitsJpeg2 {id, ..}, Tag::DefineBitsJpeg2 {id: new_id, jpeg_data}) => {
                         assert_eq!(id, new_id);
                         let img = ruffle_render::utils::decode_define_bits_jpeg(jpeg_data, None, None).unwrap();
                         println!("{resource} bitmap #{id} {}×{}", img.width(), img.height());

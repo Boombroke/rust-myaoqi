@@ -22,7 +22,6 @@ package flash.globalization {
             }
 
             this._localeIDName = requestedLocaleIDName;
-            this._dateTimePattern = "EEEE, MMMM d, yyyy h:mm:ss a";
             this.setDateTimeStyles(dateStyle, timeStyle);
         }
 
@@ -41,23 +40,127 @@ package flash.globalization {
         }
 
         public function format(dateTime:Date):String {
-            stub_method("flash.globalization.DateTimeFormatter", "format");
-
-            if (dateTime == null) {
-                throwNonNull("dateTime");
-            }
-
-            return dateTime.toString();
+            return formatDate(dateTime, false);
         }
 
         public function formatUTC(dateTime:Date):String {
-            stub_method("flash.globalization.DateTimeFormatter", "formatUTC");
+            return formatDate(dateTime, true);
+        }
 
+        private static function pad(value:int, width:int):String {
+            var digits:String = String(value);
+            if (digits.length >= width) {
+                return digits;
+            }
+            if (width == 2) {
+                return "0" + digits;
+            }
+            return new Array(width - digits.length + 1).join("0") + digits;
+        }
+
+        // Custom patterns can be used to construct dates for other APIs, so
+        // neither locale defaults nor Date.toString() can substitute for them.
+        private function formatDate(dateTime:Date, utc:Boolean):String {
             if (dateTime == null) {
                 throwNonNull("dateTime");
             }
+            if (_dateStyle != DateTimeStyle.CUSTOM || isNaN(dateTime.time)) {
+                return utc ? dateTime.toUTCString() : dateTime.toString();
+            }
+            var pattern:String = _dateTimePattern;
+            var result:String = "";
+            var quoted:Boolean = false;
+            var hour:int = utc ? dateTime.hoursUTC : dateTime.hours;
+            var i:int = 0;
+            while (i < pattern.length) {
+                var start:int = i;
+                var symbol:String = pattern.charAt(i++);
+                if (symbol == "'") {
+                    if (pattern.charAt(i) == "'") {
+                        result += "'";
+                        i++;
+                    } else {
+                        quoted = !quoted;
+                    }
+                    continue;
+                }
+                if (quoted) {
+                    result += symbol;
+                    continue;
+                }
+                while (i < pattern.length && pattern.charAt(i) == symbol) {
+                    i++;
+                }
+                var width:int = i - start;
+                switch (symbol) {
+                    case "y":
+                        var year:int = utc ? dateTime.fullYearUTC : dateTime.fullYear;
+                        if (year <= 0) {
+                            year = 1 - year;
+                        }
+                        result += pad(width == 2 ? year % 100 : year, width);
+                        break;
+                    case "M":
+                    case "L":
+                        var month:int = utc ? dateTime.monthUTC : dateTime.month;
+                        if (width <= 2) {
+                            result += pad(month + 1, width);
+                        } else {
+                            result += namePart(getMonthNames()[month], width);
+                        }
+                        break;
+                    case "d":
+                        result += pad(utc ? dateTime.dateUTC : dateTime.date, width);
+                        break;
+                    case "E":
+                        result += namePart(getWeekdayNames()[utc ? dateTime.dayUTC : dateTime.day], width);
+                        break;
+                    case "H":
+                        result += pad(hour, width);
+                        break;
+                    case "k":
+                        result += pad(hour == 0 ? 24 : hour, width);
+                        break;
+                    case "h":
+                        result += pad(hour % 12 == 0 ? 12 : hour % 12, width);
+                        break;
+                    case "K":
+                        result += pad(hour % 12, width);
+                        break;
+                    case "a":
+                        result += hour < 12 ? "AM" : "PM";
+                        break;
+                    case "m":
+                        result += pad(utc ? dateTime.minutesUTC : dateTime.minutes, width);
+                        break;
+                    case "s":
+                        result += pad(utc ? dateTime.secondsUTC : dateTime.seconds, width);
+                        break;
+                    case "S":
+                        var ms:int = utc ? dateTime.millisecondsUTC : dateTime.milliseconds;
+                        result += pad(ms, 3).substr(0, width);
+                        if (width > 3) {
+                            result += pad(0, width - 3);
+                        }
+                        break;
+                    case "Z":
+                        var offset:int = utc ? 0 : -dateTime.timezoneOffset;
+                        result += offset < 0 ? "-" : "+";
+                        offset = Math.abs(offset);
+                        result += pad(int(offset / 60), 2) + pad(offset % 60, 2);
+                        break;
+                    default:
+                        result += pattern.substring(start, i);
+                }
+            }
+            return result;
+        }
 
-            return dateTime.toUTCString();
+        private static function namePart(full:String, width:int):String {
+            if (width <= 3) {
+                return full.substr(0, 3);
+            }
+            return width == 5 ? full.charAt(0) : full;
         }
 
         public static function getAvailableLocaleIDNames():Vector.<String> {
@@ -124,12 +227,12 @@ package flash.globalization {
         }
 
         public function setDateTimePattern(pattern:String):void {
-            stub_method("flash.globalization.DateTimeFormatter", "setDateTimePattern");
-
             if (pattern == null) {
                 throwNonNull("pattern");
             }
 
+            this._dateStyle = DateTimeStyle.CUSTOM;
+            this._timeStyle = DateTimeStyle.CUSTOM;
             this._dateTimePattern = pattern;
         }
 
@@ -146,6 +249,7 @@ package flash.globalization {
 
             this._dateStyle = dateStyle;
             this._timeStyle = timeStyle;
+            this._dateTimePattern = "EEEE, MMMM d, yyyy h:mm:ss a";
         }
     }
 }

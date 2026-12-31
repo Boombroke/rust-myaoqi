@@ -37,6 +37,7 @@ impl DropShadowFilter {
             &filter.inner_glow_filter(),
             blur_filter,
             (-x, -y),
+            None,
         )
     }
 }

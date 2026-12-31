@@ -160,6 +160,14 @@ fn poster_entries(map: &serde_json::Value, result: &mut Posters) {
     }
 }
 
+// The official version map contains patches only. Unchanged artwork lives
+// at an unversioned path; a missing key does not mean the artwork is absent.
+fn poster_url(table: &Posters, target: u32) -> String {
+    table.get(&target).cloned().unwrap_or_else(|| {
+        format!("{H5}peticon/background/peticon{target}.png")
+    })
+}
+
 async fn manifest() -> Result<Posters> {
     let start = format!("{H5}start~{}.json", aoqi_telemetry::unix_millis());
     let first: serde_json::Value = serde_json::from_slice(&download(&start, 2_000_000).await?)?;
@@ -174,7 +182,6 @@ async fn manifest() -> Result<Posters> {
     let mut posters = Posters::new();
     poster_entries(&table, &mut posters);
     poster_entries(&first["files"], &mut posters);
-    ensure!(!posters.is_empty(), "H5 立绘清单为空");
     Ok(posters)
 }
 
@@ -213,7 +220,7 @@ impl SceneLayers {
                     }
                     Layer::Poster { face, target } => {
                         let table = this.posters.get_or_try_init(manifest).await?;
-                        let key = table.get(&target).context("官方清单无此立绘")?.clone();
+                        let key = poster_url(table, target);
                         let reader = assets.clone();
                         let url = key.clone();
                         let cached =
@@ -291,6 +298,10 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
             _ => None,
         })
         .context("没有对应影片剪辑")?;
+    // Some H5 backgrounds are exported from a much wider Flash bitmap.
+    // In those movies depth 1 clips depth 2 to a 960x480 viewport. Map the
+    // replacement to that viewport, not to the offscreen extent of the bitmap.
+    let mut poster_clip = None;
     let mut choices = Vec::new();
     for tag in visible.iter().take_while(|t| **t != Tag::ShowFrame) {
         let Tag::PlaceObject(place) = tag else {
@@ -307,8 +318,18 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
         };
         let w = shape.shape_bounds.width().to_pixels();
         let h = shape.shape_bounds.height().to_pixels();
+        let identity = place.matrix.is_none_or(|m| m == swf::Matrix::IDENTITY);
+        if poster && place.depth == 1 && identity && place.clip_depth.is_some_and(|d| d >= 2)
+            && (w - 960.).abs() < 1. && (h - 480.).abs() < 1.
+        {
+            poster_clip = Some(shape.shape_bounds);
+            continue;
+        }
+        let clip = poster_clip.filter(|r| place.depth == 2 && identity
+            && shape.shape_bounds.x_min <= r.x_min && shape.shape_bounds.x_max >= r.x_max
+            && shape.shape_bounds.y_min <= r.y_min && shape.shape_bounds.y_max >= r.y_max);
         let ratio = if poster { 2.0 } else { 12.0 / 7.0 };
-        if w < 120.0 || h <= 0.0 || (w / h - ratio).abs() > 0.05 {
+        if w < 120.0 || h <= 0.0 || (clip.is_none() && (w / h - ratio).abs() > 0.05) {
             continue;
         }
         for fill in &shape.styles.fill_styles {
@@ -318,17 +339,19 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
             for (bitmap, _) in &tags {
                 let size = match bitmap {
                     Tag::DefineBitsJpeg2 { id: source, .. } if source == id => None,
+                    Tag::DefineBits { id: source, .. } if clip.is_some() && source == id => None,
+                    Tag::DefineBitsJpeg3(data) if clip.is_some() && data.id == *id => None,
                     Tag::DefineBitsJpeg3(data) if !poster && data.id == *id => Some(
                         ruffle_render::utils::decode_define_bits_jpeg_dimensions(data.data)
                             .map_err(|_| anyhow!("背景遮罩尺寸无效"))?,
                     ),
                     _ => continue,
                 };
-                choices.push((shape_id, *id, size));
+                choices.push((shape_id, *id, size, clip));
             }
         }
     }
-    let [(shape_id, bitmap_id, alpha_size)] = choices.as_slice() else {
+    let [(shape_id, bitmap_id, alpha_size, clip)] = choices.as_slice() else {
         return Err(anyhow!("背景图层缺失或不唯一"));
     };
     let local;
@@ -346,8 +369,14 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
     };
     let mut raw = Vec::new();
     for (mut tag, original) in tags {
+        // An H5 PNG carries its own alpha. Keep the Flash mask and all
+        // effects above it. Never attach the old JPEG3 alpha to the PNG.
+        if poster && matches!(&tag, Tag::DefineBitsJpeg3(b) if b.id == *bitmap_id) {
+            swf::write::write_tag(&Tag::DefineBitsJpeg2 { id: *bitmap_id, jpeg_data: image }, version, &mut raw)?;
+            continue;
+        }
         match &mut tag {
-            Tag::DefineBitsJpeg2 { id, .. } if id == bitmap_id => {
+            Tag::DefineBits { id, .. } | Tag::DefineBitsJpeg2 { id, .. } if id == bitmap_id => {
                 swf::write::write_tag(
                     &Tag::DefineBitsJpeg2 {
                         id: *id,
@@ -365,7 +394,7 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
                 swf::write::write_tag(&tag, version, &mut raw)?;
             }
             Tag::DefineShape(shape) if shape.id == *shape_id => {
-                let bounds = shape.shape_bounds;
+                let bounds = clip.unwrap_or(shape.shape_bounds);
                 for fill in &mut shape.styles.fill_styles {
                     if let FillStyle::Bitmap {
                         id,
@@ -403,6 +432,15 @@ fn replace(swf: &[u8], class: &str, artwork: Artwork<'_>) -> Result<(Vec<u8>, (u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_h5_art_uses_the_official_base_path() {
+        let mut table = Posters::new();
+        let key = "peticon/background/peticon4691.png";
+        assert_eq!(poster_url(&table, 4691), format!("{H5}{key}"));
+        poster_entries(&serde_json::json!({(key):"123"}), &mut table);
+        assert_eq!(poster_url(&table, 4691), format!("{H5}peticon/background/peticon4691~123.png"));
+    }
 
     #[test]
     fn only_numbered_h5_posters_can_enter_the_catalog() {

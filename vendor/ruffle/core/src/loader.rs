@@ -2069,7 +2069,7 @@ impl<'gc> MovieLoader<'gc> {
                         handle,
                         uc,
                         &mut ExecutionLimit::with_max_ops_and_time(
-                            4_000_000,
+                            ExecutionLimit::SWF_CHECK_INTERVAL,
                             Duration::from_millis(6),
                         ),
                         status,

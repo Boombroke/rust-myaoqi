@@ -1201,6 +1201,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             filter,
             Filter::BlurFilter(_)
                 | Filter::GlowFilter(_)
+                | Filter::GradientGlowFilter(_)
                 | Filter::DropShadowFilter(_)
                 | Filter::ColorMatrixFilter(_)
                 | Filter::ShaderFilter(_)

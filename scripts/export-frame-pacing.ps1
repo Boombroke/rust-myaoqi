@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory=$true)] [string]$Log,
-    [string]$Output
+    [string]$Output,
+    [datetimeoffset]$StartUtc = [datetimeoffset]::MinValue,
+    [datetimeoffset]$EndUtc = [datetimeoffset]::MaxValue
 )
 # Whitelist numerical fields. Never export user IDs, URLs, packet bodies, or login details.
 # Each record covers a rolling window. Counts overlap and must not be summed.
@@ -8,8 +10,23 @@ $ErrorActionPreference = 'Stop'
 $columns = 't','focused','stage','connected','login_ui','headless','internal','output','quality','target','interp','n',
     'elapsed_ms','present_fps','output_fps','swf_fps','p95_ms','p99_ms','max_ms',
     'over_50_ms','over_100_ms','engine_work_p95_ms'
-$rows = @(foreach ($line in [IO.File]::ReadLines((Resolve-Path -LiteralPath $Log).Path)) {
+if ($StartUtc -gt $EndUtc) { throw 'StartUtc must not exceed EndUtc.' }
+function Read-PacingLog([string]$Path) {
+    # The running client keeps the log open for append.
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line.Contains('[frame_pacing]')) { $line }
+            }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+$rows = @(foreach ($line in (Read-PacingLog (Resolve-Path -LiteralPath $Log).Path)) {
     if ($line -notmatch '^\d{4}-\d\d-\d\dT[\d:.]+Z \[INFO\] \[frame_pacing\] (.+)$') { continue }
+    $stamp = [datetimeoffset]::Parse($line.Split(' ')[0], [cultureinfo]::InvariantCulture)
+    if ($stamp -lt $StartUtc -or $stamp -gt $EndUtc) { continue }
     $parts = $Matches[1].Split(' ')
     $row = [ordered]@{}
     foreach ($part in $parts) {

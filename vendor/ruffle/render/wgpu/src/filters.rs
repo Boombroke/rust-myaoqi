@@ -283,7 +283,18 @@ impl Filters {
                 &filter,
                 &self.blur,
                 (0.0, 0.0),
+                None,
             )),
+            Filter::GradientGlowFilter(filter) => {
+                let shadow = ruffle_render::filters::gradient_glow_shadow(&filter);
+                let offset = -shadow.distance.to_f32();
+                let angle = shadow.angle.to_f32();
+                Some(self.glow.apply(
+                    descriptors, texture_pool, draw_encoder, staging_belt, &source,
+                    &shadow.inner_glow_filter(), &self.blur,
+                    (angle.cos() * offset, angle.sin() * offset), Some(&filter),
+                ))
+            }
             Filter::DropShadowFilter(filter) => Some(DropShadowFilter::apply(
                 descriptors,
                 texture_pool,
@@ -316,12 +327,12 @@ impl Filters {
                     LazyLock::new(Default::default);
 
                 let name = match filter {
-                    Filter::GradientGlowFilter(_) => "GradientGlowFilter",
                     Filter::GradientBevelFilter(_) => "GradientBevelFilter",
                     Filter::ConvolutionFilter(_) => "ConvolutionFilter",
                     Filter::ColorMatrixFilter(_)
                     | Filter::BlurFilter(_)
                     | Filter::GlowFilter(_)
+                    | Filter::GradientGlowFilter(_)
                     | Filter::DropShadowFilter(_)
                     | Filter::BevelFilter(_)
                     | Filter::DisplacementMapFilter(_)
